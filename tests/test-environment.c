@@ -5,7 +5,7 @@
 
 /* test-environment.c - Tests for the environment subsystem */
 
-#define CRSH_COMPILATION
+#define BACON_COMPILATION
 
 #include <glib.h>
 #include <glib-object.h>
@@ -13,7 +13,7 @@
 #include <string.h>
 
 /*
- * CrshEnvironment is not yet implemented as a standalone file,
+ * BaconEnvironment is not yet implemented as a standalone file,
  * so we test the environment model concept using a lightweight
  * GObject-based wrapper that mimics the expected interface.
  *
@@ -21,7 +21,7 @@
  * tracking, and strv generation.
  */
 
-/* --- Minimal CrshEnvironment implementation for testing --- */
+/* --- Minimal BaconEnvironment implementation for testing --- */
 
 #define TEST_TYPE_ENVIRONMENT (test_environment_get_type())
 

@@ -1,4 +1,4 @@
-# crsh — Crispy Shell
+# bacon — Bourne-Again C Object Native
 
 ## Build
 
@@ -10,27 +10,27 @@
 ## Architecture
 
 - Three-file build system: config.mk, rules.mk, Makefile
-- Library: libcrsh-1.0 (static + shared)
-- Binary: crsh
+- Library: libbacon-1.0 (static + shared)
+- Binary: bacon
 - Modules: .so plugins in modules/
 
 ## Code Style
 
 - C standard: gnu89 (`-std=gnu89`)
 - GObject conventions: G_DECLARE_FINAL_TYPE, G_DECLARE_DERIVABLE_TYPE, G_DECLARE_INTERFACE
-- All public symbols use `crsh_` prefix (types: `Crsh`, macros: `CRSH_`)
+- All public symbols use `bacon_` prefix (types: `Bacon`, macros: `BACON_`)
 - Variables declared at top of blocks (no C99 inline declarations)
 - Comments: /* */ only (no //)
 - License: AGPL-3.0-or-later on every file
 
 ## Key Types
 
-- CrshShell — top-level shell, owns main loop
-- CrshParser — tokenizer + AST builder
-- CrshPipeline — chain of pipeline stages
-- CrshModule — abstract base for plugins
-- CrshModuleManager — plugin lifecycle + hook dispatch
-- CrshExecutable — interface for anything runnable
+- BaconShell — top-level shell, owns main loop
+- BaconParser — tokenizer + AST builder
+- BaconPipeline — chain of pipeline stages
+- BaconModule — abstract base for plugins
+- BaconModuleManager — plugin lifecycle + hook dispatch
+- BaconExecutable — interface for anything runnable
 - 13 hook interfaces for module extensibility
 
 ## Testing

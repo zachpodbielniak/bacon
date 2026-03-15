@@ -1,5 +1,5 @@
 MODULE_NAME := git
-MODULE_SRC  := crsh-git-module.c
+MODULE_SRC  := bacon-git-module.c
 
 CC      ?= gcc
 

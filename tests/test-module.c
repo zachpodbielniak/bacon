@@ -5,24 +5,24 @@
 
 /* test-module.c - Tests for the module system */
 
-#define CRSH_COMPILATION
+#define BACON_COMPILATION
 
 #include <glib.h>
 #include <glib-object.h>
 #include <string.h>
 
-#include "../src/module/crsh-module.h"
-#include "../src/module/crsh-module-info.h"
-#include "../src/interfaces/crsh-executable.h"
-#include "../src/interfaces/crsh-input-filter.h"
-#include "../src/interfaces/crsh-directory-hook.h"
+#include "../src/module/bacon-module.h"
+#include "../src/module/bacon-module-info.h"
+#include "../src/interfaces/bacon-executable.h"
+#include "../src/interfaces/bacon-input-filter.h"
+#include "../src/interfaces/bacon-directory-hook.h"
 
 /*
  * We test the module system by creating an inline concrete module
  * subclass and exercising module lifecycle, priority, and interface
  * detection.
  *
- * Since CrshModuleManager is not yet implemented as a standalone
+ * Since BaconModuleManager is not yet implemented as a standalone
  * file, we test the module manager concept via a lightweight
  * in-test manager that registers and sorts modules.
  */
@@ -31,17 +31,17 @@
 
 #define TEST_TYPE_MODULE (test_module_get_type())
 
-G_DECLARE_FINAL_TYPE(TestModule, test_module, TEST, MODULE, CrshModule)
+G_DECLARE_FINAL_TYPE(TestModule, test_module, TEST, MODULE, BaconModule)
 
 struct _TestModule
 {
-    CrshModule  parent_instance;
+    BaconModule  parent_instance;
     gboolean    activated;
     gboolean    deactivated;
 };
 
 static gboolean
-test_module_activate(CrshModule *module)
+test_module_activate(BaconModule *module)
 {
     TestModule *self;
 
@@ -51,7 +51,7 @@ test_module_activate(CrshModule *module)
 }
 
 static void
-test_module_deactivate(CrshModule *module)
+test_module_deactivate(BaconModule *module)
 {
     TestModule *self;
 
@@ -60,27 +60,27 @@ test_module_deactivate(CrshModule *module)
 }
 
 static const gchar *
-test_module_get_name(CrshModule *module)
+test_module_get_name(BaconModule *module)
 {
     (void)module;
     return "test-module";
 }
 
 static const gchar *
-test_module_get_description(CrshModule *module)
+test_module_get_description(BaconModule *module)
 {
     (void)module;
     return "A test module for unit testing";
 }
 
-G_DEFINE_FINAL_TYPE(TestModule, test_module, CRSH_TYPE_MODULE)
+G_DEFINE_FINAL_TYPE(TestModule, test_module, BACON_TYPE_MODULE)
 
 static void
 test_module_class_init(TestModuleClass *klass)
 {
-    CrshModuleClass *mod_class;
+    BaconModuleClass *mod_class;
 
-    mod_class = CRSH_MODULE_CLASS(klass);
+    mod_class = BACON_MODULE_CLASS(klass);
     mod_class->activate        = test_module_activate;
     mod_class->deactivate      = test_module_deactivate;
     mod_class->get_name        = test_module_get_name;
@@ -98,15 +98,15 @@ test_module_init(TestModule *self)
 
 #define TEST_TYPE_FILTER_MODULE (test_filter_module_get_type())
 
-G_DECLARE_FINAL_TYPE(TestFilterModule, test_filter_module, TEST, FILTER_MODULE, CrshModule)
+G_DECLARE_FINAL_TYPE(TestFilterModule, test_filter_module, TEST, FILTER_MODULE, BaconModule)
 
 struct _TestFilterModule
 {
-    CrshModule parent_instance;
+    BaconModule parent_instance;
 };
 
 static gchar *
-test_filter_module_filter_input(CrshInputFilter *self,
+test_filter_module_filter_input(BaconInputFilter *self,
                                 const gchar     *text,
                                 gsize            len,
                                 gsize           *out_len)
@@ -119,28 +119,28 @@ test_filter_module_filter_input(CrshInputFilter *self,
 }
 
 static void
-test_filter_module_input_filter_iface_init(CrshInputFilterInterface *iface)
+test_filter_module_input_filter_iface_init(BaconInputFilterInterface *iface)
 {
     iface->filter_input = test_filter_module_filter_input;
 }
 
 static const gchar *
-test_filter_module_get_name(CrshModule *module)
+test_filter_module_get_name(BaconModule *module)
 {
     (void)module;
     return "test-filter-module";
 }
 
-G_DEFINE_FINAL_TYPE_WITH_CODE(TestFilterModule, test_filter_module, CRSH_TYPE_MODULE,
-    G_IMPLEMENT_INTERFACE(CRSH_TYPE_INPUT_FILTER,
+G_DEFINE_FINAL_TYPE_WITH_CODE(TestFilterModule, test_filter_module, BACON_TYPE_MODULE,
+    G_IMPLEMENT_INTERFACE(BACON_TYPE_INPUT_FILTER,
                           test_filter_module_input_filter_iface_init))
 
 static void
 test_filter_module_class_init(TestFilterModuleClass *klass)
 {
-    CrshModuleClass *mod_class;
+    BaconModuleClass *mod_class;
 
-    mod_class = CRSH_MODULE_CLASS(klass);
+    mod_class = BACON_MODULE_CLASS(klass);
     mod_class->get_name = test_filter_module_get_name;
 }
 
@@ -174,7 +174,7 @@ test_module_manager_free(TestModuleManager *mgr)
 }
 
 static void
-test_module_manager_register(TestModuleManager *mgr, CrshModule *module)
+test_module_manager_register(TestModuleManager *mgr, BaconModule *module)
 {
     g_ptr_array_add(mgr->modules, g_object_ref(module));
 }
@@ -182,10 +182,10 @@ test_module_manager_register(TestModuleManager *mgr, CrshModule *module)
 static gint
 compare_module_priority(gconstpointer a, gconstpointer b)
 {
-    CrshModule * const *ma = a;
-    CrshModule * const *mb = b;
+    BaconModule * const *ma = a;
+    BaconModule * const *mb = b;
 
-    return crsh_module_get_priority(*ma) - crsh_module_get_priority(*mb);
+    return bacon_module_get_priority(*ma) - bacon_module_get_priority(*mb);
 }
 
 static void
@@ -217,14 +217,14 @@ test_module_register(void)
     mgr = test_module_manager_new();
     mod = g_object_new(TEST_TYPE_MODULE, NULL);
 
-    test_module_manager_register(mgr, CRSH_MODULE(mod));
+    test_module_manager_register(mgr, BACON_MODULE(mod));
     g_assert_cmpuint(mgr->modules->len, ==, 1);
 
     {
-        CrshModule *registered;
+        BaconModule *registered;
 
         registered = g_ptr_array_index(mgr->modules, 0);
-        g_assert_cmpstr(crsh_module_get_name(registered), ==, "test-module");
+        g_assert_cmpstr(bacon_module_get_name(registered), ==, "test-module");
     }
 
     g_object_unref(mod);
@@ -246,26 +246,26 @@ test_module_priority(void)
     normal_mod = g_object_new(TEST_TYPE_MODULE, "priority", 0, NULL);
 
     /* Register in wrong order */
-    test_module_manager_register(mgr, CRSH_MODULE(low_mod));
-    test_module_manager_register(mgr, CRSH_MODULE(normal_mod));
-    test_module_manager_register(mgr, CRSH_MODULE(high_mod));
+    test_module_manager_register(mgr, BACON_MODULE(low_mod));
+    test_module_manager_register(mgr, BACON_MODULE(normal_mod));
+    test_module_manager_register(mgr, BACON_MODULE(high_mod));
 
     /* Sort by priority */
     test_module_manager_sort(mgr);
 
     /* Verify order: high (-100), normal (0), low (100) */
     {
-        CrshModule *first;
-        CrshModule *second;
-        CrshModule *third;
+        BaconModule *first;
+        BaconModule *second;
+        BaconModule *third;
 
         first = g_ptr_array_index(mgr->modules, 0);
         second = g_ptr_array_index(mgr->modules, 1);
         third = g_ptr_array_index(mgr->modules, 2);
 
-        g_assert_cmpint(crsh_module_get_priority(first), ==, -100);
-        g_assert_cmpint(crsh_module_get_priority(second), ==, 0);
-        g_assert_cmpint(crsh_module_get_priority(third), ==, 100);
+        g_assert_cmpint(bacon_module_get_priority(first), ==, -100);
+        g_assert_cmpint(bacon_module_get_priority(second), ==, 0);
+        g_assert_cmpint(bacon_module_get_priority(third), ==, 100);
     }
 
     g_object_unref(low_mod);
@@ -283,15 +283,15 @@ test_module_interface_detection(void)
     filter_mod = g_object_new(TEST_TYPE_FILTER_MODULE, NULL);
     plain_mod = g_object_new(TEST_TYPE_MODULE, NULL);
 
-    /* Filter module implements CrshInputFilter */
-    g_assert_true(CRSH_IS_INPUT_FILTER(filter_mod));
+    /* Filter module implements BaconInputFilter */
+    g_assert_true(BACON_IS_INPUT_FILTER(filter_mod));
 
     /* Plain module does not */
-    g_assert_false(CRSH_IS_INPUT_FILTER(plain_mod));
+    g_assert_false(BACON_IS_INPUT_FILTER(plain_mod));
 
-    /* Both are CrshModule */
-    g_assert_true(CRSH_IS_MODULE(filter_mod));
-    g_assert_true(CRSH_IS_MODULE(plain_mod));
+    /* Both are BaconModule */
+    g_assert_true(BACON_IS_MODULE(filter_mod));
+    g_assert_true(BACON_IS_MODULE(plain_mod));
 
     g_object_unref(filter_mod);
     g_object_unref(plain_mod);
@@ -304,25 +304,25 @@ test_module_activate_deactivate(void)
 
     mod = g_object_new(TEST_TYPE_MODULE, NULL);
 
-    g_assert_false(crsh_module_is_active(CRSH_MODULE(mod)));
+    g_assert_false(bacon_module_is_active(BACON_MODULE(mod)));
     g_assert_false(mod->activated);
     g_assert_false(mod->deactivated);
 
     /* Activate */
-    g_assert_true(crsh_module_activate(CRSH_MODULE(mod)));
-    g_assert_true(crsh_module_is_active(CRSH_MODULE(mod)));
+    g_assert_true(bacon_module_activate(BACON_MODULE(mod)));
+    g_assert_true(bacon_module_is_active(BACON_MODULE(mod)));
     g_assert_true(mod->activated);
 
     /* Activate again (should be a no-op) */
-    g_assert_true(crsh_module_activate(CRSH_MODULE(mod)));
+    g_assert_true(bacon_module_activate(BACON_MODULE(mod)));
 
     /* Deactivate */
-    crsh_module_deactivate(CRSH_MODULE(mod));
-    g_assert_false(crsh_module_is_active(CRSH_MODULE(mod)));
+    bacon_module_deactivate(BACON_MODULE(mod));
+    g_assert_false(bacon_module_is_active(BACON_MODULE(mod)));
     g_assert_true(mod->deactivated);
 
     /* Deactivate again (should be a no-op) */
-    crsh_module_deactivate(CRSH_MODULE(mod));
+    bacon_module_deactivate(BACON_MODULE(mod));
 
     g_object_unref(mod);
 }
@@ -344,23 +344,23 @@ test_module_dispatch_bell_equivalent(void)
     mod1 = g_object_new(TEST_TYPE_MODULE, NULL);
     mod2 = g_object_new(TEST_TYPE_MODULE, NULL);
 
-    test_module_manager_register(mgr, CRSH_MODULE(mod1));
-    test_module_manager_register(mgr, CRSH_MODULE(mod2));
+    test_module_manager_register(mgr, BACON_MODULE(mod1));
+    test_module_manager_register(mgr, BACON_MODULE(mod2));
 
     /* Activate all modules */
     for (i = 0; i < mgr->modules->len; i++) {
-        CrshModule *mod;
+        BaconModule *mod;
 
         mod = g_ptr_array_index(mgr->modules, i);
-        crsh_module_activate(mod);
+        bacon_module_activate(mod);
     }
 
     /* Iterate and count active modules (simulating dispatch) */
     for (i = 0; i < mgr->modules->len; i++) {
-        CrshModule *mod;
+        BaconModule *mod;
 
         mod = g_ptr_array_index(mgr->modules, i);
-        if (crsh_module_is_active(mod)) {
+        if (bacon_module_is_active(mod)) {
             activated_count++;
         }
     }

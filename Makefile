@@ -1,13 +1,13 @@
-# Makefile - CRSH (Crispy Shell)
+# Makefile - BACON (Bourne-Again C Object Native)
 # A GLib/GObject-native login shell with modular extensibility
 #
 # Copyright (C) 2026
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # Usage:
-#   make             - Build all (lib, crsh, modules)
+#   make             - Build all (lib, bacon, modules)
 #   make lib         - Build static and shared libraries
-#   make crsh        - Build the crsh executable
+#   make bacon        - Build the bacon executable
 #   make gir         - Generate GIR/typelib for introspection
 #   make modules     - Build all modules
 #   make test        - Run the test suite
@@ -18,7 +18,7 @@
 #   make UBSAN=1     - Build with UndefinedBehaviorSanitizer
 
 .DEFAULT_GOAL := all
-.PHONY: all lib crsh gir modules test deps check-deps
+.PHONY: all lib bacon gir modules test deps check-deps
 
 # Include configuration
 include config.mk
@@ -32,52 +32,52 @@ endif
 # ── Source files: Library ────────────────────────────────────────────
 
 LIB_SRCS := \
-	src/crsh-types.c \
-	src/interfaces/crsh-executable.c \
-	src/interfaces/crsh-input-filter.c \
-	src/interfaces/crsh-command-interceptor.c \
-	src/interfaces/crsh-output-filter.c \
-	src/interfaces/crsh-prompt-provider.c \
-	src/interfaces/crsh-completion-provider.c \
-	src/interfaces/crsh-directory-hook.c \
-	src/interfaces/crsh-variable-hook.c \
-	src/interfaces/crsh-job-hook.c \
-	src/interfaces/crsh-error-handler.c \
-	src/interfaces/crsh-pipeline-observer.c \
-	src/interfaces/crsh-signal-handler.c \
-	src/interfaces/crsh-startup-shutdown.c \
-	src/module/crsh-module.c \
-	src/module/crsh-module-manager.c \
-	src/module/crsh-module-info.c \
-	src/core/crsh-shell.c \
-	src/core/crsh-parser.c \
-	src/core/crsh-pipeline.c \
-	src/core/crsh-pipeline-stage.c \
-	src/core/crsh-environment.c \
-	src/core/crsh-history.c \
-	src/core/crsh-job-manager.c \
-	src/core/crsh-config.c \
-	src/core/crsh-io-context.c \
-	src/core/crsh-glob.c \
-	src/commands/crsh-command.c \
-	src/commands/crsh-cd-command.c \
-	src/commands/crsh-export-command.c \
-	src/commands/crsh-alias-command.c \
-	src/commands/crsh-source-command.c \
-	src/commands/crsh-history-command.c \
-	src/commands/crsh-jobs-command.c \
-	src/commands/crsh-type-command.c \
-	src/commands/crsh-set-command.c \
-	src/commands/crsh-exit-command.c \
-	src/executables/crsh-external-command.c \
-	src/executables/crsh-crispy-command.c \
-	src/executables/crsh-bash-eval.c \
-	src/executables/crsh-alias-exec.c \
-	src/boxed/crsh-token.c \
-	src/boxed/crsh-redirection.c \
-	src/boxed/crsh-completion.c \
-	src/boxed/crsh-pipeline-result.c \
-	src/boxed/crsh-bash-result.c
+	src/bacon-types.c \
+	src/interfaces/bacon-executable.c \
+	src/interfaces/bacon-input-filter.c \
+	src/interfaces/bacon-command-interceptor.c \
+	src/interfaces/bacon-output-filter.c \
+	src/interfaces/bacon-prompt-provider.c \
+	src/interfaces/bacon-completion-provider.c \
+	src/interfaces/bacon-directory-hook.c \
+	src/interfaces/bacon-variable-hook.c \
+	src/interfaces/bacon-job-hook.c \
+	src/interfaces/bacon-error-handler.c \
+	src/interfaces/bacon-pipeline-observer.c \
+	src/interfaces/bacon-signal-handler.c \
+	src/interfaces/bacon-startup-shutdown.c \
+	src/module/bacon-module.c \
+	src/module/bacon-module-manager.c \
+	src/module/bacon-module-info.c \
+	src/core/bacon-shell.c \
+	src/core/bacon-parser.c \
+	src/core/bacon-pipeline.c \
+	src/core/bacon-pipeline-stage.c \
+	src/core/bacon-environment.c \
+	src/core/bacon-history.c \
+	src/core/bacon-job-manager.c \
+	src/core/bacon-config.c \
+	src/core/bacon-io-context.c \
+	src/core/bacon-glob.c \
+	src/commands/bacon-command.c \
+	src/commands/bacon-cd-command.c \
+	src/commands/bacon-export-command.c \
+	src/commands/bacon-alias-command.c \
+	src/commands/bacon-source-command.c \
+	src/commands/bacon-history-command.c \
+	src/commands/bacon-jobs-command.c \
+	src/commands/bacon-type-command.c \
+	src/commands/bacon-set-command.c \
+	src/commands/bacon-exit-command.c \
+	src/executables/bacon-external-command.c \
+	src/executables/bacon-crispy-command.c \
+	src/executables/bacon-bash-eval.c \
+	src/executables/bacon-alias-exec.c \
+	src/boxed/bacon-token.c \
+	src/boxed/bacon-redirection.c \
+	src/boxed/bacon-completion.c \
+	src/boxed/bacon-pipeline-result.c \
+	src/boxed/bacon-bash-result.c
 
 # ── Header files (for GIR scanner and installation) ──────────────────
 
@@ -132,7 +132,7 @@ include rules.mk
 
 # ── Default target ───────────────────────────────────────────────────
 
-all: src/crsh-version.h deps/crispy/src/crispy-version.h lib crsh
+all: src/bacon-version.h deps/crispy/src/crispy-version.h lib bacon
 ifeq ($(BUILD_MODULES),1)
 all: modules
 endif
@@ -146,13 +146,13 @@ deps: $(YAMLGLIB_OBJS) $(CRISPY_OBJS)
 
 # ── Build the library ────────────────────────────────────────────────
 
-lib: src/crsh-version.h deps/crispy/src/crispy-version.h \
+lib: src/bacon-version.h deps/crispy/src/crispy-version.h \
      $(OUTDIR)/$(LIB_STATIC) $(OUTDIR)/$(LIB_SHARED_FULL) \
-     $(OUTDIR)/crsh-$(API_VERSION).pc
+     $(OUTDIR)/bacon-$(API_VERSION).pc
 
 # ── Build the executable ─────────────────────────────────────────────
 
-crsh: lib $(OUTDIR)/crsh
+bacon: lib $(OUTDIR)/bacon
 
 # ── Build GIR/typelib ────────────────────────────────────────────────
 
@@ -220,12 +220,12 @@ check-deps:
 
 .PHONY: help
 help:
-	@echo "CRSH - Crispy Shell"
+	@echo "BACON - Bourne-Again C Object Native"
 	@echo ""
 	@echo "Build targets:"
 	@echo "  all          - Build library, executable, and modules (default)"
 	@echo "  lib          - Build static and shared libraries"
-	@echo "  crsh         - Build the crsh executable"
+	@echo "  bacon         - Build the bacon executable"
 	@echo "  gir          - Generate GObject Introspection data"
 	@echo "  modules      - Build all first-party modules"
 	@echo "  deps         - Build yaml-glib and crispy dependencies"
@@ -251,7 +251,7 @@ help:
 	@echo "  help          - Show this help message"
 	@echo ""
 	@echo "Library:  lib$(PROJECT_NAME)-$(API_VERSION).so.$(VERSION)"
-	@echo "Binary:   crsh"
+	@echo "Binary:   bacon"
 
 # ── Dependency tracking (incremental builds) ─────────────────────────
 # Skip when cleaning to avoid regenerating headers that clean will delete

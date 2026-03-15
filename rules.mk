@@ -1,11 +1,11 @@
-# rules.mk - CRSH Build Rules
+# rules.mk - BACON Build Rules
 # Pattern rules and common build recipes
 #
 # Copyright (C) 2026
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 # ── Source dependencies on generated headers ─────────────────────────
-$(LIB_OBJS) $(MAIN_OBJ): src/crsh-version.h deps/crispy/src/crispy-version.h
+$(LIB_OBJS) $(MAIN_OBJ): src/bacon-version.h deps/crispy/src/crispy-version.h
 
 # ── Object file compilation ──────────────────────────────────────────
 
@@ -75,7 +75,7 @@ $(OUTDIR)/$(LIB_SHARED_FULL): $(LIB_OBJS) $(YAMLGLIB_OBJS) $(CRISPY_OBJS)
 
 # ── Executable ───────────────────────────────────────────────────────
 
-$(OUTDIR)/crsh: $(OBJDIR)/main.o $(OUTDIR)/$(LIB_SHARED_FULL)
+$(OUTDIR)/bacon: $(OBJDIR)/main.o $(OUTDIR)/$(LIB_SHARED_FULL)
 	$(CC) -o $@ $(OBJDIR)/main.o -L$(OUTDIR) -l$(LIB_NAME) $(LDFLAGS) -Wl,-rpath,'$$ORIGIN'
 
 # ── GIR generation ───────────────────────────────────────────────────
@@ -103,12 +103,12 @@ $(OUTDIR)/$(TYPELIB_FILE): $(OUTDIR)/$(GIR_FILE)
 # ── Generated files ──────────────────────────────────────────────────
 
 # Version header
-src/crsh-version.h: src/crsh-version.h.in
+src/bacon-version.h: src/bacon-version.h.in
 	sed \
-		-e 's|@CRSH_VERSION_MAJOR@|$(VERSION_MAJOR)|g' \
-		-e 's|@CRSH_VERSION_MINOR@|$(VERSION_MINOR)|g' \
-		-e 's|@CRSH_VERSION_MICRO@|$(VERSION_MICRO)|g' \
-		-e 's|@CRSH_VERSION@|$(VERSION)|g' \
+		-e 's|@BACON_VERSION_MAJOR@|$(VERSION_MAJOR)|g' \
+		-e 's|@BACON_VERSION_MINOR@|$(VERSION_MINOR)|g' \
+		-e 's|@BACON_VERSION_MICRO@|$(VERSION_MICRO)|g' \
+		-e 's|@BACON_VERSION@|$(VERSION)|g' \
 		$< > $@
 
 # Crispy version header
@@ -121,7 +121,7 @@ deps/crispy/src/crispy-version.h: deps/crispy/src/crispy-version.h.in
 		$< > $@
 
 # pkg-config file
-$(OUTDIR)/crsh-$(API_VERSION).pc: crsh-$(API_VERSION).pc.in | $(OUTDIR)
+$(OUTDIR)/bacon-$(API_VERSION).pc: bacon-$(API_VERSION).pc.in | $(OUTDIR)
 	sed \
 		-e 's|@PREFIX@|$(PREFIX)|g' \
 		-e 's|@LIBDIR@|$(LIBDIR)|g' \
@@ -160,12 +160,12 @@ $(OUTDIR)/modules:
 
 clean:
 	rm -rf $(BUILDDIR)/$(BUILD_TYPE)
-	rm -f src/crsh-version.h
+	rm -f src/bacon-version.h
 	rm -f deps/crispy/src/crispy-version.h
 
 clean-all:
 	rm -rf $(BUILDDIR)
-	rm -f src/crsh-version.h
+	rm -f src/bacon-version.h
 	rm -f deps/crispy/src/crispy-version.h
 
 # ── Installation rules ───────────────────────────────────────────────
@@ -182,9 +182,9 @@ endif
 
 install-bin: $(OBJDIR)/main.o $(OUTDIR)/$(LIB_SHARED_FULL)
 	$(MKDIR_P) $(DESTDIR)$(BINDIR)
-	$(CC) -o $(DESTDIR)$(BINDIR)/crsh $(OBJDIR)/main.o \
+	$(CC) -o $(DESTDIR)$(BINDIR)/bacon $(OBJDIR)/main.o \
 		-L$(OUTDIR) -l$(LIB_NAME) $(LDFLAGS) -Wl,-rpath,$(LIBDIR)
-	chmod 755 $(DESTDIR)$(BINDIR)/crsh
+	chmod 755 $(DESTDIR)$(BINDIR)/bacon
 
 install-lib: $(OUTDIR)/$(LIB_STATIC) $(OUTDIR)/$(LIB_SHARED_FULL)
 	$(MKDIR_P) $(DESTDIR)$(LIBDIR)
@@ -198,21 +198,21 @@ install-lib: $(OUTDIR)/$(LIB_STATIC) $(OUTDIR)/$(LIB_SHARED_FULL)
 	fi
 
 install-headers:
-	$(MKDIR_P) $(DESTDIR)$(INCLUDEDIR)/crsh
-	$(INSTALL_DATA) src/crsh-version.h $(DESTDIR)$(INCLUDEDIR)/crsh/
+	$(MKDIR_P) $(DESTDIR)$(INCLUDEDIR)/bacon
+	$(INSTALL_DATA) src/bacon-version.h $(DESTDIR)$(INCLUDEDIR)/bacon/
 	@for dir in core interfaces module commands executables boxed; do \
 		if ls src/$$dir/*.h >/dev/null 2>&1; then \
-			$(MKDIR_P) $(DESTDIR)$(INCLUDEDIR)/crsh/$$dir; \
-			$(INSTALL_DATA) src/$$dir/*.h $(DESTDIR)$(INCLUDEDIR)/crsh/$$dir/; \
+			$(MKDIR_P) $(DESTDIR)$(INCLUDEDIR)/bacon/$$dir; \
+			$(INSTALL_DATA) src/$$dir/*.h $(DESTDIR)$(INCLUDEDIR)/bacon/$$dir/; \
 		fi; \
 	done
 	@if ls src/*.h >/dev/null 2>&1; then \
-		$(INSTALL_DATA) src/*.h $(DESTDIR)$(INCLUDEDIR)/crsh/; \
+		$(INSTALL_DATA) src/*.h $(DESTDIR)$(INCLUDEDIR)/bacon/; \
 	fi
 
-install-pc: $(OUTDIR)/crsh-$(API_VERSION).pc
+install-pc: $(OUTDIR)/bacon-$(API_VERSION).pc
 	$(MKDIR_P) $(DESTDIR)$(PKGCONFIGDIR)
-	$(INSTALL_DATA) $(OUTDIR)/crsh-$(API_VERSION).pc $(DESTDIR)$(PKGCONFIGDIR)/
+	$(INSTALL_DATA) $(OUTDIR)/bacon-$(API_VERSION).pc $(DESTDIR)$(PKGCONFIGDIR)/
 
 install-gir: $(OUTDIR)/$(GIR_FILE) $(OUTDIR)/$(TYPELIB_FILE)
 	$(MKDIR_P) $(DESTDIR)$(GIRDIR)
@@ -232,13 +232,13 @@ install-modules:
 
 .PHONY: uninstall
 uninstall:
-	rm -f $(DESTDIR)$(BINDIR)/crsh
+	rm -f $(DESTDIR)$(BINDIR)/bacon
 	rm -f $(DESTDIR)$(LIBDIR)/$(LIB_STATIC)
 	rm -f $(DESTDIR)$(LIBDIR)/$(LIB_SHARED_FULL)
 	rm -f $(DESTDIR)$(LIBDIR)/$(LIB_SHARED_MAJOR)
 	rm -f $(DESTDIR)$(LIBDIR)/$(LIB_SHARED)
-	rm -rf $(DESTDIR)$(INCLUDEDIR)/crsh
-	rm -f $(DESTDIR)$(PKGCONFIGDIR)/crsh-$(API_VERSION).pc
+	rm -rf $(DESTDIR)$(INCLUDEDIR)/bacon
+	rm -f $(DESTDIR)$(PKGCONFIGDIR)/bacon-$(API_VERSION).pc
 	rm -f $(DESTDIR)$(GIRDIR)/$(GIR_FILE)
 	rm -f $(DESTDIR)$(TYPELIBDIR)/$(TYPELIB_FILE)
 	rm -rf $(DESTDIR)$(MODULEDIR)

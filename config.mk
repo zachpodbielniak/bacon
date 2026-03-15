@@ -1,5 +1,5 @@
-# config.mk - CRSH Configuration
-# Crispy Shell - A GLib/GObject-native login shell
+# config.mk - BACON Configuration
+# Bourne-Again C Object Native - A GLib/GObject-native login shell
 #
 # Copyright (C) 2026
 # SPDX-License-Identifier: AGPL-3.0-or-later
@@ -10,7 +10,7 @@
 #   make PREFIX=/usr/local
 
 # ── Project info ──────────────────────────────────────────────────────
-PROJECT_NAME := crsh
+PROJECT_NAME := bacon
 VERSION_MAJOR := 0
 VERSION_MINOR := 1
 VERSION_MICRO := 0
@@ -28,7 +28,7 @@ LIBDIR ?= $(PREFIX)/$(LIBDIR_SUFFIX)
 
 INCLUDEDIR ?= $(PREFIX)/include
 DATADIR ?= $(PREFIX)/share
-MODULEDIR ?= $(LIBDIR)/crsh/modules
+MODULEDIR ?= $(LIBDIR)/bacon/modules
 SYSCONFDIR ?= /etc
 PKGCONFIGDIR ?= $(LIBDIR)/pkgconfig
 GIRDIR ?= $(DATADIR)/gir-1.0
@@ -78,15 +78,15 @@ WARNINGS := -Wall -Wextra -Wno-unused-parameter -Wformat=2 -Wshadow
 # ── Base compiler flags ─────────────────────────────────────────────
 CFLAGS_BASE := $(CSTD) $(WARNINGS)
 CFLAGS_BASE += -fPIC
-CFLAGS_BASE += -DCRSH_VERSION=\"$(VERSION)\"
-CFLAGS_BASE += -DCRSH_VERSION_MAJOR=$(VERSION_MAJOR)
-CFLAGS_BASE += -DCRSH_VERSION_MINOR=$(VERSION_MINOR)
-CFLAGS_BASE += -DCRSH_VERSION_MICRO=$(VERSION_MICRO)
-CFLAGS_BASE += -DCRSH_MODULEDIR=\"$(MODULEDIR)\"
-CFLAGS_BASE += -DCRSH_SYSCONFDIR=\"$(SYSCONFDIR)\"
-CFLAGS_BASE += -DCRSH_DATADIR=\"$(DATADIR)\"
-CFLAGS_BASE += -DCRSH_DEV_MODULE_DIR=\"$(CURDIR)/$(OUTDIR)/modules\"
-CFLAGS_BASE += -DG_LOG_DOMAIN=\"Crsh\"
+CFLAGS_BASE += -DBACON_VERSION=\"$(VERSION)\"
+CFLAGS_BASE += -DBACON_VERSION_MAJOR=$(VERSION_MAJOR)
+CFLAGS_BASE += -DBACON_VERSION_MINOR=$(VERSION_MINOR)
+CFLAGS_BASE += -DBACON_VERSION_MICRO=$(VERSION_MICRO)
+CFLAGS_BASE += -DBACON_MODULEDIR=\"$(MODULEDIR)\"
+CFLAGS_BASE += -DBACON_SYSCONFDIR=\"$(SYSCONFDIR)\"
+CFLAGS_BASE += -DBACON_DATADIR=\"$(DATADIR)\"
+CFLAGS_BASE += -DBACON_DEV_MODULE_DIR=\"$(CURDIR)/$(OUTDIR)/modules\"
+CFLAGS_BASE += -DG_LOG_DOMAIN=\"Bacon\"
 
 # ── Debug/Release flags ─────────────────────────────────────────────
 ifeq ($(DEBUG),1)
@@ -140,17 +140,17 @@ CFLAGS := $(CFLAGS_BASE) $(CFLAGS_BUILD) $(CFLAGS_INC) $(CFLAGS_DEPS)
 
 # ── Linker flags ────────────────────────────────────────────────────
 LDFLAGS := $(LDFLAGS_DEPS) $(LDFLAGS_ASAN) $(LDFLAGS_UBSAN)
-LDFLAGS_SHARED := -shared -Wl,-soname,libcrsh-$(API_VERSION).so.$(VERSION_MAJOR)
+LDFLAGS_SHARED := -shared -Wl,-soname,libbacon-$(API_VERSION).so.$(VERSION_MAJOR)
 
 # ── Library names ────────────────────────────────────────────────────
-LIB_NAME := crsh-$(API_VERSION)
+LIB_NAME := bacon-$(API_VERSION)
 LIB_STATIC := lib$(LIB_NAME).a
 LIB_SHARED := lib$(LIB_NAME).so
 LIB_SHARED_FULL := lib$(LIB_NAME).so.$(VERSION)
 LIB_SHARED_MAJOR := lib$(LIB_NAME).so.$(VERSION_MAJOR)
 
 # ── GIR settings ────────────────────────────────────────────────────
-GIR_NAMESPACE := Crsh
+GIR_NAMESPACE := Bacon
 GIR_VERSION := $(API_VERSION)
 GIR_FILE := $(GIR_NAMESPACE)-$(GIR_VERSION).gir
 TYPELIB_FILE := $(GIR_NAMESPACE)-$(GIR_VERSION).typelib
@@ -168,7 +168,7 @@ MODULE_LDFLAGS := -shared -fPIC
 # ── Print configuration ─────────────────────────────────────────────
 .PHONY: show-config
 show-config:
-	@echo "CRSH Build Configuration"
+	@echo "BACON Build Configuration"
 	@echo "========================"
 	@echo "Version:        $(VERSION)"
 	@echo "API Version:    $(API_VERSION)"

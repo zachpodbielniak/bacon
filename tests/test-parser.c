@@ -5,20 +5,20 @@
 
 /* test-parser.c - Tests for the parser/tokenizer */
 
-#define CRSH_COMPILATION
+#define BACON_COMPILATION
 
 #include <glib.h>
 #include <string.h>
 #include <stdlib.h>
 
-#include "../src/crsh-types.h"
-#include "../src/boxed/crsh-token.h"
+#include "../src/bacon-types.h"
+#include "../src/boxed/bacon-token.h"
 
 /*
  * Minimal tokenizer for testing purposes.
  *
- * The full CrshParser is not yet connected, so we implement a
- * lightweight tokenizer here that exercises the CrshToken boxed
+ * The full BaconParser is not yet connected, so we implement a
+ * lightweight tokenizer here that exercises the BaconToken boxed
  * type and demonstrates the expected token output.
  */
 
@@ -47,7 +47,7 @@ lexer_skip_whitespace(Lexer *lex)
     }
 }
 
-static CrshToken *
+static BaconToken *
 lexer_next(Lexer *lex)
 {
     const gchar *s;
@@ -61,84 +61,84 @@ lexer_next(Lexer *lex)
     c = *s;
 
     if (c == '\0') {
-        return crsh_token_new(CRSH_TOKEN_EOF, "", lex->line, start_col, 0);
+        return bacon_token_new(BACON_TOKEN_EOF, "", lex->line, start_col, 0);
     }
 
     if (c == '\n') {
         lex->pos++;
         lex->line++;
         lex->column = 1;
-        return crsh_token_new(CRSH_TOKEN_NEWLINE, "\n", lex->line - 1, start_col, 1);
+        return bacon_token_new(BACON_TOKEN_NEWLINE, "\n", lex->line - 1, start_col, 1);
     }
 
     /* Two-character operators */
     if (c == '&' && s[1] == '&') {
         lex->pos += 2;
         lex->column += 2;
-        return crsh_token_new(CRSH_TOKEN_AND, "&&", lex->line, start_col, 2);
+        return bacon_token_new(BACON_TOKEN_AND, "&&", lex->line, start_col, 2);
     }
     if (c == '|' && s[1] == '|') {
         lex->pos += 2;
         lex->column += 2;
-        return crsh_token_new(CRSH_TOKEN_OR, "||", lex->line, start_col, 2);
+        return bacon_token_new(BACON_TOKEN_OR, "||", lex->line, start_col, 2);
     }
     if (c == '>' && s[1] == '>') {
         lex->pos += 2;
         lex->column += 2;
-        return crsh_token_new(CRSH_TOKEN_REDIRECT_APPEND, ">>", lex->line, start_col, 2);
+        return bacon_token_new(BACON_TOKEN_REDIRECT_APPEND, ">>", lex->line, start_col, 2);
     }
     if (c == '<' && s[1] == '<') {
         lex->pos += 2;
         lex->column += 2;
-        return crsh_token_new(CRSH_TOKEN_HEREDOC, "<<", lex->line, start_col, 2);
+        return bacon_token_new(BACON_TOKEN_HEREDOC, "<<", lex->line, start_col, 2);
     }
     if (c == '2' && s[1] == '>') {
         lex->pos += 2;
         lex->column += 2;
-        return crsh_token_new(CRSH_TOKEN_REDIRECT_ERR, "2>", lex->line, start_col, 2);
+        return bacon_token_new(BACON_TOKEN_REDIRECT_ERR, "2>", lex->line, start_col, 2);
     }
 
     /* Single-character operators */
     if (c == '|') {
         lex->pos++;
         lex->column++;
-        return crsh_token_new(CRSH_TOKEN_PIPE, "|", lex->line, start_col, 1);
+        return bacon_token_new(BACON_TOKEN_PIPE, "|", lex->line, start_col, 1);
     }
     if (c == '&') {
         lex->pos++;
         lex->column++;
-        return crsh_token_new(CRSH_TOKEN_AMPERSAND, "&", lex->line, start_col, 1);
+        return bacon_token_new(BACON_TOKEN_AMPERSAND, "&", lex->line, start_col, 1);
     }
     if (c == ';') {
         lex->pos++;
         lex->column++;
-        return crsh_token_new(CRSH_TOKEN_SEMICOLON, ";", lex->line, start_col, 1);
+        return bacon_token_new(BACON_TOKEN_SEMICOLON, ";", lex->line, start_col, 1);
     }
     if (c == '>') {
         lex->pos++;
         lex->column++;
-        return crsh_token_new(CRSH_TOKEN_REDIRECT_OUT, ">", lex->line, start_col, 1);
+        return bacon_token_new(BACON_TOKEN_REDIRECT_OUT, ">", lex->line, start_col, 1);
     }
     if (c == '<') {
         lex->pos++;
         lex->column++;
-        return crsh_token_new(CRSH_TOKEN_REDIRECT_IN, "<", lex->line, start_col, 1);
+        return bacon_token_new(BACON_TOKEN_REDIRECT_IN, "<", lex->line, start_col, 1);
     }
     if (c == '(') {
         lex->pos++;
         lex->column++;
-        return crsh_token_new(CRSH_TOKEN_LPAREN, "(", lex->line, start_col, 1);
+        return bacon_token_new(BACON_TOKEN_LPAREN, "(", lex->line, start_col, 1);
     }
     if (c == ')') {
         lex->pos++;
         lex->column++;
-        return crsh_token_new(CRSH_TOKEN_RPAREN, ")", lex->line, start_col, 1);
+        return bacon_token_new(BACON_TOKEN_RPAREN, ")", lex->line, start_col, 1);
     }
 
     /* Quoted strings */
     if (c == '"') {
         GString *buf;
-        CrshToken *token;
+        BaconToken *token;
 
         buf = g_string_new(NULL);
         lex->pos++;
@@ -159,7 +159,7 @@ lexer_next(Lexer *lex)
             lex->column++;
         }
 
-        token = crsh_token_new(CRSH_TOKEN_WORD, buf->str, lex->line,
+        token = bacon_token_new(BACON_TOKEN_WORD, buf->str, lex->line,
                                 start_col, (guint)buf->len);
         g_string_free(buf, TRUE);
         return token;
@@ -167,7 +167,7 @@ lexer_next(Lexer *lex)
 
     if (c == '\'') {
         GString *buf;
-        CrshToken *token;
+        BaconToken *token;
 
         buf = g_string_new(NULL);
         lex->pos++;
@@ -184,7 +184,7 @@ lexer_next(Lexer *lex)
             lex->column++;
         }
 
-        token = crsh_token_new(CRSH_TOKEN_WORD, buf->str, lex->line,
+        token = bacon_token_new(BACON_TOKEN_WORD, buf->str, lex->line,
                                 start_col, (guint)buf->len);
         g_string_free(buf, TRUE);
         return token;
@@ -193,7 +193,7 @@ lexer_next(Lexer *lex)
     /* Regular word */
     {
         GString *buf;
-        CrshToken *token;
+        BaconToken *token;
 
         buf = g_string_new(NULL);
 
@@ -219,7 +219,7 @@ lexer_next(Lexer *lex)
             lex->column++;
         }
 
-        token = crsh_token_new(CRSH_TOKEN_WORD, buf->str, lex->line,
+        token = bacon_token_new(BACON_TOKEN_WORD, buf->str, lex->line,
                                 start_col, (guint)buf->len);
         g_string_free(buf, TRUE);
         return token;
@@ -231,15 +231,15 @@ tokenize(const gchar *input)
 {
     Lexer lex;
     GPtrArray *tokens;
-    CrshToken *tok;
+    BaconToken *tok;
 
-    tokens = g_ptr_array_new_with_free_func((GDestroyNotify)crsh_token_free);
+    tokens = g_ptr_array_new_with_free_func((GDestroyNotify)bacon_token_free);
     lexer_init(&lex, input);
 
     do {
         tok = lexer_next(&lex);
         g_ptr_array_add(tokens, tok);
-    } while (crsh_token_get_token_type(tok) != CRSH_TOKEN_EOF);
+    } while (bacon_token_get_token_type(tok) != BACON_TOKEN_EOF);
 
     return tokens;
 }
@@ -290,7 +290,7 @@ static void
 test_tokenize_simple(void)
 {
     GPtrArray *tokens;
-    CrshToken *tok;
+    BaconToken *tok;
 
     tokens = tokenize("ls -la");
 
@@ -298,15 +298,15 @@ test_tokenize_simple(void)
     g_assert_cmpuint(tokens->len, ==, 3);
 
     tok = g_ptr_array_index(tokens, 0);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_WORD);
-    g_assert_cmpstr(crsh_token_get_text(tok), ==, "ls");
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_WORD);
+    g_assert_cmpstr(bacon_token_get_text(tok), ==, "ls");
 
     tok = g_ptr_array_index(tokens, 1);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_WORD);
-    g_assert_cmpstr(crsh_token_get_text(tok), ==, "-la");
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_WORD);
+    g_assert_cmpstr(bacon_token_get_text(tok), ==, "-la");
 
     tok = g_ptr_array_index(tokens, 2);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_EOF);
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_EOF);
 
     g_ptr_array_unref(tokens);
 }
@@ -315,7 +315,7 @@ static void
 test_tokenize_pipe(void)
 {
     GPtrArray *tokens;
-    CrshToken *tok;
+    BaconToken *tok;
 
     tokens = tokenize("ls | grep foo");
 
@@ -323,22 +323,22 @@ test_tokenize_pipe(void)
     g_assert_cmpuint(tokens->len, ==, 5);
 
     tok = g_ptr_array_index(tokens, 0);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_WORD);
-    g_assert_cmpstr(crsh_token_get_text(tok), ==, "ls");
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_WORD);
+    g_assert_cmpstr(bacon_token_get_text(tok), ==, "ls");
 
     tok = g_ptr_array_index(tokens, 1);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_PIPE);
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_PIPE);
 
     tok = g_ptr_array_index(tokens, 2);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_WORD);
-    g_assert_cmpstr(crsh_token_get_text(tok), ==, "grep");
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_WORD);
+    g_assert_cmpstr(bacon_token_get_text(tok), ==, "grep");
 
     tok = g_ptr_array_index(tokens, 3);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_WORD);
-    g_assert_cmpstr(crsh_token_get_text(tok), ==, "foo");
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_WORD);
+    g_assert_cmpstr(bacon_token_get_text(tok), ==, "foo");
 
     tok = g_ptr_array_index(tokens, 4);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_EOF);
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_EOF);
 
     g_ptr_array_unref(tokens);
 }
@@ -347,7 +347,7 @@ static void
 test_tokenize_redirect(void)
 {
     GPtrArray *tokens;
-    CrshToken *tok;
+    BaconToken *tok;
 
     tokens = tokenize("echo hello > file");
 
@@ -355,19 +355,19 @@ test_tokenize_redirect(void)
     g_assert_cmpuint(tokens->len, ==, 5);
 
     tok = g_ptr_array_index(tokens, 0);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_WORD);
-    g_assert_cmpstr(crsh_token_get_text(tok), ==, "echo");
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_WORD);
+    g_assert_cmpstr(bacon_token_get_text(tok), ==, "echo");
 
     tok = g_ptr_array_index(tokens, 1);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_WORD);
-    g_assert_cmpstr(crsh_token_get_text(tok), ==, "hello");
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_WORD);
+    g_assert_cmpstr(bacon_token_get_text(tok), ==, "hello");
 
     tok = g_ptr_array_index(tokens, 2);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_REDIRECT_OUT);
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_REDIRECT_OUT);
 
     tok = g_ptr_array_index(tokens, 3);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_WORD);
-    g_assert_cmpstr(crsh_token_get_text(tok), ==, "file");
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_WORD);
+    g_assert_cmpstr(bacon_token_get_text(tok), ==, "file");
 
     g_ptr_array_unref(tokens);
 }
@@ -376,7 +376,7 @@ static void
 test_tokenize_and_or(void)
 {
     GPtrArray *tokens;
-    CrshToken *tok;
+    BaconToken *tok;
 
     tokens = tokenize("cmd1 && cmd2 || cmd3");
 
@@ -384,22 +384,22 @@ test_tokenize_and_or(void)
     g_assert_cmpuint(tokens->len, ==, 6);
 
     tok = g_ptr_array_index(tokens, 0);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_WORD);
-    g_assert_cmpstr(crsh_token_get_text(tok), ==, "cmd1");
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_WORD);
+    g_assert_cmpstr(bacon_token_get_text(tok), ==, "cmd1");
 
     tok = g_ptr_array_index(tokens, 1);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_AND);
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_AND);
 
     tok = g_ptr_array_index(tokens, 2);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_WORD);
-    g_assert_cmpstr(crsh_token_get_text(tok), ==, "cmd2");
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_WORD);
+    g_assert_cmpstr(bacon_token_get_text(tok), ==, "cmd2");
 
     tok = g_ptr_array_index(tokens, 3);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_OR);
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_OR);
 
     tok = g_ptr_array_index(tokens, 4);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_WORD);
-    g_assert_cmpstr(crsh_token_get_text(tok), ==, "cmd3");
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_WORD);
+    g_assert_cmpstr(bacon_token_get_text(tok), ==, "cmd3");
 
     g_ptr_array_unref(tokens);
 }
@@ -408,7 +408,7 @@ static void
 test_tokenize_quotes(void)
 {
     GPtrArray *tokens;
-    CrshToken *tok;
+    BaconToken *tok;
 
     tokens = tokenize("echo \"hello world\"");
 
@@ -416,12 +416,12 @@ test_tokenize_quotes(void)
     g_assert_cmpuint(tokens->len, ==, 3);
 
     tok = g_ptr_array_index(tokens, 0);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_WORD);
-    g_assert_cmpstr(crsh_token_get_text(tok), ==, "echo");
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_WORD);
+    g_assert_cmpstr(bacon_token_get_text(tok), ==, "echo");
 
     tok = g_ptr_array_index(tokens, 1);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_WORD);
-    g_assert_cmpstr(crsh_token_get_text(tok), ==, "hello world");
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_WORD);
+    g_assert_cmpstr(bacon_token_get_text(tok), ==, "hello world");
 
     g_ptr_array_unref(tokens);
 }
@@ -430,7 +430,7 @@ static void
 test_tokenize_single_quotes(void)
 {
     GPtrArray *tokens;
-    CrshToken *tok;
+    BaconToken *tok;
 
     tokens = tokenize("echo 'hello world'");
 
@@ -438,12 +438,12 @@ test_tokenize_single_quotes(void)
     g_assert_cmpuint(tokens->len, ==, 3);
 
     tok = g_ptr_array_index(tokens, 0);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_WORD);
-    g_assert_cmpstr(crsh_token_get_text(tok), ==, "echo");
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_WORD);
+    g_assert_cmpstr(bacon_token_get_text(tok), ==, "echo");
 
     tok = g_ptr_array_index(tokens, 1);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_WORD);
-    g_assert_cmpstr(crsh_token_get_text(tok), ==, "hello world");
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_WORD);
+    g_assert_cmpstr(bacon_token_get_text(tok), ==, "hello world");
 
     g_ptr_array_unref(tokens);
 }
@@ -452,7 +452,7 @@ static void
 test_tokenize_escaped(void)
 {
     GPtrArray *tokens;
-    CrshToken *tok;
+    BaconToken *tok;
 
     tokens = tokenize("echo hello\\ world");
 
@@ -460,12 +460,12 @@ test_tokenize_escaped(void)
     g_assert_cmpuint(tokens->len, ==, 3);
 
     tok = g_ptr_array_index(tokens, 0);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_WORD);
-    g_assert_cmpstr(crsh_token_get_text(tok), ==, "echo");
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_WORD);
+    g_assert_cmpstr(bacon_token_get_text(tok), ==, "echo");
 
     tok = g_ptr_array_index(tokens, 1);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_WORD);
-    g_assert_cmpstr(crsh_token_get_text(tok), ==, "hello world");
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_WORD);
+    g_assert_cmpstr(bacon_token_get_text(tok), ==, "hello world");
 
     g_ptr_array_unref(tokens);
 }
@@ -474,7 +474,7 @@ static void
 test_tokenize_background(void)
 {
     GPtrArray *tokens;
-    CrshToken *tok;
+    BaconToken *tok;
 
     tokens = tokenize("cmd &");
 
@@ -482,11 +482,11 @@ test_tokenize_background(void)
     g_assert_cmpuint(tokens->len, ==, 3);
 
     tok = g_ptr_array_index(tokens, 0);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_WORD);
-    g_assert_cmpstr(crsh_token_get_text(tok), ==, "cmd");
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_WORD);
+    g_assert_cmpstr(bacon_token_get_text(tok), ==, "cmd");
 
     tok = g_ptr_array_index(tokens, 1);
-    g_assert_cmpint(crsh_token_get_token_type(tok), ==, CRSH_TOKEN_AMPERSAND);
+    g_assert_cmpint(bacon_token_get_token_type(tok), ==, BACON_TOKEN_AMPERSAND);
 
     g_ptr_array_unref(tokens);
 }
@@ -533,7 +533,7 @@ test_expand_variable_test(void)
     g_free(result);
 
     /* Non-existent variable expands to empty */
-    result = expand_variable("$CRSH_NONEXISTENT_VAR_12345");
+    result = expand_variable("$BACON_NONEXISTENT_VAR_12345");
     g_assert_cmpstr(result, ==, "");
     g_free(result);
 }

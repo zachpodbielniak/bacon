@@ -1,0 +1,235 @@
+/*
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+/* bacon-shell.h - Top-level shell object */
+
+#ifndef BACON_SHELL_H
+#define BACON_SHELL_H
+
+#if !defined(BACON_INSIDE) && !defined(BACON_COMPILATION)
+#error "Only <bacon.h> can be included directly."
+#endif
+
+#include <glib-object.h>
+#include "../bacon-types.h"
+
+G_BEGIN_DECLS
+
+#define BACON_TYPE_SHELL (bacon_shell_get_type())
+
+G_DECLARE_FINAL_TYPE(BaconShell, bacon_shell, BACON, SHELL, GObject)
+
+/**
+ * bacon_shell_new:
+ * @flags: initial #BaconFlags controlling shell behavior
+ *
+ * Creates a new #BaconShell with the given flags.  All sub-objects
+ * (environment, history, job manager, module manager, parser, config)
+ * are created automatically.
+ *
+ * Returns: (transfer full): a new #BaconShell
+ */
+BaconShell *bacon_shell_new (BaconFlags flags);
+
+/**
+ * bacon_shell_run:
+ * @self: a #BaconShell
+ *
+ * Enters the main read-eval-print loop.  This method blocks until
+ * the shell exits (via bacon_shell_quit(), EOF, or "exit" builtin).
+ * Uses readline for interactive input.
+ */
+void bacon_shell_run (BaconShell *self);
+
+/**
+ * bacon_shell_execute_line:
+ * @self: a #BaconShell
+ * @text: a command line to execute
+ *
+ * Parses and executes a single command line.  This is the entry
+ * point for both interactive and scripted execution.
+ *
+ * Returns: the exit code of the last command
+ */
+gint bacon_shell_execute_line (BaconShell   *self,
+                                const gchar *text);
+
+/**
+ * bacon_shell_register_builtin:
+ * @self: a #BaconShell
+ * @name: the builtin command name
+ * @command: (transfer none): a #BaconCommand implementing the builtin
+ *
+ * Registers a builtin command with the shell.  If a builtin with
+ * the same name already exists it is replaced.
+ */
+void bacon_shell_register_builtin (BaconShell   *self,
+                                    const gchar *name,
+                                    BaconCommand *command);
+
+/**
+ * bacon_shell_lookup_command:
+ * @self: a #BaconShell
+ * @name: the command name to look up
+ *
+ * Resolves @name by searching builtins, then shell functions, then
+ * the PATH.  Returns the first matching #BaconExecutable.
+ *
+ * Returns: (transfer full) (nullable): a #BaconExecutable, or %NULL
+ *     if the command was not found.  The caller owns the reference.
+ */
+BaconExecutable *bacon_shell_lookup_command (BaconShell   *self,
+                                             const gchar *name);
+
+/**
+ * bacon_shell_get_alias:
+ * @self: a #BaconShell
+ * @name: the alias name
+ *
+ * Retrieves the expansion for alias @name.
+ *
+ * Returns: (transfer none) (nullable): the alias value, or %NULL
+ */
+const gchar *bacon_shell_get_alias (BaconShell   *self,
+                                     const gchar *name);
+
+/**
+ * bacon_shell_set_alias:
+ * @self: a #BaconShell
+ * @name: the alias name
+ * @value: the alias expansion text
+ *
+ * Defines or replaces an alias.
+ */
+void bacon_shell_set_alias (BaconShell   *self,
+                             const gchar *name,
+                             const gchar *value);
+
+/**
+ * bacon_shell_remove_alias:
+ * @self: a #BaconShell
+ * @name: the alias name to remove
+ *
+ * Removes the alias @name.
+ */
+void bacon_shell_remove_alias (BaconShell   *self,
+                                const gchar *name);
+
+/**
+ * bacon_shell_source_file:
+ * @self: a #BaconShell
+ * @path: path to the file to source
+ * @error: return location for a #GError, or %NULL
+ *
+ * Reads and executes each line of the file at @path in the current
+ * shell context (equivalent to ". path").
+ *
+ * Returns: %TRUE on success, %FALSE on error
+ */
+gboolean bacon_shell_source_file (BaconShell    *self,
+                                   const gchar  *path,
+                                   GError      **error);
+
+/**
+ * bacon_shell_get_environment:
+ * @self: a #BaconShell
+ *
+ * Returns the shell's environment.
+ *
+ * Returns: (transfer none): the #BaconEnvironment
+ */
+BaconEnvironment *bacon_shell_get_environment (BaconShell *self);
+
+/**
+ * bacon_shell_get_history:
+ * @self: a #BaconShell
+ *
+ * Returns the shell's command history.
+ *
+ * Returns: (transfer none): the #BaconHistory
+ */
+BaconHistory *bacon_shell_get_history (BaconShell *self);
+
+/**
+ * bacon_shell_get_job_manager:
+ * @self: a #BaconShell
+ *
+ * Returns the shell's job manager.
+ *
+ * Returns: (transfer none): the #BaconJobManager
+ */
+BaconJobManager *bacon_shell_get_job_manager (BaconShell *self);
+
+/**
+ * bacon_shell_get_module_manager:
+ * @self: a #BaconShell
+ *
+ * Returns the shell's module manager.
+ *
+ * Returns: (transfer none) (nullable): the #BaconModuleManager
+ */
+BaconModuleManager *bacon_shell_get_module_manager (BaconShell *self);
+
+/**
+ * bacon_shell_get_config:
+ * @self: a #BaconShell
+ *
+ * Returns the shell's configuration.
+ *
+ * Returns: (transfer none): the #BaconConfig
+ */
+BaconConfig *bacon_shell_get_config (BaconShell *self);
+
+/**
+ * bacon_shell_get_flags:
+ * @self: a #BaconShell
+ *
+ * Returns the current shell flags.
+ *
+ * Returns: the #BaconFlags
+ */
+BaconFlags bacon_shell_get_flags (BaconShell *self);
+
+/**
+ * bacon_shell_set_flags:
+ * @self: a #BaconShell
+ * @flags: the new flags
+ *
+ * Sets the shell flags.
+ */
+void bacon_shell_set_flags (BaconShell *self,
+                             BaconFlags  flags);
+
+/**
+ * bacon_shell_get_last_exit_code:
+ * @self: a #BaconShell
+ *
+ * Returns the exit code of the last executed command ($?).
+ *
+ * Returns: the exit code
+ */
+gint bacon_shell_get_last_exit_code (BaconShell *self);
+
+/**
+ * bacon_shell_set_last_exit_code:
+ * @self: a #BaconShell
+ * @code: the exit code
+ *
+ * Sets the last exit code.
+ */
+void bacon_shell_set_last_exit_code (BaconShell *self,
+                                      gint       code);
+
+/**
+ * bacon_shell_quit:
+ * @self: a #BaconShell
+ *
+ * Signals the shell to exit its main loop.
+ */
+void bacon_shell_quit (BaconShell *self);
+
+G_END_DECLS
+
+#endif /* BACON_SHELL_H */

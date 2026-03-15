@@ -1,0 +1,109 @@
+/*
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+/* bacon-parser.h - Shell command parser */
+
+#ifndef BACON_PARSER_H
+#define BACON_PARSER_H
+
+#if !defined(BACON_INSIDE) && !defined(BACON_COMPILATION)
+#error "Only <bacon.h> can be included directly."
+#endif
+
+#include <glib-object.h>
+#include "../bacon-types.h"
+
+G_BEGIN_DECLS
+
+#define BACON_TYPE_PARSER (bacon_parser_get_type())
+
+G_DECLARE_FINAL_TYPE(BaconParser, bacon_parser, BACON, PARSER, GObject)
+
+/**
+ * bacon_parser_new:
+ * @shell: (transfer none): the owning #BaconShell (weak reference)
+ *
+ * Creates a new #BaconParser associated with @shell.
+ *
+ * Returns: (transfer full): a new #BaconParser
+ */
+BaconParser *bacon_parser_new (BaconShell *shell);
+
+/**
+ * bacon_parser_parse:
+ * @self: a #BaconParser
+ * @text: the command line text to parse
+ * @error: return location for a #GError, or %NULL
+ *
+ * Parses @text into a list of #BaconPipeline objects.  Multiple
+ * pipelines are produced when the input contains ;, &&, or ||
+ * operators.
+ *
+ * Returns: (transfer full) (element-type BaconPipeline) (nullable):
+ *     a #GPtrArray of #BaconPipeline, or %NULL on parse error.
+ *     Free the array with g_ptr_array_unref().
+ */
+GPtrArray *bacon_parser_parse (BaconParser   *self,
+                               const gchar  *text,
+                               GError      **error);
+
+/**
+ * bacon_parser_tokenize:
+ * @self: a #BaconParser
+ * @text: the text to tokenize
+ *
+ * Splits @text into a flat array of #BaconToken.  This is the
+ * lexer pass before the parser groups tokens into pipelines.
+ *
+ * Returns: (transfer full) (element-type BaconToken): a #GPtrArray
+ *     of #BaconToken.  Free with g_ptr_array_unref().
+ */
+GPtrArray *bacon_parser_tokenize (BaconParser  *self,
+                                  const gchar *text);
+
+/**
+ * bacon_parser_expand_variables:
+ * @self: a #BaconParser
+ * @text: the text containing $VAR references
+ * @env: the #BaconEnvironment to look up values in
+ *
+ * Expands variable references ($VAR, ${VAR}, ${VAR:-default})
+ * in @text.
+ *
+ * Returns: (transfer full): a newly-allocated string with variables
+ *     expanded.  Free with g_free().
+ */
+gchar *bacon_parser_expand_variables (BaconParser      *self,
+                                      const gchar     *text,
+                                      BaconEnvironment *env);
+
+/**
+ * bacon_parser_expand_glob:
+ * @self: a #BaconParser
+ * @pattern: a glob pattern
+ *
+ * Expands a glob pattern against the filesystem.
+ *
+ * Returns: (transfer full) (element-type utf8): a #GPtrArray of
+ *     matching paths.  Free with g_ptr_array_unref().
+ */
+GPtrArray *bacon_parser_expand_glob (BaconParser  *self,
+                                     const gchar *pattern);
+
+/**
+ * bacon_parser_expand_tilde:
+ * @self: a #BaconParser
+ * @text: a string possibly starting with ~
+ *
+ * Expands a leading ~ to the user's home directory.
+ *
+ * Returns: (transfer full): the expanded string.  Free with g_free().
+ */
+gchar *bacon_parser_expand_tilde (BaconParser  *self,
+                                   const gchar *text);
+
+G_END_DECLS
+
+#endif /* BACON_PARSER_H */

@@ -3,9 +3,9 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
-/* main.c - crsh entry point */
+/* main.c - bacon entry point */
 
-#define CRSH_COMPILATION
+#define BACON_COMPILATION
 
 #include <glib.h>
 #include <glib-object.h>
@@ -18,25 +18,25 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 
-#include "crsh-types.h"
-#include "core/crsh-shell.h"
-#include "core/crsh-environment.h"
-#include "core/crsh-parser.h"
-#include "commands/crsh-cd-command.h"
-#include "commands/crsh-export-command.h"
-#include "commands/crsh-alias-command.h"
-#include "commands/crsh-source-command.h"
-#include "commands/crsh-history-command.h"
-#include "commands/crsh-jobs-command.h"
-#include "commands/crsh-type-command.h"
-#include "commands/crsh-set-command.h"
-#include "commands/crsh-exit-command.h"
-#include "module/crsh-module-manager.h"
-#include "boxed/crsh-token.h"
+#include "bacon-types.h"
+#include "core/bacon-shell.h"
+#include "core/bacon-environment.h"
+#include "core/bacon-parser.h"
+#include "commands/bacon-cd-command.h"
+#include "commands/bacon-export-command.h"
+#include "commands/bacon-alias-command.h"
+#include "commands/bacon-source-command.h"
+#include "commands/bacon-history-command.h"
+#include "commands/bacon-jobs-command.h"
+#include "commands/bacon-type-command.h"
+#include "commands/bacon-set-command.h"
+#include "commands/bacon-exit-command.h"
+#include "module/bacon-module-manager.h"
+#include "boxed/bacon-token.h"
 
 /* Version info */
-#ifndef CRSH_VERSION
-#define CRSH_VERSION "0.1.0"
+#ifndef BACON_VERSION
+#define BACON_VERSION "0.1.0"
 #endif
 
 /* --- Command-line option variables --- */
@@ -193,80 +193,80 @@ is_login_shell(const gchar *argv0)
     return (argv0[0] == '-');
 }
 
-/* --- Register all builtins on a CrshShell --- */
+/* --- Register all builtins on a BaconShell --- */
 
 static void
-register_builtins(CrshShell *shell)
+register_builtins(BaconShell *shell)
 {
-    CrshCommand *cmd;
+    BaconCommand *cmd;
 
-    cmd = CRSH_COMMAND(crsh_cd_command_new());
-    crsh_shell_register_builtin(shell, "cd", cmd);
+    cmd = BACON_COMMAND(bacon_cd_command_new());
+    bacon_shell_register_builtin(shell, "cd", cmd);
     g_object_unref(cmd);
 
-    cmd = CRSH_COMMAND(crsh_export_command_new());
-    crsh_shell_register_builtin(shell, "export", cmd);
+    cmd = BACON_COMMAND(bacon_export_command_new());
+    bacon_shell_register_builtin(shell, "export", cmd);
     g_object_unref(cmd);
 
-    cmd = CRSH_COMMAND(crsh_alias_command_new());
-    crsh_shell_register_builtin(shell, "alias", cmd);
+    cmd = BACON_COMMAND(bacon_alias_command_new());
+    bacon_shell_register_builtin(shell, "alias", cmd);
     g_object_unref(cmd);
 
-    cmd = CRSH_COMMAND(crsh_source_command_new());
-    crsh_shell_register_builtin(shell, "source", cmd);
+    cmd = BACON_COMMAND(bacon_source_command_new());
+    bacon_shell_register_builtin(shell, "source", cmd);
     g_object_unref(cmd);
 
-    cmd = CRSH_COMMAND(crsh_source_command_new());
-    crsh_shell_register_builtin(shell, ".", cmd);
+    cmd = BACON_COMMAND(bacon_source_command_new());
+    bacon_shell_register_builtin(shell, ".", cmd);
     g_object_unref(cmd);
 
-    cmd = CRSH_COMMAND(crsh_history_command_new());
-    crsh_shell_register_builtin(shell, "history", cmd);
+    cmd = BACON_COMMAND(bacon_history_command_new());
+    bacon_shell_register_builtin(shell, "history", cmd);
     g_object_unref(cmd);
 
-    cmd = CRSH_COMMAND(crsh_jobs_command_new());
-    crsh_shell_register_builtin(shell, "jobs", cmd);
+    cmd = BACON_COMMAND(bacon_jobs_command_new());
+    bacon_shell_register_builtin(shell, "jobs", cmd);
     g_object_unref(cmd);
 
-    cmd = CRSH_COMMAND(crsh_type_command_new());
-    crsh_shell_register_builtin(shell, "type", cmd);
+    cmd = BACON_COMMAND(bacon_type_command_new());
+    bacon_shell_register_builtin(shell, "type", cmd);
     g_object_unref(cmd);
 
-    cmd = CRSH_COMMAND(crsh_set_command_new());
-    crsh_shell_register_builtin(shell, "set", cmd);
+    cmd = BACON_COMMAND(bacon_set_command_new());
+    bacon_shell_register_builtin(shell, "set", cmd);
     g_object_unref(cmd);
 
-    cmd = CRSH_COMMAND(crsh_exit_command_new());
-    crsh_shell_register_builtin(shell, "exit", cmd);
+    cmd = BACON_COMMAND(bacon_exit_command_new());
+    bacon_shell_register_builtin(shell, "exit", cmd);
     g_object_unref(cmd);
 }
 
 /* --- Create and configure shell instance --- */
 
-static CrshShell *
+static BaconShell *
 create_shell(guint flags)
 {
-    CrshShell *shell;
+    BaconShell *shell;
 
-    shell = crsh_shell_new((CrshFlags)flags);
+    shell = bacon_shell_new((BaconFlags)flags);
     register_builtins(shell);
 
     /* Load modules from default and user-specified directories */
     {
-        CrshModuleManager *mm;
+        BaconModuleManager *mm;
 
-        mm = crsh_shell_get_module_manager(shell);
+        mm = bacon_shell_get_module_manager(shell);
 
         /* Load from build directory during development */
-#ifdef CRSH_DEV_MODULE_DIR
-        if (g_file_test(CRSH_DEV_MODULE_DIR, G_FILE_TEST_IS_DIR))
-            crsh_module_manager_load_from_directory(mm, CRSH_DEV_MODULE_DIR);
+#ifdef BACON_DEV_MODULE_DIR
+        if (g_file_test(BACON_DEV_MODULE_DIR, G_FILE_TEST_IS_DIR))
+            bacon_module_manager_load_from_directory(mm, BACON_DEV_MODULE_DIR);
 #endif
 
         /* Load from installed location */
-#ifdef CRSH_MODULEDIR
-        if (g_file_test(CRSH_MODULEDIR, G_FILE_TEST_IS_DIR))
-            crsh_module_manager_load_from_directory(mm, CRSH_MODULEDIR);
+#ifdef BACON_MODULEDIR
+        if (g_file_test(BACON_MODULEDIR, G_FILE_TEST_IS_DIR))
+            bacon_module_manager_load_from_directory(mm, BACON_MODULEDIR);
 #endif
 
         /* Load from user-specified directory (skip if same as a
@@ -276,26 +276,26 @@ create_shell(guint flags)
                 realpath(opt_module_dir, NULL);
             gboolean dup = FALSE;
 
-#ifdef CRSH_DEV_MODULE_DIR
+#ifdef BACON_DEV_MODULE_DIR
             {
                 g_autofree gchar *dev_real =
-                    realpath(CRSH_DEV_MODULE_DIR, NULL);
+                    realpath(BACON_DEV_MODULE_DIR, NULL);
                 if (dev_real && opt_real &&
                     g_strcmp0(dev_real, opt_real) == 0)
                     dup = TRUE;
             }
 #endif
-#ifdef CRSH_MODULEDIR
+#ifdef BACON_MODULEDIR
             if (!dup) {
                 g_autofree gchar *sys_real =
-                    realpath(CRSH_MODULEDIR, NULL);
+                    realpath(BACON_MODULEDIR, NULL);
                 if (sys_real && opt_real &&
                     g_strcmp0(sys_real, opt_real) == 0)
                     dup = TRUE;
             }
 #endif
             if (!dup)
-                crsh_module_manager_load_from_directory(mm, opt_module_dir);
+                bacon_module_manager_load_from_directory(mm, opt_module_dir);
         }
     }
 
@@ -305,28 +305,28 @@ create_shell(guint flags)
 /* --- RC file sourcing --- */
 
 static void
-source_rc_file(CrshShell *shell, const gchar *path)
+source_rc_file(BaconShell *shell, const gchar *path)
 {
     GError *err = NULL;
 
     if (g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
-        if (!crsh_shell_source_file(shell, path, &err)) {
-            g_warning("crsh: error sourcing %s: %s", path, err->message);
+        if (!bacon_shell_source_file(shell, path, &err)) {
+            g_warning("bacon: error sourcing %s: %s", path, err->message);
             g_error_free(err);
         }
     }
 }
 
 static void
-source_login_rc_files(CrshShell *shell)
+source_login_rc_files(BaconShell *shell)
 {
     const gchar *home;
     gchar *path;
 
     home = g_get_home_dir();
 
-    /* User profile: ~/.crsh_profile takes priority over ~/.profile */
-    path = g_build_filename(home, ".crsh_profile", NULL);
+    /* User profile: ~/.bacon_profile takes priority over ~/.profile */
+    path = g_build_filename(home, ".bacon_profile", NULL);
     if (g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
         source_rc_file(shell, path);
     } else {
@@ -338,33 +338,33 @@ source_login_rc_files(CrshShell *shell)
     }
     g_free(path);
 
-    /* Always source ~/.crshrc for login shells too */
-    path = g_build_filename(home, ".crshrc", NULL);
+    /* Always source ~/.baconrc for login shells too */
+    path = g_build_filename(home, ".baconrc", NULL);
     source_rc_file(shell, path);
     g_free(path);
 }
 
 static void
-source_interactive_rc_files(CrshShell *shell)
+source_interactive_rc_files(BaconShell *shell)
 {
     const gchar *home;
     gchar *path;
 
     home = g_get_home_dir();
 
-    path = g_build_filename(home, ".crshrc", NULL);
+    path = g_build_filename(home, ".baconrc", NULL);
     source_rc_file(shell, path);
     g_free(path);
 }
 
 static void
-source_noninteractive_rc_files(CrshShell *shell)
+source_noninteractive_rc_files(BaconShell *shell)
 {
-    const gchar *crsh_env;
+    const gchar *bacon_env;
 
-    crsh_env = g_getenv("CRSH_ENV");
-    if (crsh_env != NULL) {
-        source_rc_file(shell, crsh_env);
+    bacon_env = g_getenv("BACON_ENV");
+    if (bacon_env != NULL) {
+        source_rc_file(shell, bacon_env);
     }
 }
 
@@ -378,11 +378,11 @@ run_gdb_mode(const gchar *script_path)
     gint compile_status = 0;
 
     if (!g_file_test(script_path, G_FILE_TEST_IS_REGULAR)) {
-        g_printerr("crsh: --gdb: %s: No such file\n", script_path);
+        g_printerr("bacon: --gdb: %s: No such file\n", script_path);
         return 1;
     }
 
-    tmp_binary = g_strdup_printf("/tmp/crsh-gdb-%u",
+    tmp_binary = g_strdup_printf("/tmp/bacon-gdb-%u",
                                  g_str_hash(script_path));
 
     compile_cmd = g_strdup_printf(
@@ -403,7 +403,7 @@ run_gdb_mode(const gchar *script_path)
                           NULL, NULL,
                           NULL, NULL,
                           &compile_status, NULL)) {
-            g_printerr("crsh: --gdb: compilation failed\n");
+            g_printerr("bacon: --gdb: compilation failed\n");
             g_free(compile_cmd);
             g_free(tmp_binary);
             return 1;
@@ -413,7 +413,7 @@ run_gdb_mode(const gchar *script_path)
     g_free(compile_cmd);
 
     if (compile_status != 0) {
-        g_printerr("crsh: --gdb: compilation failed (exit %d)\n",
+        g_printerr("bacon: --gdb: compilation failed (exit %d)\n",
                     compile_status);
         g_free(tmp_binary);
         return 1;
@@ -424,7 +424,7 @@ run_gdb_mode(const gchar *script_path)
     execlp("gdb", "gdb", tmp_binary, (char *)NULL);
 
     /* execlp only returns on error */
-    g_printerr("crsh: --gdb: failed to exec gdb: %s\n",
+    g_printerr("bacon: --gdb: failed to exec gdb: %s\n",
                g_strerror(errno));
     g_free(tmp_binary);
     return 1;
@@ -433,20 +433,20 @@ run_gdb_mode(const gchar *script_path)
 /* --- Dump tokens (debugging) --- */
 
 static void
-dump_tokens(CrshShell *shell, const gchar *line)
+dump_tokens(BaconShell *shell, const gchar *line)
 {
-    CrshParser *parser;
+    BaconParser *parser;
     GPtrArray *tokens;
     guint i;
 
-    parser = g_object_new(CRSH_TYPE_PARSER, NULL);
-    tokens = crsh_parser_tokenize(parser, line);
+    parser = g_object_new(BACON_TYPE_PARSER, NULL);
+    tokens = bacon_parser_tokenize(parser, line);
 
     g_print("Tokenizing: \"%s\"\n", line);
 
     if (tokens != NULL) {
         for (i = 0; i < tokens->len; i++) {
-            CrshToken *tok;
+            BaconToken *tok;
 
             tok = g_ptr_array_index(tokens, i);
             g_print("  [%u] type=%d \"%s\"\n", i, tok->type, tok->text);
@@ -461,7 +461,7 @@ dump_tokens(CrshShell *shell, const gchar *line)
 /* --- Dump AST (debugging) --- */
 
 static void
-dump_ast(CrshShell *shell, const gchar *line)
+dump_ast(BaconShell *shell, const gchar *line)
 {
     g_print("Parsing: \"%s\"\n", line);
     g_print("  (AST dump not yet fully implemented)\n");
@@ -474,7 +474,7 @@ static void
 print_license(void)
 {
     g_print(
-        "crsh %s -- Crispy Shell\n"
+        "bacon %s -- Bourne-Again C Object Native\n"
         "\n"
         "Copyright (C) 2026\n"
         "\n"
@@ -491,7 +491,7 @@ print_license(void)
         "You should have received a copy of the GNU Affero General Public\n"
         "License along with this program.  If not, see\n"
         "<https://www.gnu.org/licenses/>.\n",
-        CRSH_VERSION
+        BACON_VERSION
     );
 }
 
@@ -505,17 +505,17 @@ main(int argc, char **argv)
     gboolean is_login;
     gboolean is_interactive;
     guint flags = 0;
-    CrshShell *shell;
+    BaconShell *shell;
     gint ret = 0;
 
     context = g_option_context_new("[SCRIPT [ARGS...]]");
     g_option_context_set_summary(context,
-        "crsh -- Crispy Shell: a modular, GObject-based login shell");
+        "bacon -- Bourne-Again C Object Native: a modular, GObject-based login shell");
     g_option_context_add_main_entries(context, option_entries, NULL);
 
     if (!g_option_context_parse(context, &argc, &argv, &error)) {
-        g_printerr("crsh: %s\n", error->message);
-        g_printerr("Try 'crsh --help' for more information.\n");
+        g_printerr("bacon: %s\n", error->message);
+        g_printerr("Try 'bacon --help' for more information.\n");
         g_error_free(error);
         g_option_context_free(context);
         return 2;
@@ -525,7 +525,7 @@ main(int argc, char **argv)
 
     /* Handle --version */
     if (opt_version) {
-        g_print("crsh %s\n", CRSH_VERSION);
+        g_print("bacon %s\n", BACON_VERSION);
         return 0;
     }
 
@@ -555,22 +555,22 @@ main(int argc, char **argv)
 
     /* Build flags */
     if (is_login)
-        flags |= CRSH_FLAG_LOGIN;
+        flags |= BACON_FLAG_LOGIN;
     if (is_interactive)
-        flags |= CRSH_FLAG_INTERACTIVE;
+        flags |= BACON_FLAG_INTERACTIVE;
     if (opt_posix)
-        flags |= CRSH_FLAG_POSIX;
+        flags |= BACON_FLAG_POSIX;
     if (opt_xtrace)
-        flags |= CRSH_FLAG_XTRACE;
+        flags |= BACON_FLAG_XTRACE;
     if (opt_errexit)
-        flags |= CRSH_FLAG_ERREXIT;
+        flags |= BACON_FLAG_ERREXIT;
     if (opt_nounset)
-        flags |= CRSH_FLAG_NOUNSET;
+        flags |= BACON_FLAG_NOUNSET;
 
     /* Handle -o option */
     if (opt_set_option != NULL) {
         if (g_strcmp0(opt_set_option, "pipefail") == 0)
-            flags |= CRSH_FLAG_PIPEFAIL;
+            flags |= BACON_FLAG_PIPEFAIL;
         g_free(opt_set_option);
     }
 
@@ -611,7 +611,7 @@ main(int argc, char **argv)
 
     /* Handle -c command */
     if (opt_command != NULL) {
-        ret = crsh_shell_execute_line(shell, opt_command);
+        ret = bacon_shell_execute_line(shell, opt_command);
         g_free(opt_command);
         g_object_unref(shell);
         return ret;
@@ -621,21 +621,21 @@ main(int argc, char **argv)
     if (argc > 1) {
         GError *err = NULL;
 
-        if (!crsh_shell_source_file(shell, argv[1], &err)) {
-            g_printerr("crsh: %s: %s\n", argv[1], err->message);
+        if (!bacon_shell_source_file(shell, argv[1], &err)) {
+            g_printerr("bacon: %s: %s\n", argv[1], err->message);
             g_error_free(err);
             ret = 127;
         } else {
-            ret = crsh_shell_get_last_exit_code(shell);
+            ret = bacon_shell_get_last_exit_code(shell);
         }
         g_object_unref(shell);
         return ret;
     }
 
     /* Interactive REPL */
-    g_print("crsh %s -- Crispy Shell\n", CRSH_VERSION);
-    crsh_shell_run(shell);
-    ret = crsh_shell_get_last_exit_code(shell);
+    g_print("bacon %s -- Bourne-Again C Object Native\n", BACON_VERSION);
+    bacon_shell_run(shell);
+    ret = bacon_shell_get_last_exit_code(shell);
     g_object_unref(shell);
 
     return ret;

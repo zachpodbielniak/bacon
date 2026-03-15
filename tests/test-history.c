@@ -5,7 +5,7 @@
 
 /* test-history.c - Tests for the history subsystem */
 
-#define CRSH_COMPILATION
+#define BACON_COMPILATION
 
 #include <glib.h>
 #include <glib-object.h>
@@ -15,7 +15,7 @@
 #include <glib/gstdio.h>
 
 /*
- * CrshHistory is not yet implemented as a standalone file, so we
+ * BaconHistory is not yet implemented as a standalone file, so we
  * test the history model concept using a lightweight implementation
  * that exercises add, prefix search, substring search, save/load,
  * and max size truncation.
@@ -240,7 +240,7 @@ test_hist_save_load(void)
     gint fd;
 
     /* Create a temp file for testing */
-    fd = g_file_open_tmp("crsh-hist-XXXXXX", &tmp_path, &error);
+    fd = g_file_open_tmp("bacon-hist-XXXXXX", &tmp_path, &error);
     g_assert_no_error(error);
     close(fd);
 

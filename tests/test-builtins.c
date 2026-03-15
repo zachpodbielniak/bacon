@@ -5,7 +5,7 @@
 
 /* test-builtins.c - Tests for shell builtin commands */
 
-#define CRSH_COMPILATION
+#define BACON_COMPILATION
 
 #include <glib.h>
 #include <glib-object.h>
@@ -13,21 +13,21 @@
 #include <stdlib.h>
 #include <unistd.h>
 
-#include "../src/crsh-types.h"
-#include "../src/interfaces/crsh-executable.h"
-#include "../src/commands/crsh-command.h"
-#include "../src/commands/crsh-cd-command.h"
-#include "../src/commands/crsh-export-command.h"
-#include "../src/commands/crsh-alias-command.h"
-#include "../src/commands/crsh-exit-command.h"
-#include "../src/commands/crsh-type-command.h"
+#include "../src/bacon-types.h"
+#include "../src/interfaces/bacon-executable.h"
+#include "../src/commands/bacon-command.h"
+#include "../src/commands/bacon-cd-command.h"
+#include "../src/commands/bacon-export-command.h"
+#include "../src/commands/bacon-alias-command.h"
+#include "../src/commands/bacon-exit-command.h"
+#include "../src/commands/bacon-type-command.h"
 
 /* --- Test cases --- */
 
 static void
 test_cd_home(void)
 {
-    CrshCdCommand *cd;
+    BaconCdCommand *cd;
     GError *error = NULL;
     gchar *original_dir;
     const gchar *home;
@@ -45,13 +45,13 @@ test_cd_home(void)
 
     original_dir = g_get_current_dir();
 
-    cd = crsh_cd_command_new();
+    cd = bacon_cd_command_new();
 
     /* cd with no args should go to HOME */
     argv[0] = (gchar *)"cd";
     argv[1] = NULL;
 
-    ret = crsh_command_run(CRSH_COMMAND(cd), 1, argv, NULL, &error);
+    ret = bacon_command_run(BACON_COMMAND(cd), 1, argv, NULL, &error);
     g_assert_no_error(error);
     g_assert_cmpint(ret, ==, 0);
 
@@ -74,7 +74,7 @@ test_cd_home(void)
 static void
 test_cd_path(void)
 {
-    CrshCdCommand *cd;
+    BaconCdCommand *cd;
     GError *error = NULL;
     gchar *original_dir;
     gchar *cwd;
@@ -83,14 +83,14 @@ test_cd_path(void)
 
     original_dir = g_get_current_dir();
 
-    cd = crsh_cd_command_new();
+    cd = bacon_cd_command_new();
 
     /* cd /tmp should go to /tmp */
     argv[0] = (gchar *)"cd";
     argv[1] = (gchar *)"/tmp";
     argv[2] = NULL;
 
-    ret = crsh_command_run(CRSH_COMMAND(cd), 2, argv, NULL, &error);
+    ret = bacon_command_run(BACON_COMMAND(cd), 2, argv, NULL, &error);
     g_assert_no_error(error);
     g_assert_cmpint(ret, ==, 0);
 
@@ -107,7 +107,7 @@ test_cd_path(void)
 static void
 test_cd_dash(void)
 {
-    CrshCdCommand *cd;
+    BaconCdCommand *cd;
     GError *error = NULL;
     gchar *original_dir;
     gchar *cwd;
@@ -116,26 +116,26 @@ test_cd_dash(void)
 
     original_dir = g_get_current_dir();
 
-    cd = crsh_cd_command_new();
+    cd = bacon_cd_command_new();
 
     /* First cd to /tmp */
     argv[0] = (gchar *)"cd";
     argv[1] = (gchar *)"/tmp";
     argv[2] = NULL;
 
-    ret = crsh_command_run(CRSH_COMMAND(cd), 2, argv, NULL, &error);
+    ret = bacon_command_run(BACON_COMMAND(cd), 2, argv, NULL, &error);
     g_assert_no_error(error);
     g_assert_cmpint(ret, ==, 0);
 
     /* Now cd to /var */
     argv[1] = (gchar *)"/var";
-    ret = crsh_command_run(CRSH_COMMAND(cd), 2, argv, NULL, &error);
+    ret = bacon_command_run(BACON_COMMAND(cd), 2, argv, NULL, &error);
     g_assert_no_error(error);
     g_assert_cmpint(ret, ==, 0);
 
     /* cd - should go back to /tmp */
     argv[1] = (gchar *)"-";
-    ret = crsh_command_run(CRSH_COMMAND(cd), 2, argv, NULL, &error);
+    ret = bacon_command_run(BACON_COMMAND(cd), 2, argv, NULL, &error);
     g_assert_no_error(error);
     g_assert_cmpint(ret, ==, 0);
 
@@ -152,66 +152,66 @@ test_cd_dash(void)
 static void
 test_export(void)
 {
-    CrshExportCommand *exp;
+    BaconExportCommand *exp;
     GError *error = NULL;
     gchar *argv[3];
     gint ret;
     const gchar *val;
 
-    exp = crsh_export_command_new();
+    exp = bacon_export_command_new();
 
     /* export FOO=bar */
     argv[0] = (gchar *)"export";
-    argv[1] = (gchar *)"CRSH_TEST_EXPORT_VAR=testvalue123";
+    argv[1] = (gchar *)"BACON_TEST_EXPORT_VAR=testvalue123";
     argv[2] = NULL;
 
-    ret = crsh_command_run(CRSH_COMMAND(exp), 2, argv, NULL, &error);
+    ret = bacon_command_run(BACON_COMMAND(exp), 2, argv, NULL, &error);
     g_assert_no_error(error);
     g_assert_cmpint(ret, ==, 0);
 
-    val = g_getenv("CRSH_TEST_EXPORT_VAR");
+    val = g_getenv("BACON_TEST_EXPORT_VAR");
     g_assert_nonnull(val);
     g_assert_cmpstr(val, ==, "testvalue123");
 
     /* Clean up */
-    g_unsetenv("CRSH_TEST_EXPORT_VAR");
+    g_unsetenv("BACON_TEST_EXPORT_VAR");
     g_object_unref(exp);
 }
 
 static void
 test_alias(void)
 {
-    CrshAliasCommand *alias;
+    BaconAliasCommand *alias;
     GError *error = NULL;
     gchar *argv[3];
     gint ret;
 
-    alias = crsh_alias_command_new();
+    alias = bacon_alias_command_new();
 
     /* Define an alias */
     argv[0] = (gchar *)"alias";
     argv[1] = (gchar *)"ll=ls -la";
     argv[2] = NULL;
 
-    ret = crsh_command_run(CRSH_COMMAND(alias), 2, argv, NULL, &error);
+    ret = bacon_command_run(BACON_COMMAND(alias), 2, argv, NULL, &error);
     g_assert_no_error(error);
     g_assert_cmpint(ret, ==, 0);
 
     /* Define another alias */
     argv[1] = (gchar *)"gs=git status";
-    ret = crsh_command_run(CRSH_COMMAND(alias), 2, argv, NULL, &error);
+    ret = bacon_command_run(BACON_COMMAND(alias), 2, argv, NULL, &error);
     g_assert_no_error(error);
     g_assert_cmpint(ret, ==, 0);
 
     /* Query existing alias (should succeed) */
     argv[1] = (gchar *)"ll";
-    ret = crsh_command_run(CRSH_COMMAND(alias), 2, argv, NULL, &error);
+    ret = bacon_command_run(BACON_COMMAND(alias), 2, argv, NULL, &error);
     g_assert_no_error(error);
     g_assert_cmpint(ret, ==, 0);
 
     /* Query non-existent alias (should fail) */
     argv[1] = (gchar *)"nonexistent";
-    ret = crsh_command_run(CRSH_COMMAND(alias), 2, argv, NULL, &error);
+    ret = bacon_command_run(BACON_COMMAND(alias), 2, argv, NULL, &error);
     g_assert_no_error(error);
     g_assert_cmpint(ret, ==, 1);
 
@@ -221,12 +221,12 @@ test_alias(void)
 static void
 test_exit(void)
 {
-    CrshExitCommand *ex;
+    BaconExitCommand *ex;
     GError *error = NULL;
     gchar *argv[3];
     gint ret;
 
-    ex = crsh_exit_command_new();
+    ex = bacon_exit_command_new();
 
     /* exit with code 42 */
     argv[0] = (gchar *)"exit";
@@ -234,86 +234,86 @@ test_exit(void)
     argv[2] = NULL;
 
     /* Clean up any previous exit request */
-    g_unsetenv("CRSH_EXIT_REQUESTED");
+    g_unsetenv("BACON_EXIT_REQUESTED");
 
-    ret = crsh_command_run(CRSH_COMMAND(ex), 2, argv, NULL, &error);
+    ret = bacon_command_run(BACON_COMMAND(ex), 2, argv, NULL, &error);
     g_assert_no_error(error);
     g_assert_cmpint(ret, ==, 42);
 
-    /* Verify CRSH_EXIT_REQUESTED was set */
-    g_assert_cmpstr(g_getenv("CRSH_EXIT_REQUESTED"), ==, "1");
+    /* Verify BACON_EXIT_REQUESTED was set */
+    g_assert_cmpstr(g_getenv("BACON_EXIT_REQUESTED"), ==, "1");
 
     /* Clean up */
-    g_unsetenv("CRSH_EXIT_REQUESTED");
+    g_unsetenv("BACON_EXIT_REQUESTED");
 
     /* exit with no code */
     argv[1] = NULL;
-    ret = crsh_command_run(CRSH_COMMAND(ex), 1, argv, NULL, &error);
+    ret = bacon_command_run(BACON_COMMAND(ex), 1, argv, NULL, &error);
     g_assert_no_error(error);
     g_assert_cmpint(ret, ==, 0);
 
-    g_unsetenv("CRSH_EXIT_REQUESTED");
+    g_unsetenv("BACON_EXIT_REQUESTED");
     g_object_unref(ex);
 }
 
 static void
 test_exit_bad_arg(void)
 {
-    CrshExitCommand *ex;
+    BaconExitCommand *ex;
     GError *error = NULL;
     gchar *argv[3];
     gint ret;
 
-    ex = crsh_exit_command_new();
+    ex = bacon_exit_command_new();
 
     /* exit with non-numeric arg */
     argv[0] = (gchar *)"exit";
     argv[1] = (gchar *)"abc";
     argv[2] = NULL;
 
-    ret = crsh_command_run(CRSH_COMMAND(ex), 2, argv, NULL, &error);
-    g_assert_error(error, CRSH_ERROR, CRSH_ERROR_EXEC);
+    ret = bacon_command_run(BACON_COMMAND(ex), 2, argv, NULL, &error);
+    g_assert_error(error, BACON_ERROR, BACON_ERROR_EXEC);
     g_assert_cmpint(ret, ==, 2);
 
     g_clear_error(&error);
-    g_unsetenv("CRSH_EXIT_REQUESTED");
+    g_unsetenv("BACON_EXIT_REQUESTED");
     g_object_unref(ex);
 }
 
 static void
 test_type_builtin(void)
 {
-    CrshTypeCommand *type_cmd;
+    BaconTypeCommand *type_cmd;
     GError *error = NULL;
     gchar *argv[3];
     gint ret;
 
-    type_cmd = crsh_type_command_new();
+    type_cmd = bacon_type_command_new();
 
     /* "type cd" should identify cd as a builtin */
     argv[0] = (gchar *)"type";
     argv[1] = (gchar *)"cd";
     argv[2] = NULL;
 
-    ret = crsh_command_run(CRSH_COMMAND(type_cmd), 2, argv, NULL, &error);
+    ret = bacon_command_run(BACON_COMMAND(type_cmd), 2, argv, NULL, &error);
     g_assert_no_error(error);
     g_assert_cmpint(ret, ==, 0);
 
     /* "type export" should identify export as a builtin */
     argv[1] = (gchar *)"export";
-    ret = crsh_command_run(CRSH_COMMAND(type_cmd), 2, argv, NULL, &error);
+    ret = bacon_command_run(BACON_COMMAND(type_cmd), 2, argv, NULL, &error);
     g_assert_no_error(error);
     g_assert_cmpint(ret, ==, 0);
 
     /* "type ls" should find ls on PATH (usually /usr/bin/ls) */
     argv[1] = (gchar *)"ls";
-    ret = crsh_command_run(CRSH_COMMAND(type_cmd), 2, argv, NULL, &error);
+    ret = bacon_command_run(BACON_COMMAND(type_cmd), 2, argv, NULL, &error);
     g_assert_no_error(error);
     g_assert_cmpint(ret, ==, 0);
 
     /* "type nonexistent_cmd_xyz" should fail */
     argv[1] = (gchar *)"nonexistent_cmd_xyz_12345";
-    ret = crsh_command_run(CRSH_COMMAND(type_cmd), 2, argv, NULL, &error);
+    ret = bacon_command_run(BACON_COMMAND(type_cmd), 2, argv, NULL, &error);
     g_assert_no_error(error);
     g_assert_cmpint(ret, ==, 1);
 
@@ -323,17 +323,17 @@ test_type_builtin(void)
 static void
 test_command_base_class(void)
 {
-    CrshCdCommand *cd;
+    BaconCdCommand *cd;
 
-    cd = crsh_cd_command_new();
+    cd = bacon_cd_command_new();
 
     /* Verify base class methods work */
-    g_assert_cmpstr(crsh_command_get_name(CRSH_COMMAND(cd)), ==, "cd");
-    g_assert_nonnull(crsh_command_get_usage(CRSH_COMMAND(cd)));
-    g_assert_nonnull(crsh_command_get_help(CRSH_COMMAND(cd)));
+    g_assert_cmpstr(bacon_command_get_name(BACON_COMMAND(cd)), ==, "cd");
+    g_assert_nonnull(bacon_command_get_usage(BACON_COMMAND(cd)));
+    g_assert_nonnull(bacon_command_get_help(BACON_COMMAND(cd)));
 
-    /* Verify it implements CrshExecutable */
-    g_assert_true(CRSH_IS_EXECUTABLE(cd));
+    /* Verify it implements BaconExecutable */
+    g_assert_true(BACON_IS_EXECUTABLE(cd));
 
     g_object_unref(cd);
 }
