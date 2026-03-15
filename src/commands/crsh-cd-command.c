@@ -7,6 +7,8 @@
 
 #define CRSH_COMPILATION
 #include "crsh-cd-command.h"
+#include "../core/crsh-shell.h"
+#include "../core/crsh-environment.h"
 #include "../crsh-types.h"
 
 #include <string.h>
@@ -56,22 +58,27 @@ static gint
 crsh_cd_command_run(CrshCommand  *cmd,
                     gint          argc,
                     gchar       **argv,
-                    gpointer      shell,
+                    gpointer      shell_ptr,
                     GError      **error)
 {
+    CrshShell *shell;
+    CrshEnvironment *env;
     const gchar *target;
     const gchar *home;
     const gchar *oldpwd;
     gchar *cwd_before;
 
     (void)cmd;
-    (void)shell;
+
+    shell = (shell_ptr != NULL) ? CRSH_SHELL(shell_ptr) : NULL;
+    env = (shell != NULL) ? crsh_shell_get_environment(shell) : NULL;
 
     cwd_before = g_get_current_dir();
 
     if (argc < 2 || argv[1] == NULL) {
         /* cd with no args -> HOME */
-        home = g_getenv("HOME");
+        home = (env != NULL) ? crsh_environment_get(env, "HOME")
+                             : g_getenv("HOME");
         if (home == NULL) {
             g_set_error(error, CRSH_ERROR, CRSH_ERROR_EXEC,
                         "cd: HOME not set");
@@ -81,7 +88,8 @@ crsh_cd_command_run(CrshCommand  *cmd,
         target = home;
     } else if (g_strcmp0(argv[1], "-") == 0) {
         /* cd - -> OLDPWD */
-        oldpwd = g_getenv("OLDPWD");
+        oldpwd = (env != NULL) ? crsh_environment_get(env, "OLDPWD")
+                               : g_getenv("OLDPWD");
         if (oldpwd == NULL) {
             g_set_error(error, CRSH_ERROR, CRSH_ERROR_EXEC,
                         "cd: OLDPWD not set");
@@ -103,6 +111,14 @@ crsh_cd_command_run(CrshCommand  *cmd,
     }
 
     /* Update OLDPWD and PWD */
+    if (env != NULL) {
+        gchar *new_cwd;
+
+        crsh_environment_set(env, "OLDPWD", cwd_before);
+        new_cwd = g_get_current_dir();
+        crsh_environment_set(env, "PWD", new_cwd);
+        g_free(new_cwd);
+    }
     g_setenv("OLDPWD", cwd_before, TRUE);
     g_free(cwd_before);
 

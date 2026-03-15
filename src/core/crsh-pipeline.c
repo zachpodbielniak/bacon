@@ -11,6 +11,7 @@
 #include "crsh-environment.h"
 #include "crsh-io-context.h"
 #include "../interfaces/crsh-executable.h"
+#include "../commands/crsh-command.h"
 #include "../boxed/crsh-redirection.h"
 #include "../boxed/crsh-pipeline-result.h"
 #include "../crsh-types.h"
@@ -413,8 +414,20 @@ crsh_pipeline_execute(CrshPipeline  *self,
             argc = (gint)argv->len;
             argv_strv = build_argv_strv(stage);
 
-            ret = crsh_executable_execute(exec, argc, argv_strv,
-                                           NULL, NULL, NULL, error);
+            /*
+             * If the executable is a CrshCommand (builtin), call
+             * crsh_command_run() directly so it receives the shell
+             * reference.  The CrshExecutable interface doesn't
+             * carry a shell pointer, so builtins that need the
+             * shell (export, cd, etc.) would get NULL otherwise.
+             */
+            if (CRSH_IS_COMMAND(exec)) {
+                ret = crsh_command_run(CRSH_COMMAND(exec), argc,
+                                       argv_strv, shell, error);
+            } else {
+                ret = crsh_executable_execute(exec, argc, argv_strv,
+                                               NULL, NULL, NULL, error);
+            }
 
             g_strfreev(argv_strv);
 

@@ -7,6 +7,8 @@
 
 #define CRSH_COMPILATION
 #include "crsh-export-command.h"
+#include "../core/crsh-shell.h"
+#include "../core/crsh-environment.h"
 #include "../crsh-types.h"
 
 #include <string.h>
@@ -55,25 +57,40 @@ static gint
 crsh_export_command_run(CrshCommand  *cmd,
                         gint          argc,
                         gchar       **argv,
-                        gpointer      shell,
+                        gpointer      shell_ptr,
                         GError      **error)
 {
+    CrshShell *shell;
+    CrshEnvironment *env;
     gint i;
 
     (void)cmd;
-    (void)shell;
     (void)error;
+
+    shell = (shell_ptr != NULL) ? CRSH_SHELL(shell_ptr) : NULL;
+    env = (shell != NULL) ? crsh_shell_get_environment(shell) : NULL;
 
     if (argc < 2) {
         /* List all exported variables */
-        gchar **env;
-        gchar **p;
+        if (env != NULL) {
+            gchar **strv;
+            gchar **p;
 
-        env = g_get_environ();
-        for (p = env; *p != NULL; p++) {
-            g_print("declare -x %s\n", *p);
+            strv = crsh_environment_get_environ(env);
+            for (p = strv; p != NULL && *p != NULL; p++) {
+                g_print("declare -x %s\n", *p);
+            }
+            g_strfreev(strv);
+        } else {
+            gchar **envp;
+            gchar **p;
+
+            envp = g_get_environ();
+            for (p = envp; *p != NULL; p++) {
+                g_print("declare -x %s\n", *p);
+            }
+            g_strfreev(envp);
         }
-        g_strfreev(env);
         return 0;
     }
 
@@ -84,23 +101,31 @@ crsh_export_command_run(CrshCommand  *cmd,
         if (eq != NULL) {
             /* NAME=value form */
             gchar *name;
+            const gchar *value;
 
             name = g_strndup(argv[i], (gsize)(eq - argv[i]));
-            g_setenv(name, eq + 1, TRUE);
+            value = eq + 1;
+
+            if (env != NULL) {
+                crsh_environment_set(env, name, value);
+                crsh_environment_export(env, name);
+            }
+            /* Also set in the process environment for child processes */
+            g_setenv(name, value, TRUE);
             g_free(name);
         } else {
-            /*
-             * Just "export NAME" - in a real shell this marks the
-             * variable for export.  Since g_setenv already exports,
-             * we check if it exists and re-set it.
-             */
-            const gchar *val;
+            /* Just "export NAME" — mark for export */
+            if (env != NULL) {
+                crsh_environment_export(env, argv[i]);
+                /* Also sync to process env if it exists */
+                {
+                    const gchar *val;
 
-            val = g_getenv(argv[i]);
-            if (val != NULL) {
-                g_setenv(argv[i], val, TRUE);
+                    val = crsh_environment_get(env, argv[i]);
+                    if (val != NULL)
+                        g_setenv(argv[i], val, TRUE);
+                }
             }
-            /* If it doesn't exist yet, that's okay; bash does the same */
         }
     }
 

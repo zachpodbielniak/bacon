@@ -19,12 +19,20 @@
 #include <sys/wait.h>
 
 #include "crsh-types.h"
-
-/*
- * Forward declarations - the full headers pull in types that
- * may not all exist yet.  We reference these by GType and
- * construct them indirectly where possible.
- */
+#include "core/crsh-shell.h"
+#include "core/crsh-environment.h"
+#include "core/crsh-parser.h"
+#include "commands/crsh-cd-command.h"
+#include "commands/crsh-export-command.h"
+#include "commands/crsh-alias-command.h"
+#include "commands/crsh-source-command.h"
+#include "commands/crsh-history-command.h"
+#include "commands/crsh-jobs-command.h"
+#include "commands/crsh-type-command.h"
+#include "commands/crsh-set-command.h"
+#include "commands/crsh-exit-command.h"
+#include "module/crsh-module-manager.h"
+#include "boxed/crsh-token.h"
 
 /* Version info */
 #ifndef CRSH_VERSION
@@ -190,214 +198,153 @@ is_login_shell(const gchar *argv0)
     return (argv0[0] == '-');
 }
 
+/* --- Register all builtins on a CrshShell --- */
+
+static void
+register_builtins(CrshShell *shell)
+{
+    CrshCommand *cmd;
+
+    cmd = CRSH_COMMAND(crsh_cd_command_new());
+    crsh_shell_register_builtin(shell, "cd", cmd);
+    g_object_unref(cmd);
+
+    cmd = CRSH_COMMAND(crsh_export_command_new());
+    crsh_shell_register_builtin(shell, "export", cmd);
+    g_object_unref(cmd);
+
+    cmd = CRSH_COMMAND(crsh_alias_command_new());
+    crsh_shell_register_builtin(shell, "alias", cmd);
+    g_object_unref(cmd);
+
+    cmd = CRSH_COMMAND(crsh_source_command_new());
+    crsh_shell_register_builtin(shell, "source", cmd);
+    g_object_unref(cmd);
+
+    cmd = CRSH_COMMAND(crsh_source_command_new());
+    crsh_shell_register_builtin(shell, ".", cmd);
+    g_object_unref(cmd);
+
+    cmd = CRSH_COMMAND(crsh_history_command_new());
+    crsh_shell_register_builtin(shell, "history", cmd);
+    g_object_unref(cmd);
+
+    cmd = CRSH_COMMAND(crsh_jobs_command_new());
+    crsh_shell_register_builtin(shell, "jobs", cmd);
+    g_object_unref(cmd);
+
+    cmd = CRSH_COMMAND(crsh_type_command_new());
+    crsh_shell_register_builtin(shell, "type", cmd);
+    g_object_unref(cmd);
+
+    cmd = CRSH_COMMAND(crsh_set_command_new());
+    crsh_shell_register_builtin(shell, "set", cmd);
+    g_object_unref(cmd);
+
+    cmd = CRSH_COMMAND(crsh_exit_command_new());
+    crsh_shell_register_builtin(shell, "exit", cmd);
+    g_object_unref(cmd);
+}
+
+/* --- Create and configure shell instance --- */
+
+static CrshShell *
+create_shell(guint flags)
+{
+    CrshShell *shell;
+
+    shell = crsh_shell_new((CrshFlags)flags);
+    register_builtins(shell);
+
+    /* Load modules from default and user-specified directories */
+    {
+        CrshModuleManager *mm;
+
+        mm = crsh_shell_get_module_manager(shell);
+
+        /* Load from build directory during development */
+#ifdef CRSH_DEV_MODULE_DIR
+        crsh_module_manager_load_from_directory(mm, CRSH_DEV_MODULE_DIR);
+#endif
+
+        /* Load from installed location */
+#ifdef CRSH_MODULEDIR
+        crsh_module_manager_load_from_directory(mm, CRSH_MODULEDIR);
+#endif
+
+        /* Load from user-specified directory */
+        if (opt_module_dir != NULL) {
+            crsh_module_manager_load_from_directory(mm, opt_module_dir);
+        }
+    }
+
+    return shell;
+}
+
 /* --- RC file sourcing --- */
 
 static void
-source_file_if_exists(const gchar *path)
+source_rc_file(CrshShell *shell, const gchar *path)
 {
+    GError *err = NULL;
+
     if (g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
-        gchar *child_argv[4];
-        gint exit_status = 0;
-
-        child_argv[0] = (gchar *)"/bin/sh";
-        child_argv[1] = (gchar *)"-c";
-        child_argv[2] = g_strdup_printf(". '%s'", path);
-        child_argv[3] = NULL;
-
-        g_spawn_sync(NULL, child_argv, NULL,
-                     G_SPAWN_SEARCH_PATH,
-                     NULL, NULL,
-                     NULL, NULL,
-                     &exit_status, NULL);
-
-        g_free(child_argv[2]);
+        if (!crsh_shell_source_file(shell, path, &err)) {
+            g_warning("crsh: error sourcing %s: %s", path, err->message);
+            g_error_free(err);
+        }
     }
 }
 
 static void
-source_login_rc_files(void)
+source_login_rc_files(CrshShell *shell)
 {
     const gchar *home;
     gchar *path;
 
-    /* System-wide profile */
-    source_file_if_exists("/etc/profile");
-
-    home = g_getenv("HOME");
-    if (home == NULL)
-        home = g_get_home_dir();
+    home = g_get_home_dir();
 
     /* User profile: ~/.crsh_profile takes priority over ~/.profile */
     path = g_build_filename(home, ".crsh_profile", NULL);
     if (g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
-        source_file_if_exists(path);
+        source_rc_file(shell, path);
     } else {
         gchar *profile;
 
         profile = g_build_filename(home, ".profile", NULL);
-        source_file_if_exists(profile);
+        source_rc_file(shell, profile);
         g_free(profile);
     }
     g_free(path);
 
     /* Always source ~/.crshrc for login shells too */
     path = g_build_filename(home, ".crshrc", NULL);
-    source_file_if_exists(path);
+    source_rc_file(shell, path);
     g_free(path);
 }
 
 static void
-source_interactive_rc_files(void)
+source_interactive_rc_files(CrshShell *shell)
 {
     const gchar *home;
     gchar *path;
 
-    home = g_getenv("HOME");
-    if (home == NULL)
-        home = g_get_home_dir();
+    home = g_get_home_dir();
 
     path = g_build_filename(home, ".crshrc", NULL);
-    source_file_if_exists(path);
+    source_rc_file(shell, path);
     g_free(path);
 }
 
 static void
-source_noninteractive_rc_files(void)
+source_noninteractive_rc_files(CrshShell *shell)
 {
     const gchar *crsh_env;
 
     crsh_env = g_getenv("CRSH_ENV");
     if (crsh_env != NULL) {
-        source_file_if_exists(crsh_env);
+        source_rc_file(shell, crsh_env);
     }
-}
-
-/* --- REPL (simple readline-based loop) --- */
-
-static gint
-run_repl(void)
-{
-    gchar buf[4096];
-    gint last_status = 0;
-
-    g_print("crsh %s -- Crispy Shell\n", CRSH_VERSION);
-
-    while (TRUE) {
-        gchar *line;
-        gchar *child_argv[4];
-        gint exit_status = 0;
-
-        /* Print prompt */
-        g_print("crsh> ");
-        fflush(stdout);
-
-        sigint_received = 0;
-
-        line = fgets(buf, (int)sizeof(buf), stdin);
-        if (line == NULL) {
-            /* EOF */
-            g_print("\nexit\n");
-            break;
-        }
-
-        /* Strip trailing newline */
-        g_strstrip(line);
-
-        if (line[0] == '\0')
-            continue;
-
-        /* Check for exit */
-        if (g_str_has_prefix(line, "exit")) {
-            gchar *arg;
-            gint code = 0;
-
-            arg = line + 4;
-            while (*arg == ' ')
-                arg++;
-
-            if (*arg != '\0') {
-                code = (gint)strtol(arg, NULL, 10);
-            }
-            return code;
-        }
-
-        /*
-         * Execute via bash for now.  Once the full shell
-         * infrastructure (parser, pipeline, etc.) is connected,
-         * this will be replaced with CrshShell's eval path.
-         */
-        child_argv[0] = (gchar *)"bash";
-        child_argv[1] = (gchar *)"-c";
-        child_argv[2] = line;
-        child_argv[3] = NULL;
-
-        if (g_spawn_sync(NULL, child_argv, NULL,
-                         G_SPAWN_SEARCH_PATH |
-                         G_SPAWN_CHILD_INHERITS_STDIN,
-                         NULL, NULL,
-                         NULL, NULL,
-                         &exit_status, NULL)) {
-            if (WIFEXITED(exit_status))
-                last_status = WEXITSTATUS(exit_status);
-            else
-                last_status = exit_status;
-        } else {
-            last_status = 127;
-        }
-
-        (void)last_status;
-    }
-
-    return 0;
-}
-
-/* --- Execute -c command --- */
-
-static gint
-run_command_string(const gchar *command)
-{
-    gchar *child_argv[4];
-    gint exit_status = 0;
-
-    child_argv[0] = (gchar *)"bash";
-    child_argv[1] = (gchar *)"-c";
-    child_argv[2] = (gchar *)command;
-    child_argv[3] = NULL;
-
-    if (!g_spawn_sync(NULL, child_argv, NULL,
-                      G_SPAWN_SEARCH_PATH |
-                      G_SPAWN_CHILD_INHERITS_STDIN,
-                      NULL, NULL,
-                      NULL, NULL,
-                      &exit_status, NULL)) {
-        return 127;
-    }
-
-    if (WIFEXITED(exit_status))
-        return WEXITSTATUS(exit_status);
-
-    return exit_status;
-}
-
-/* --- Execute script file --- */
-
-static gint
-run_script_file(const gchar *filename)
-{
-    gchar *contents;
-    gsize length;
-    GError *error = NULL;
-    gint ret;
-
-    if (!g_file_get_contents(filename, &contents, &length, &error)) {
-        g_printerr("crsh: %s: %s\n", filename, error->message);
-        g_error_free(error);
-        return 127;
-    }
-
-    ret = run_command_string(contents);
-    g_free(contents);
-    return ret;
 }
 
 /* --- GDB launch mode --- */
@@ -465,43 +412,39 @@ run_gdb_mode(const gchar *script_path)
 /* --- Dump tokens (debugging) --- */
 
 static void
-dump_tokens(const gchar *line)
+dump_tokens(CrshShell *shell, const gchar *line)
 {
-    /*
-     * A full implementation would use CrshParser to tokenize
-     * the line.  For now, we do simple whitespace splitting
-     * to demonstrate the interface.
-     */
-    gchar **tokens;
-    gchar **p;
-    gint i;
+    CrshParser *parser;
+    GPtrArray *tokens;
+    guint i;
+
+    parser = g_object_new(CRSH_TYPE_PARSER, NULL);
+    tokens = crsh_parser_tokenize(parser, line);
 
     g_print("Tokenizing: \"%s\"\n", line);
 
-    tokens = g_strsplit_set(line, " \t", -1);
+    if (tokens != NULL) {
+        for (i = 0; i < tokens->len; i++) {
+            CrshToken *tok;
 
-    i = 0;
-    for (p = tokens; *p != NULL; p++) {
-        if ((*p)[0] == '\0')
-            continue;
-        g_print("  [%d] WORD \"%s\"\n", i, *p);
-        i++;
+            tok = g_ptr_array_index(tokens, i);
+            g_print("  [%u] type=%d \"%s\"\n", i, tok->type, tok->text);
+        }
+        g_ptr_array_unref(tokens);
     }
 
-    g_strfreev(tokens);
+    g_object_unref(parser);
+    (void)shell;
 }
 
 /* --- Dump AST (debugging) --- */
 
 static void
-dump_ast(const gchar *line)
+dump_ast(CrshShell *shell, const gchar *line)
 {
-    /*
-     * A full implementation would use CrshParser to parse and
-     * produce an AST.  For now, just show we received the line.
-     */
     g_print("Parsing: \"%s\"\n", line);
-    g_print("  (AST dump not yet implemented - requires CrshParser)\n");
+    g_print("  (AST dump not yet fully implemented)\n");
+    (void)shell;
 }
 
 /* --- Print license --- */
@@ -541,6 +484,8 @@ main(int argc, char **argv)
     gboolean is_login;
     gboolean is_interactive;
     guint flags = 0;
+    CrshShell *shell;
+    gint ret = 0;
 
     context = g_option_context_new("[SCRIPT [ARGS...]]");
     g_option_context_set_summary(context,
@@ -569,24 +514,8 @@ main(int argc, char **argv)
         return 0;
     }
 
-    /* Handle --dump-tokens */
-    if (opt_dump_tokens != NULL) {
-        dump_tokens(opt_dump_tokens);
-        g_free(opt_dump_tokens);
-        return 0;
-    }
-
-    /* Handle --dump-ast */
-    if (opt_dump_ast != NULL) {
-        dump_ast(opt_dump_ast);
-        g_free(opt_dump_ast);
-        return 0;
-    }
-
     /* Handle --gdb */
     if (opt_gdb_script != NULL) {
-        gint ret;
-
         ret = run_gdb_mode(opt_gdb_script);
         g_free(opt_gdb_script);
         return ret;
@@ -629,31 +558,64 @@ main(int argc, char **argv)
         setup_signals();
     }
 
+    /* Create the shell with all builtins and modules */
+    shell = create_shell(flags);
+
+    /* Handle --dump-tokens */
+    if (opt_dump_tokens != NULL) {
+        dump_tokens(shell, opt_dump_tokens);
+        g_free(opt_dump_tokens);
+        g_object_unref(shell);
+        return 0;
+    }
+
+    /* Handle --dump-ast */
+    if (opt_dump_ast != NULL) {
+        dump_ast(shell, opt_dump_ast);
+        g_free(opt_dump_ast);
+        g_object_unref(shell);
+        return 0;
+    }
+
     /* Source RC files (unless --norc) */
     if (!opt_norc) {
         if (is_login) {
-            source_login_rc_files();
+            source_login_rc_files(shell);
         } else if (is_interactive) {
-            source_interactive_rc_files();
+            source_interactive_rc_files(shell);
         } else {
-            source_noninteractive_rc_files();
+            source_noninteractive_rc_files(shell);
         }
     }
 
     /* Handle -c command */
     if (opt_command != NULL) {
-        gint ret;
-
-        ret = run_command_string(opt_command);
+        ret = crsh_shell_execute_line(shell, opt_command);
         g_free(opt_command);
+        g_object_unref(shell);
         return ret;
     }
 
     /* Handle script file argument */
     if (argc > 1) {
-        return run_script_file(argv[1]);
+        GError *err = NULL;
+
+        if (!crsh_shell_source_file(shell, argv[1], &err)) {
+            g_printerr("crsh: %s: %s\n", argv[1], err->message);
+            g_error_free(err);
+            ret = 127;
+        } else {
+            ret = crsh_shell_get_last_exit_code(shell);
+        }
+        g_object_unref(shell);
+        return ret;
     }
 
     /* Interactive REPL */
-    return run_repl();
+    g_print("crsh %s -- Crispy Shell\n", CRSH_VERSION);
+    crsh_shell_run(shell);
+    ret = crsh_shell_get_last_exit_code(shell);
+    g_object_unref(shell);
+
+    return ret;
 }

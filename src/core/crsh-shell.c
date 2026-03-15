@@ -29,6 +29,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#include <errno.h>
 
 /**
  * SECTION:crsh-shell
@@ -652,6 +654,364 @@ expand_alias(CrshShellPrivate *priv, const gchar *text)
     return g_strdup(text);
 }
 
+/* ---- Variable assignment detection ---- */
+
+/**
+ * try_variable_assignment:
+ * @priv: shell private data
+ * @text: the (expanded) input line
+ *
+ * Checks if the input is a simple variable assignment (NAME=value).
+ * If so, sets the variable in the shell environment and returns %TRUE.
+ */
+static gboolean
+try_variable_assignment(CrshShellPrivate *priv, const gchar *text)
+{
+    const gchar *p;
+    const gchar *id_start;
+    gchar *name;
+    gchar *value;
+
+    p = text;
+    while (*p == ' ' || *p == '\t')
+        p++;
+
+    /* Must start with alpha or underscore */
+    if (!g_ascii_isalpha(*p) && *p != '_')
+        return FALSE;
+
+    id_start = p;
+    while (g_ascii_isalnum(*p) || *p == '_')
+        p++;
+
+    /* Must be followed by = with no space */
+    if (*p != '=' || p == id_start)
+        return FALSE;
+
+    name = g_strndup(id_start, (gsize)(p - id_start));
+    p++;  /* skip = */
+
+    /* Strip surrounding quotes from value if present */
+    {
+        GString *val;
+        const gchar *end;
+
+        val = g_string_new(NULL);
+        end = text + strlen(text);
+
+        while (p < end) {
+            if (*p == '"') {
+                p++;
+                while (p < end && *p != '"') {
+                    if (*p == '\\' && (p + 1) < end) {
+                        p++;
+                        g_string_append_c(val, *p);
+                    } else {
+                        g_string_append_c(val, *p);
+                    }
+                    p++;
+                }
+                if (p < end)
+                    p++;
+            } else if (*p == '\'') {
+                p++;
+                while (p < end && *p != '\'') {
+                    g_string_append_c(val, *p);
+                    p++;
+                }
+                if (p < end)
+                    p++;
+            } else if (*p == '\\' && (p + 1) < end) {
+                p++;
+                g_string_append_c(val, *p);
+                p++;
+            } else {
+                g_string_append_c(val, *p);
+                p++;
+            }
+        }
+
+        value = g_string_free(val, FALSE);
+    }
+
+    crsh_environment_set(priv->env, name, value);
+    g_free(name);
+    g_free(value);
+
+    return TRUE;
+}
+
+/* ---- C expression REPL ---- */
+
+/**
+ * is_c_expression:
+ * @text: the (expanded) input line
+ * @c_expr: (out): the C expression portion (caller must free)
+ * @rest: (out) (nullable): the rest of the pipeline after |
+ *
+ * Checks if the input looks like a C function call expression.
+ * The heuristic: starts with an identifier immediately followed by '('.
+ *
+ * Returns: %TRUE if it looks like a C expression
+ */
+static gboolean
+is_c_expression(const gchar *text, gchar **c_expr, gchar **rest)
+{
+    const gchar *p;
+    const gchar *id_start;
+    gchar *word;
+    gboolean is_keyword;
+    const gchar *scan;
+    int paren_depth;
+    gboolean in_dquote;
+    gboolean in_squote;
+
+    p = text;
+    while (*p == ' ' || *p == '\t')
+        p++;
+
+    /* Must start with identifier character */
+    if (!g_ascii_isalpha(*p) && *p != '_')
+        return FALSE;
+
+    id_start = p;
+    while (g_ascii_isalnum(*p) || *p == '_')
+        p++;
+
+    /* Must be immediately followed by ( */
+    if (*p != '(')
+        return FALSE;
+
+    /* Reject shell keywords */
+    word = g_strndup(id_start, (gsize)(p - id_start));
+    is_keyword = (g_strcmp0(word, "if") == 0 ||
+                  g_strcmp0(word, "then") == 0 ||
+                  g_strcmp0(word, "else") == 0 ||
+                  g_strcmp0(word, "elif") == 0 ||
+                  g_strcmp0(word, "fi") == 0 ||
+                  g_strcmp0(word, "while") == 0 ||
+                  g_strcmp0(word, "do") == 0 ||
+                  g_strcmp0(word, "done") == 0 ||
+                  g_strcmp0(word, "for") == 0 ||
+                  g_strcmp0(word, "case") == 0 ||
+                  g_strcmp0(word, "esac") == 0 ||
+                  g_strcmp0(word, "until") == 0 ||
+                  g_strcmp0(word, "function") == 0 ||
+                  g_strcmp0(word, "test") == 0);
+    g_free(word);
+
+    if (is_keyword)
+        return FALSE;
+
+    /* Verify there is a matching close paren somewhere */
+    {
+        const gchar *check;
+        int depth;
+
+        check = p + 1;
+        depth = 1;
+
+        while (*check != '\0' && depth > 0) {
+            if (*check == '(')
+                depth++;
+            else if (*check == ')')
+                depth--;
+            else if (*check == '"') {
+                check++;
+                while (*check != '\0' && *check != '"') {
+                    if (*check == '\\' && *(check + 1) != '\0')
+                        check++;
+                    check++;
+                }
+            } else if (*check == '\'') {
+                check++;
+                while (*check != '\0' && *check != '\'')
+                    check++;
+            }
+            if (depth > 0 && *check != '\0')
+                check++;
+        }
+
+        if (depth != 0)
+            return FALSE;
+    }
+
+    /*
+     * Find the first top-level | (not inside parens or quotes)
+     * to split the C expression from the rest of the pipeline.
+     */
+    scan = text;
+    paren_depth = 0;
+    in_dquote = FALSE;
+    in_squote = FALSE;
+
+    while (*scan != '\0') {
+        if (!in_squote && *scan == '\\' && *(scan + 1) != '\0') {
+            scan += 2;
+            continue;
+        }
+        if (!in_squote && !in_dquote && *scan == '\'') {
+            in_squote = TRUE;
+            scan++;
+            continue;
+        }
+        if (in_squote && *scan == '\'') {
+            in_squote = FALSE;
+            scan++;
+            continue;
+        }
+        if (!in_squote && !in_dquote && *scan == '"') {
+            in_dquote = TRUE;
+            scan++;
+            continue;
+        }
+        if (in_dquote && *scan == '"') {
+            in_dquote = FALSE;
+            scan++;
+            continue;
+        }
+        if (!in_squote && !in_dquote) {
+            if (*scan == '(')
+                paren_depth++;
+            else if (*scan == ')')
+                paren_depth--;
+            else if (*scan == '|' && paren_depth == 0 &&
+                     *(scan + 1) != '|') {
+                /* Found top-level pipe */
+                *c_expr = g_strstrip(g_strndup(text, (gsize)(scan - text)));
+                *rest = g_strstrip(g_strdup(scan + 1));
+                return TRUE;
+            }
+        }
+        scan++;
+    }
+
+    /* No pipe — entire thing is C expression */
+    *c_expr = g_strstrip(g_strdup(text));
+    *rest = NULL;
+    return TRUE;
+}
+
+/**
+ * compile_c_expression:
+ * @expr: the C expression text
+ *
+ * Wraps the expression in a main() function, compiles it, and
+ * returns the path to the compiled binary.  Results are cached by
+ * expression hash.
+ *
+ * Returns: (transfer full) (nullable): path to the compiled binary,
+ *     or %NULL on compilation failure.
+ */
+static gchar *
+compile_c_expression(const gchar *expr)
+{
+    gchar *cache_dir;
+    GChecksum *checksum;
+    const gchar *hash;
+    gchar *binary_path;
+    gchar *source_path;
+    gchar *source_code;
+    gchar *compile_cmd;
+    gchar *std_err;
+    gint exit_status;
+    GError *err = NULL;
+    gchar *argv[4];
+    gboolean ok;
+
+    /* Cache in ~/.cache/crsh/c-eval/ */
+    cache_dir = g_build_filename(g_get_user_cache_dir(),
+                                  "crsh", "c-eval", NULL);
+    g_mkdir_with_parents(cache_dir, 0755);
+
+    /* Hash the expression for cache key */
+    checksum = g_checksum_new(G_CHECKSUM_SHA256);
+    g_checksum_update(checksum, (const guchar *)expr, -1);
+    hash = g_checksum_get_string(checksum);
+
+    binary_path = g_build_filename(cache_dir, hash, NULL);
+    source_path = g_strdup_printf("%s.c", binary_path);
+
+    /* Check if cached binary exists */
+    if (g_file_test(binary_path, G_FILE_TEST_IS_EXECUTABLE)) {
+        g_checksum_free(checksum);
+        g_free(cache_dir);
+        g_free(source_path);
+        return binary_path;
+    }
+
+    /* Generate source wrapping the expression in main() */
+    source_code = g_strdup_printf(
+        "/* Auto-generated by crsh C expression REPL */\n"
+        "#include <glib.h>\n"
+        "#include <glib-object.h>\n"
+        "#include <gio/gio.h>\n"
+        "#include <stdio.h>\n"
+        "#include <stdlib.h>\n"
+        "#include <string.h>\n"
+        "\n"
+        "int main(int argc, char **argv) {\n"
+        "    (void)argc; (void)argv;\n"
+        "    %s;\n"
+        "    return 0;\n"
+        "}\n", expr);
+
+    if (!g_file_set_contents(source_path, source_code, -1, &err)) {
+        g_warning("crsh: failed to write C source: %s", err->message);
+        g_error_free(err);
+        g_free(source_code);
+        g_free(source_path);
+        g_free(binary_path);
+        g_free(cache_dir);
+        g_checksum_free(checksum);
+        return NULL;
+    }
+    g_free(source_code);
+
+    /* Compile: gcc -std=gnu89 -O2 $(pkg-config ...) -o binary source */
+    compile_cmd = g_strdup_printf(
+        "gcc -std=gnu89 -O2 "
+        "$(pkg-config --cflags --libs glib-2.0 gobject-2.0 gio-2.0) "
+        "-o '%s' '%s' 2>&1",
+        binary_path, source_path);
+
+    std_err = NULL;
+    err = NULL;
+    argv[0] = "/bin/sh";
+    argv[1] = "-c";
+    argv[2] = compile_cmd;
+    argv[3] = NULL;
+
+    ok = g_spawn_sync(NULL, argv, NULL,
+                       G_SPAWN_SEARCH_PATH,
+                       NULL, NULL,
+                       &std_err, NULL,
+                       &exit_status, &err);
+
+    if (!ok || !g_spawn_check_exit_status(exit_status, NULL)) {
+        /* Print compiler errors so user can see what went wrong */
+        if (std_err != NULL && std_err[0] != '\0') {
+            g_printerr("%s", std_err);
+        }
+        g_free(std_err);
+        g_free(compile_cmd);
+        g_free(source_path);
+        g_free(binary_path);
+        g_free(cache_dir);
+        g_checksum_free(checksum);
+        g_clear_error(&err);
+        return NULL;
+    }
+
+    g_free(std_err);
+    g_free(compile_cmd);
+    g_free(source_path);
+    g_free(cache_dir);
+    g_checksum_free(checksum);
+
+    return binary_path;
+}
+
 gint
 crsh_shell_execute_line(CrshShell   *self,
                          const gchar *text)
@@ -698,6 +1058,44 @@ crsh_shell_execute_line(CrshShell   *self,
         tilde_expanded = crsh_parser_expand_tilde(priv->parser, var_expanded);
         g_free(var_expanded);
         var_expanded = tilde_expanded;
+    }
+
+    /* Check for simple variable assignment (FOO=bar) */
+    if (try_variable_assignment(priv, var_expanded)) {
+        g_free(var_expanded);
+        return 0;
+    }
+
+    /*
+     * Check for C expression (e.g. g_print("hello") | tr a-z A-Z).
+     * If the line starts with identifier( ... ), try to compile
+     * and run it as an inline C expression.  On compilation failure,
+     * fall through to normal shell parsing.
+     */
+    {
+        gchar *c_expr = NULL;
+        gchar *rest = NULL;
+
+        if (is_c_expression(var_expanded, &c_expr, &rest)) {
+            gchar *binary;
+
+            binary = compile_c_expression(c_expr);
+            if (binary != NULL) {
+                gchar *new_text;
+
+                if (rest != NULL && rest[0] != '\0') {
+                    new_text = g_strdup_printf("%s | %s", binary, rest);
+                } else {
+                    new_text = g_strdup(binary);
+                }
+                g_free(var_expanded);
+                var_expanded = new_text;
+                g_free(binary);
+            }
+            /* If compile failed, fall through to normal shell parsing */
+            g_free(c_expr);
+            g_free(rest);
+        }
     }
 
     /* Parse */
