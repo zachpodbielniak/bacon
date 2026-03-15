@@ -474,7 +474,7 @@ static void
 print_license(void)
 {
     g_print(
-        "bacon %s -- Bourne-Again C Object Native\n"
+        "bacon %s -- Bourne-Ascended C Object Native\n"
         "\n"
         "Copyright (C) 2026\n"
         "\n"
@@ -510,7 +510,7 @@ main(int argc, char **argv)
 
     context = g_option_context_new("[SCRIPT [ARGS...]]");
     g_option_context_set_summary(context,
-        "bacon -- Bourne-Again C Object Native: a modular, GObject-based login shell");
+        "bacon -- Bourne-Ascended C Object Native: a modular, GObject-based login shell");
     g_option_context_add_main_entries(context, option_entries, NULL);
 
     if (!g_option_context_parse(context, &argc, &argv, &error)) {
@@ -633,7 +633,7 @@ main(int argc, char **argv)
     }
 
     /* Interactive REPL */
-    g_print("bacon %s -- Bourne-Again C Object Native\n", BACON_VERSION);
+    g_print("bacon %s -- Bourne-Ascended C Object Native\n", BACON_VERSION);
     bacon_shell_run(shell);
     ret = bacon_shell_get_last_exit_code(shell);
     g_object_unref(shell);

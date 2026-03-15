@@ -1,4 +1,4 @@
-# bacon — Bourne-Again C Object Native
+# bacon — Bourne-Ascended C Object Native
 
 ## Build
 

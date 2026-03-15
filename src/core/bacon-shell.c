@@ -37,7 +37,7 @@
  * @title: BaconShell
  * @short_description: Top-level shell object
  *
- * #BaconShell is the central object of the Bourne-Again C Object Native.  It owns the
+ * #BaconShell is the central object of the Bourne-Ascended C Object Native.  It owns the
  * environment, history, job manager, module manager, parser, and
  * configuration, and provides the main REPL loop as well as single-line
  * execution.

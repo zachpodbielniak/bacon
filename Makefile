@@ -1,4 +1,4 @@
-# Makefile - BACON (Bourne-Again C Object Native)
+# Makefile - BACON (Bourne-Ascended C Object Native)
 # A GLib/GObject-native login shell with modular extensibility
 #
 # Copyright (C) 2026
@@ -220,7 +220,7 @@ check-deps:
 
 .PHONY: help
 help:
-	@echo "BACON - Bourne-Again C Object Native"
+	@echo "BACON - Bourne-Ascended C Object Native"
 	@echo ""
 	@echo "Build targets:"
 	@echo "  all          - Build library, executable, and modules (default)"

@@ -3,7 +3,7 @@ libdir=@LIBDIR@
 includedir=@INCLUDEDIR@
 
 Name: bacon-@API_VERSION@
-Description: Bourne-Again C Object Native - A GLib/GObject-native login shell library
+Description: Bourne-Ascended C Object Native - A GLib/GObject-native login shell library
 Version: @VERSION@
 Requires: glib-2.0 gobject-2.0 gio-2.0 gio-unix-2.0 gmodule-2.0
 Libs: -L${libdir} -lbacon-@API_VERSION@
