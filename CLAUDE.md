@@ -41,6 +41,16 @@ GLib GTest framework. Tests in tests/. Run with `make test`.
 
 Use Conventional Commits: feat:, fix:, docs:, chore:, etc.
 
+## Scripts
+
+bacon scripts use the `.strip` extension ("a strip of bacon"). Run with:
+
+```bash
+bacon deploy.strip
+```
+
+Or with a shebang (`#!/usr/bin/env bacon`) and `chmod +x`.
+
 ## Dependencies
 
 - GLib/GObject/GIO/GModule (required)

@@ -74,6 +74,29 @@ Bundled submodules (pulled automatically with `--recurse-submodules`):
 - **crispy** — the C compilation engine
 - **yaml-glib** — YAML parsing for config files
 
+## Scripts
+
+bacon scripts use the `.strip` extension (a strip of bacon). Scripts can be executed directly with a shebang:
+
+```bash
+#!/usr/bin/env bacon
+```
+
+Make the script executable and run it:
+
+```bash
+chmod +x deploy.strip
+./deploy.strip
+```
+
+Or pass it directly:
+
+```bash
+bacon deploy.strip
+```
+
+A `.strip` is a mix of anything — C function calls, bash one-liners, external commands, pipes — all in one file.
+
 ## Writing C Shell Functions
 
 Create a file at `~/.config/bacon/functions/greet.c`:
