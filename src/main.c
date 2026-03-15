@@ -112,7 +112,7 @@ static GOptionEntry option_entries[] = {
         "Parse and dump AST (debugging)", "LINE"
     },
     {
-        "module-dir", 0, 0, G_OPTION_ARG_STRING, &opt_module_dir,
+        "module-dir", 'M', 0, G_OPTION_ARG_STRING, &opt_module_dir,
         "Add module search path", "PATH"
     },
     {
@@ -147,11 +147,6 @@ handle_sigchld(int signo)
     (void)signo;
     saved_errno = errno;
     sigchld_received = 1;
-
-    /* Reap zombie children */
-    while (waitpid(-1, NULL, WNOHANG) > 0)
-        ;
-
     errno = saved_errno;
 }
 
@@ -264,17 +259,43 @@ create_shell(guint flags)
 
         /* Load from build directory during development */
 #ifdef CRSH_DEV_MODULE_DIR
-        crsh_module_manager_load_from_directory(mm, CRSH_DEV_MODULE_DIR);
+        if (g_file_test(CRSH_DEV_MODULE_DIR, G_FILE_TEST_IS_DIR))
+            crsh_module_manager_load_from_directory(mm, CRSH_DEV_MODULE_DIR);
 #endif
 
         /* Load from installed location */
 #ifdef CRSH_MODULEDIR
-        crsh_module_manager_load_from_directory(mm, CRSH_MODULEDIR);
+        if (g_file_test(CRSH_MODULEDIR, G_FILE_TEST_IS_DIR))
+            crsh_module_manager_load_from_directory(mm, CRSH_MODULEDIR);
 #endif
 
-        /* Load from user-specified directory */
+        /* Load from user-specified directory (skip if same as a
+         * previously-loaded path to avoid duplicate warnings). */
         if (opt_module_dir != NULL) {
-            crsh_module_manager_load_from_directory(mm, opt_module_dir);
+            g_autofree gchar *opt_real =
+                realpath(opt_module_dir, NULL);
+            gboolean dup = FALSE;
+
+#ifdef CRSH_DEV_MODULE_DIR
+            {
+                g_autofree gchar *dev_real =
+                    realpath(CRSH_DEV_MODULE_DIR, NULL);
+                if (dev_real && opt_real &&
+                    g_strcmp0(dev_real, opt_real) == 0)
+                    dup = TRUE;
+            }
+#endif
+#ifdef CRSH_MODULEDIR
+            if (!dup) {
+                g_autofree gchar *sys_real =
+                    realpath(CRSH_MODULEDIR, NULL);
+                if (sys_real && opt_real &&
+                    g_strcmp0(sys_real, opt_real) == 0)
+                    dup = TRUE;
+            }
+#endif
+            if (!dup)
+                crsh_module_manager_load_from_directory(mm, opt_module_dir);
         }
     }
 
