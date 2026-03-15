@@ -7,6 +7,7 @@
 
 #define BACON_COMPILATION
 #include "bacon-type-command.h"
+#include "../core/bacon-shell.h"
 #include "../bacon-types.h"
 
 #include <string.h>
@@ -78,7 +79,6 @@ bacon_type_command_run(BaconCommand  *cmd,
     gint ret = 0;
 
     (void)cmd;
-    (void)shell;
     (void)error;
 
     if (argc < 2) {
@@ -91,16 +91,22 @@ bacon_type_command_run(BaconCommand  *cmd,
 
         name = argv[i];
 
+        /* Check if it's an alias */
+        if (shell != NULL && BACON_IS_SHELL(shell)) {
+            const gchar *alias_val;
+
+            alias_val = bacon_shell_get_alias(BACON_SHELL(shell), name);
+            if (alias_val != NULL) {
+                g_print("%s is aliased to '%s'\n", name, alias_val);
+                continue;
+            }
+        }
+
         /* Check if it's a builtin */
         if (is_builtin(name)) {
             g_print("%s is a shell builtin\n", name);
             continue;
         }
-
-        /*
-         * TODO: Check aliases (from shell alias table)
-         * TODO: Check functions (from shell function table)
-         */
 
         /* Check if it's an external command on PATH */
         {

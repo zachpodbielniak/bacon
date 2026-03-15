@@ -19,6 +19,7 @@
 #include "../src/commands/bacon-cd-command.h"
 #include "../src/commands/bacon-export-command.h"
 #include "../src/commands/bacon-alias-command.h"
+#include "../src/core/bacon-shell.h"
 #include "../src/commands/bacon-exit-command.h"
 #include "../src/commands/bacon-type-command.h"
 
@@ -182,39 +183,46 @@ static void
 test_alias(void)
 {
     BaconAliasCommand *alias;
+    BaconShell *shell;
     GError *error = NULL;
     gchar *argv[3];
     gint ret;
 
     alias = bacon_alias_command_new();
+    shell = bacon_shell_new(0);
 
     /* Define an alias */
     argv[0] = (gchar *)"alias";
     argv[1] = (gchar *)"ll=ls -la";
     argv[2] = NULL;
 
-    ret = bacon_command_run(BACON_COMMAND(alias), 2, argv, NULL, &error);
+    ret = bacon_command_run(BACON_COMMAND(alias), 2, argv, shell, &error);
     g_assert_no_error(error);
     g_assert_cmpint(ret, ==, 0);
 
     /* Define another alias */
     argv[1] = (gchar *)"gs=git status";
-    ret = bacon_command_run(BACON_COMMAND(alias), 2, argv, NULL, &error);
+    ret = bacon_command_run(BACON_COMMAND(alias), 2, argv, shell, &error);
     g_assert_no_error(error);
     g_assert_cmpint(ret, ==, 0);
 
     /* Query existing alias (should succeed) */
     argv[1] = (gchar *)"ll";
-    ret = bacon_command_run(BACON_COMMAND(alias), 2, argv, NULL, &error);
+    ret = bacon_command_run(BACON_COMMAND(alias), 2, argv, shell, &error);
     g_assert_no_error(error);
     g_assert_cmpint(ret, ==, 0);
 
+    /* Verify alias is on the shell */
+    g_assert_cmpstr(bacon_shell_get_alias(shell, "ll"), ==, "ls -la");
+    g_assert_cmpstr(bacon_shell_get_alias(shell, "gs"), ==, "git status");
+
     /* Query non-existent alias (should fail) */
     argv[1] = (gchar *)"nonexistent";
-    ret = bacon_command_run(BACON_COMMAND(alias), 2, argv, NULL, &error);
+    ret = bacon_command_run(BACON_COMMAND(alias), 2, argv, shell, &error);
     g_assert_no_error(error);
     g_assert_cmpint(ret, ==, 1);
 
+    g_object_unref(shell);
     g_object_unref(alias);
 }
 

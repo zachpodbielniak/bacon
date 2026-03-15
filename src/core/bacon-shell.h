@@ -118,6 +118,18 @@ void bacon_shell_remove_alias (BaconShell   *self,
                                 const gchar *name);
 
 /**
+ * bacon_shell_foreach_alias:
+ * @self: a #BaconShell
+ * @func: callback invoked for each alias (key=name, value=expansion)
+ * @user_data: data passed to @func
+ *
+ * Iterates over all defined aliases.
+ */
+void bacon_shell_foreach_alias (BaconShell   *self,
+                                  GHFunc        func,
+                                  gpointer      user_data);
+
+/**
  * bacon_shell_source_file:
  * @self: a #BaconShell
  * @path: path to the file to source

@@ -37,7 +37,7 @@
  * @title: BaconShell
  * @short_description: Top-level shell object
  *
- * #BaconShell is the central object of the Bourne-Ascended C Object Native.  It owns the
+ * #BaconShell is the central object of the Bourne-Ascended C Orchestrated Nutshell.  It owns the
  * environment, history, job manager, module manager, parser, and
  * configuration, and provides the main REPL loop as well as single-line
  * execution.
@@ -487,6 +487,21 @@ bacon_shell_remove_alias(BaconShell   *self,
     priv = bacon_shell_get_instance_private(self);
 
     g_hash_table_remove(priv->aliases, name);
+}
+
+void
+bacon_shell_foreach_alias(BaconShell *self,
+                          GHFunc      func,
+                          gpointer    user_data)
+{
+    BaconShellPrivate *priv;
+
+    g_return_if_fail(BACON_IS_SHELL(self));
+    g_return_if_fail(func != NULL);
+
+    priv = bacon_shell_get_instance_private(self);
+
+    g_hash_table_foreach(priv->aliases, func, user_data);
 }
 
 /* ---- Builtin management ---- */
@@ -1272,6 +1287,32 @@ bacon_shell_run(BaconShell *self)
             }
 
             prompt = g_string_free(pbuf, FALSE);
+        }
+
+        /* Append prompt segments from modules (starship, git, etc.) */
+        if (priv->module_manager != NULL)
+        {
+            GPtrArray *segments;
+
+            segments = bacon_module_manager_dispatch_prompt(
+                           priv->module_manager, self);
+            if (segments != NULL)
+            {
+                if (segments->len > 0)
+                {
+                    GString *full;
+                    guint i;
+
+                    full = g_string_new(prompt);
+                    for (i = 0; i < segments->len; i++)
+                        g_string_append(full,
+                                        g_ptr_array_index(segments, i));
+
+                    g_free(prompt);
+                    prompt = g_string_free(full, FALSE);
+                }
+                g_ptr_array_unref(segments);
+            }
         }
 
         line = readline(prompt);

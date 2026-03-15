@@ -20,6 +20,7 @@
 
 #include "bacon-types.h"
 #include "core/bacon-shell.h"
+#include "core/bacon-config.h"
 #include "core/bacon-environment.h"
 #include "core/bacon-parser.h"
 #include "commands/bacon-cd-command.h"
@@ -297,6 +298,9 @@ create_shell(guint flags)
             if (!dup)
                 bacon_module_manager_load_from_directory(mm, opt_module_dir);
         }
+
+        /* Activate all loaded modules */
+        bacon_module_manager_activate_all(mm);
     }
 
     return shell;
@@ -366,6 +370,93 @@ source_noninteractive_rc_files(BaconShell *shell)
     if (bacon_env != NULL) {
         source_rc_file(shell, bacon_env);
     }
+}
+
+/* --- Import aliases from bash's .bashrc --- */
+
+static void
+import_bashrc_aliases(BaconShell *shell)
+{
+    BaconConfig *config;
+    gchar *output = NULL;
+    gchar **lines;
+    gchar **iter;
+    gint status;
+    gchar *child_argv[6];
+    GSpawnFlags flags;
+
+    config = bacon_shell_get_config(shell);
+    if (!bacon_config_get_bool(config, "source_bashrc"))
+        return;
+
+    /* Spawn an interactive login bash to source .bashrc + /etc/profile.d/,
+     * then dump all aliases.
+     *
+     * Key flags:
+     * - G_SPAWN_CHILD_INHERITS_STDIN: child gets parent's tty on stdin,
+     *   so [ -t 0 ] checks in profile.d scripts (e.g. colorls.sh) pass.
+     * - --login: sources /etc/profile then profile.d scripts
+     * - -i: interactive mode, sources ~/.bashrc
+     */
+    child_argv[0] = (gchar *)"bash";
+    child_argv[1] = (gchar *)"--login";
+    child_argv[2] = (gchar *)"-i";
+    child_argv[3] = (gchar *)"-c";
+    child_argv[4] = (gchar *)"alias -p";
+    child_argv[5] = NULL;
+
+    flags = G_SPAWN_SEARCH_PATH | G_SPAWN_CHILD_INHERITS_STDIN |
+            G_SPAWN_STDERR_TO_DEV_NULL;
+
+    if (!g_spawn_sync(NULL, child_argv, NULL, flags,
+                      NULL, NULL, &output, NULL, &status, NULL))
+    {
+        return;
+    }
+
+    if (output == NULL)
+        return;
+
+    /* Parse lines: "alias name='value'" */
+    lines = g_strsplit(output, "\n", -1);
+    g_free(output);
+
+    for (iter = lines; *iter != NULL; iter++)
+    {
+        const gchar *line = *iter;
+        const gchar *eq;
+        gchar *name;
+        gchar *value;
+        gsize vlen;
+
+        if (!g_str_has_prefix(line, "alias "))
+            continue;
+
+        line += 6;  /* skip "alias " */
+        eq = strchr(line, '=');
+        if (eq == NULL)
+            continue;
+
+        name = g_strndup(line, (gsize)(eq - line));
+
+        /* Strip surrounding quotes from value */
+        value = g_strdup(eq + 1);
+        vlen = strlen(value);
+        if (vlen >= 2 &&
+            ((value[0] == '\'' && value[vlen - 1] == '\'') ||
+             (value[0] == '"' && value[vlen - 1] == '"')))
+        {
+            gchar *unquoted = g_strndup(value + 1, vlen - 2);
+            g_free(value);
+            value = unquoted;
+        }
+
+        bacon_shell_set_alias(shell, name, value);
+        g_free(name);
+        g_free(value);
+    }
+
+    g_strfreev(lines);
 }
 
 /* --- GDB launch mode --- */
@@ -474,7 +565,7 @@ static void
 print_license(void)
 {
     g_print(
-        "bacon %s -- Bourne-Ascended C Object Native\n"
+        "bacon %s -- Bourne-Ascended C Orchestrated Nutshell\n"
         "\n"
         "Copyright (C) 2026\n"
         "\n"
@@ -510,7 +601,7 @@ main(int argc, char **argv)
 
     context = g_option_context_new("[SCRIPT [ARGS...]]");
     g_option_context_set_summary(context,
-        "bacon -- Bourne-Ascended C Object Native: a modular, GObject-based login shell");
+        "bacon -- Bourne-Ascended C Orchestrated Nutshell: a modular, GObject-based login shell");
     g_option_context_add_main_entries(context, option_entries, NULL);
 
     if (!g_option_context_parse(context, &argc, &argv, &error)) {
@@ -607,6 +698,10 @@ main(int argc, char **argv)
         } else {
             source_noninteractive_rc_files(shell);
         }
+
+        /* Import bash aliases if source_bashrc=true in config */
+        if (is_interactive || is_login)
+            import_bashrc_aliases(shell);
     }
 
     /* Handle -c command */
@@ -633,7 +728,7 @@ main(int argc, char **argv)
     }
 
     /* Interactive REPL */
-    g_print("bacon %s -- Bourne-Ascended C Object Native\n", BACON_VERSION);
+    g_print("bacon %s -- Bourne-Ascended C Orchestrated Nutshell\n", BACON_VERSION);
     bacon_shell_run(shell);
     ret = bacon_shell_get_last_exit_code(shell);
     g_object_unref(shell);

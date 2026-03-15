@@ -1,4 +1,4 @@
-# bacon — Bourne-Ascended C Object Native
+# bacon — Bourne-Ascended C Orchestrated Nutshell
 
 **A GLib/GObject-native login shell where your commands are C functions.**
 

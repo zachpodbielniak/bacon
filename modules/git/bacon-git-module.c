@@ -17,6 +17,8 @@
 #include <interfaces/bacon-directory-hook.h>
 #include <interfaces/bacon-completion-provider.h>
 #include <boxed/bacon-completion.h>
+#include <core/bacon-shell.h>
+#include <core/bacon-config.h>
 #include <bacon-types.h>
 
 #include <gmodule.h>
@@ -167,14 +169,20 @@ bacon_git_module_render_prompt(BaconPromptProvider *provider,
                               gpointer            shell)
 {
     BaconGitModule *self = BACON_GIT_MODULE(provider);
+    const gchar *prompt_fmt;
 
-    (void)shell;
+    /* If prompt_format is empty, an external prompter (e.g. starship)
+     * owns the full prompt and already shows git info — skip ours. */
+    prompt_fmt = bacon_config_get_prompt_format(
+                     bacon_shell_get_config(BACON_SHELL(shell)));
+    if (prompt_fmt != NULL && prompt_fmt[0] == '\0')
+        return NULL;
 
     if (!self->cache_valid)
         refresh_git_state(self);
 
     if (!self->in_repo || self->branch == NULL)
-        return g_strdup("");
+        return NULL;
 
     if (self->dirty)
         return g_strdup_printf(" (%s*)", self->branch);

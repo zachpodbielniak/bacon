@@ -7,6 +7,7 @@
 
 #define BACON_COMPILATION
 #include "bacon-alias-command.h"
+#include "../core/bacon-shell.h"
 #include "../bacon-types.h"
 
 #include <string.h>
@@ -21,15 +22,13 @@
  * - `alias name` shows the alias definition
  * - `alias` with no args lists all aliases
  *
- * Aliases are stored in a private hash table within this command
- * instance.  In a full shell the alias table would live on the
- * BaconShell, but this keeps the builtin self-contained.
+ * Aliases are stored on the BaconShell and shared with the
+ * expansion engine so that defined aliases take effect immediately.
  */
 
 struct _BaconAliasCommand
 {
     BaconCommand  parent_instance;
-    GHashTable  *aliases;
 };
 
 G_DEFINE_FINAL_TYPE(BaconAliasCommand, bacon_alias_command, BACON_TYPE_COMMAND)
@@ -69,17 +68,17 @@ bacon_alias_command_run(BaconCommand  *cmd,
                        gpointer      shell,
                        GError      **error)
 {
-    BaconAliasCommand *self;
     gint i;
 
-    (void)shell;
+    (void)cmd;
     (void)error;
 
-    self = BACON_ALIAS_COMMAND(cmd);
+    if (shell == NULL || !BACON_IS_SHELL(shell))
+        return 1;
 
     if (argc < 2) {
         /* List all aliases */
-        g_hash_table_foreach(self->aliases, print_alias, NULL);
+        bacon_shell_foreach_alias(BACON_SHELL(shell), print_alias, NULL);
         return 0;
     }
 
@@ -92,14 +91,13 @@ bacon_alias_command_run(BaconCommand  *cmd,
             gchar *name;
 
             name = g_strndup(argv[i], (gsize)(eq - argv[i]));
-            g_hash_table_replace(self->aliases,
-                                 name,
-                                 g_strdup(eq + 1));
+            bacon_shell_set_alias(BACON_SHELL(shell), name, eq + 1);
+            g_free(name);
         } else {
             /* Show alias definition */
             const gchar *val;
 
-            val = g_hash_table_lookup(self->aliases, argv[i]);
+            val = bacon_shell_get_alias(BACON_SHELL(shell), argv[i]);
             if (val != NULL) {
                 g_print("alias %s='%s'\n", argv[i], val);
             } else {
@@ -112,25 +110,12 @@ bacon_alias_command_run(BaconCommand  *cmd,
     return 0;
 }
 
-static void
-bacon_alias_command_finalize(GObject *object)
-{
-    BaconAliasCommand *self;
-
-    self = BACON_ALIAS_COMMAND(object);
-    g_hash_table_destroy(self->aliases);
-
-    G_OBJECT_CLASS(bacon_alias_command_parent_class)->finalize(object);
-}
+/* ── class / instance init ─────────────────────────────────────────── */
 
 static void
 bacon_alias_command_class_init(BaconAliasCommandClass *klass)
 {
-    GObjectClass *object_class;
     BaconCommandClass *cmd_class;
-
-    object_class = G_OBJECT_CLASS(klass);
-    object_class->finalize = bacon_alias_command_finalize;
 
     cmd_class = BACON_COMMAND_CLASS(klass);
     cmd_class->run       = bacon_alias_command_run;
@@ -142,8 +127,7 @@ bacon_alias_command_class_init(BaconAliasCommandClass *klass)
 static void
 bacon_alias_command_init(BaconAliasCommand *self)
 {
-    self->aliases = g_hash_table_new_full(g_str_hash, g_str_equal,
-                                           g_free, g_free);
+    (void)self;
 }
 
 BaconAliasCommand *
