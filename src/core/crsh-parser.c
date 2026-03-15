@@ -1,0 +1,888 @@
+/*
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+/* crsh-parser.c - Shell command parser implementation */
+
+#define CRSH_COMPILATION
+#include "crsh-parser.h"
+#include "crsh-pipeline.h"
+#include "crsh-pipeline-stage.h"
+#include "crsh-environment.h"
+#include "crsh-glob.h"
+#include "../boxed/crsh-token.h"
+#include "../boxed/crsh-redirection.h"
+#include "../crsh-types.h"
+
+#include <string.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+/**
+ * SECTION:crsh-parser
+ * @title: CrshParser
+ * @short_description: Tokenizer and parser for shell commands
+ *
+ * #CrshParser converts raw command-line text into structured
+ * #CrshPipeline objects.  It handles quoting, escaping, variable
+ * expansion, glob expansion, tilde expansion, and command
+ * substitution.
+ */
+
+typedef struct _CrshParserPrivate CrshParserPrivate;
+
+struct _CrshParserPrivate
+{
+    CrshShell *shell;  /* weak reference */
+};
+
+struct _CrshParser
+{
+    GObject parent_instance;
+};
+
+G_DEFINE_FINAL_TYPE_WITH_PRIVATE(CrshParser, crsh_parser, G_TYPE_OBJECT)
+
+static void
+on_shell_weak_notify(gpointer data, GObject *where_the_object_was)
+{
+    CrshParserPrivate *priv;
+
+    priv = crsh_parser_get_instance_private(CRSH_PARSER(data));
+    priv->shell = NULL;
+    (void)where_the_object_was;
+}
+
+static void
+crsh_parser_dispose(GObject *object)
+{
+    CrshParserPrivate *priv;
+
+    priv = crsh_parser_get_instance_private(CRSH_PARSER(object));
+
+    if (priv->shell != NULL) {
+        g_object_weak_unref(G_OBJECT(priv->shell),
+                             on_shell_weak_notify, object);
+        priv->shell = NULL;
+    }
+
+    G_OBJECT_CLASS(crsh_parser_parent_class)->dispose(object);
+}
+
+static void
+crsh_parser_class_init(CrshParserClass *klass)
+{
+    GObjectClass *object_class = G_OBJECT_CLASS(klass);
+
+    object_class->dispose = crsh_parser_dispose;
+}
+
+static void
+crsh_parser_init(CrshParser *self)
+{
+    CrshParserPrivate *priv;
+
+    priv = crsh_parser_get_instance_private(self);
+    priv->shell = NULL;
+}
+
+CrshParser *
+crsh_parser_new(CrshShell *shell)
+{
+    CrshParser *self;
+    CrshParserPrivate *priv;
+
+    self = g_object_new(CRSH_TYPE_PARSER, NULL);
+    priv = crsh_parser_get_instance_private(self);
+
+    if (shell != NULL) {
+        priv->shell = shell;
+        g_object_weak_ref(G_OBJECT(shell), on_shell_weak_notify, self);
+    }
+
+    return self;
+}
+
+/* ---- Tokenizer ---- */
+
+/**
+ * is_operator_start:
+ * @c: a character
+ *
+ * Returns %TRUE if @c can begin a shell operator token.
+ */
+static gboolean
+is_operator_start(char c)
+{
+    return (c == '|' || c == '&' || c == ';' ||
+            c == '>' || c == '<' || c == '(' || c == ')');
+}
+
+/**
+ * read_single_quoted:
+ * @p: pointer into the input (positioned after the opening ')
+ * @end: end of input
+ * @out: GString to append characters to
+ *
+ * Reads characters until a closing single quote is found.
+ * Returns the pointer past the closing quote, or @end on error.
+ */
+static const gchar *
+read_single_quoted(const gchar *p, const gchar *end, GString *out)
+{
+    while (p < end && *p != '\'') {
+        g_string_append_c(out, *p);
+        p++;
+    }
+    if (p < end)
+        p++;  /* skip closing quote */
+    return p;
+}
+
+/**
+ * read_double_quoted:
+ * @p: pointer into the input (positioned after the opening ")
+ * @end: end of input
+ * @out: GString to append characters to
+ *
+ * Reads characters until a closing double quote, handling backslash
+ * escapes for $, `, \, ", and newline.
+ */
+static const gchar *
+read_double_quoted(const gchar *p, const gchar *end, GString *out)
+{
+    while (p < end && *p != '"') {
+        if (*p == '\\' && (p + 1) < end) {
+            char next;
+
+            next = *(p + 1);
+            if (next == '$' || next == '`' || next == '"' ||
+                next == '\\' || next == '\n') {
+                if (next != '\n')
+                    g_string_append_c(out, next);
+                p += 2;
+                continue;
+            }
+        }
+        g_string_append_c(out, *p);
+        p++;
+    }
+    if (p < end)
+        p++;  /* skip closing quote */
+    return p;
+}
+
+GPtrArray *
+crsh_parser_tokenize(CrshParser  *self,
+                      const gchar *text)
+{
+    GPtrArray *tokens;
+    const gchar *p;
+    const gchar *end;
+    guint line;
+    guint col;
+
+    g_return_val_if_fail(CRSH_IS_PARSER(self), NULL);
+    g_return_val_if_fail(text != NULL, NULL);
+
+    tokens = g_ptr_array_new_with_free_func((GDestroyNotify)crsh_token_free);
+    p = text;
+    end = text + strlen(text);
+    line = 1;
+    col = 1;
+
+    while (p < end) {
+        /* Skip whitespace */
+        if (*p == ' ' || *p == '\t') {
+            p++;
+            col++;
+            continue;
+        }
+
+        /* Newline */
+        if (*p == '\n') {
+            g_ptr_array_add(tokens,
+                             crsh_token_new(CRSH_TOKEN_NEWLINE, "\n",
+                                            line, col, 1));
+            p++;
+            line++;
+            col = 1;
+            continue;
+        }
+
+        /* Operators */
+        if (*p == '|') {
+            if ((p + 1) < end && *(p + 1) == '|') {
+                g_ptr_array_add(tokens,
+                                 crsh_token_new(CRSH_TOKEN_OR, "||",
+                                                line, col, 2));
+                p += 2;
+                col += 2;
+            } else {
+                g_ptr_array_add(tokens,
+                                 crsh_token_new(CRSH_TOKEN_PIPE, "|",
+                                                line, col, 1));
+                p++;
+                col++;
+            }
+            continue;
+        }
+
+        if (*p == '&') {
+            if ((p + 1) < end && *(p + 1) == '&') {
+                g_ptr_array_add(tokens,
+                                 crsh_token_new(CRSH_TOKEN_AND, "&&",
+                                                line, col, 2));
+                p += 2;
+                col += 2;
+            } else {
+                g_ptr_array_add(tokens,
+                                 crsh_token_new(CRSH_TOKEN_AMPERSAND, "&",
+                                                line, col, 1));
+                p++;
+                col++;
+            }
+            continue;
+        }
+
+        if (*p == ';') {
+            g_ptr_array_add(tokens,
+                             crsh_token_new(CRSH_TOKEN_SEMICOLON, ";",
+                                            line, col, 1));
+            p++;
+            col++;
+            continue;
+        }
+
+        if (*p == '(') {
+            g_ptr_array_add(tokens,
+                             crsh_token_new(CRSH_TOKEN_LPAREN, "(",
+                                            line, col, 1));
+            p++;
+            col++;
+            continue;
+        }
+
+        if (*p == ')') {
+            g_ptr_array_add(tokens,
+                             crsh_token_new(CRSH_TOKEN_RPAREN, ")",
+                                            line, col, 1));
+            p++;
+            col++;
+            continue;
+        }
+
+        if (*p == '>') {
+            if ((p + 1) < end && *(p + 1) == '>') {
+                g_ptr_array_add(tokens,
+                                 crsh_token_new(CRSH_TOKEN_REDIRECT_APPEND,
+                                                ">>", line, col, 2));
+                p += 2;
+                col += 2;
+            } else {
+                g_ptr_array_add(tokens,
+                                 crsh_token_new(CRSH_TOKEN_REDIRECT_OUT,
+                                                ">", line, col, 1));
+                p++;
+                col++;
+            }
+            continue;
+        }
+
+        if (*p == '<') {
+            if ((p + 1) < end && *(p + 1) == '<') {
+                g_ptr_array_add(tokens,
+                                 crsh_token_new(CRSH_TOKEN_HEREDOC,
+                                                "<<", line, col, 2));
+                p += 2;
+                col += 2;
+            } else {
+                g_ptr_array_add(tokens,
+                                 crsh_token_new(CRSH_TOKEN_REDIRECT_IN,
+                                                "<", line, col, 1));
+                p++;
+                col++;
+            }
+            continue;
+        }
+
+        /* 2> and 2>> stderr redirections */
+        if (*p == '2' && (p + 1) < end && *(p + 1) == '>') {
+            if ((p + 2) < end && *(p + 2) == '>') {
+                g_ptr_array_add(tokens,
+                                 crsh_token_new(CRSH_TOKEN_REDIRECT_ERR,
+                                                "2>>", line, col, 3));
+                p += 3;
+                col += 3;
+            } else {
+                g_ptr_array_add(tokens,
+                                 crsh_token_new(CRSH_TOKEN_REDIRECT_ERR,
+                                                "2>", line, col, 2));
+                p += 2;
+                col += 2;
+            }
+            continue;
+        }
+
+        /* Word (possibly with quotes and escapes) */
+        {
+            GString *word;
+            guint start_col;
+
+            word = g_string_new(NULL);
+            start_col = col;
+
+            while (p < end && *p != ' ' && *p != '\t' && *p != '\n' &&
+                   !is_operator_start(*p)) {
+                if (*p == '\\' && (p + 1) < end) {
+                    /* Escaped character */
+                    if (*(p + 1) != '\n') {
+                        g_string_append_c(word, *(p + 1));
+                    }
+                    p += 2;
+                    col += 2;
+                } else if (*p == '\'') {
+                    p++;
+                    col++;
+                    p = read_single_quoted(p, end, word);
+                    col++;  /* closing quote */
+                } else if (*p == '"') {
+                    p++;
+                    col++;
+                    p = read_double_quoted(p, end, word);
+                    col++;  /* closing quote */
+                } else {
+                    /* Check for 2> in the middle of a word */
+                    if (*p == '2' && (p + 1) < end && *(p + 1) == '>')
+                        break;
+                    g_string_append_c(word, *p);
+                    p++;
+                    col++;
+                }
+            }
+
+            if (word->len > 0) {
+                g_ptr_array_add(tokens,
+                                 crsh_token_new(CRSH_TOKEN_WORD, word->str,
+                                                line, start_col,
+                                                (guint)word->len));
+            }
+
+            g_string_free(word, TRUE);
+        }
+    }
+
+    /* Append EOF token */
+    g_ptr_array_add(tokens,
+                     crsh_token_new(CRSH_TOKEN_EOF, "", line, col, 0));
+
+    return tokens;
+}
+
+/* ---- Variable expansion ---- */
+
+gchar *
+crsh_parser_expand_variables(CrshParser      *self,
+                              const gchar     *text,
+                              CrshEnvironment *env)
+{
+    GString *result;
+    const gchar *p;
+    const gchar *end_ptr;
+
+    g_return_val_if_fail(CRSH_IS_PARSER(self), NULL);
+    g_return_val_if_fail(text != NULL, NULL);
+    g_return_val_if_fail(CRSH_IS_ENVIRONMENT(env), NULL);
+
+    result = g_string_new(NULL);
+    p = text;
+    end_ptr = text + strlen(text);
+
+    while (p < end_ptr) {
+        if (*p == '\\' && (p + 1) < end_ptr && *(p + 1) == '$') {
+            /* Escaped dollar sign */
+            g_string_append_c(result, '$');
+            p += 2;
+            continue;
+        }
+
+        if (*p == '$') {
+            p++;
+
+            if (p >= end_ptr) {
+                g_string_append_c(result, '$');
+                break;
+            }
+
+            /* ${VAR} or ${VAR:-default} form */
+            if (*p == '{') {
+                const gchar *start;
+                const gchar *close_brace;
+                const gchar *colon;
+                gchar *var_name;
+                const gchar *value;
+
+                p++;
+                start = p;
+                close_brace = strchr(p, '}');
+                if (close_brace == NULL) {
+                    /* Unterminated — pass through literally */
+                    g_string_append(result, "${");
+                    continue;
+                }
+
+                /* Check for ${VAR:-default} */
+                colon = NULL;
+                {
+                    const gchar *scan;
+
+                    for (scan = start; scan < close_brace; scan++) {
+                        if (*scan == ':' && (scan + 1) < close_brace &&
+                            *(scan + 1) == '-') {
+                            colon = scan;
+                            break;
+                        }
+                    }
+                }
+
+                if (colon != NULL) {
+                    gchar *def_value;
+
+                    var_name = g_strndup(start, (gsize)(colon - start));
+                    def_value = g_strndup(colon + 2,
+                                          (gsize)(close_brace - colon - 2));
+
+                    value = crsh_environment_get(env, var_name);
+                    if (value != NULL && value[0] != '\0') {
+                        g_string_append(result, value);
+                    } else {
+                        g_string_append(result, def_value);
+                    }
+
+                    g_free(var_name);
+                    g_free(def_value);
+                } else {
+                    var_name = g_strndup(start,
+                                         (gsize)(close_brace - start));
+                    value = crsh_environment_get(env, var_name);
+                    if (value != NULL)
+                        g_string_append(result, value);
+                    g_free(var_name);
+                }
+
+                p = close_brace + 1;
+                continue;
+            }
+
+            /* $(command) — command substitution */
+            if (*p == '(') {
+                const gchar *start;
+                gint depth;
+                gchar *cmd;
+                gchar *output;
+                gchar *trimmed;
+                GError *err = NULL;
+
+                p++;
+                start = p;
+                depth = 1;
+
+                while (p < end_ptr && depth > 0) {
+                    if (*p == '(')
+                        depth++;
+                    else if (*p == ')')
+                        depth--;
+                    if (depth > 0)
+                        p++;
+                }
+
+                cmd = g_strndup(start, (gsize)(p - start));
+                if (p < end_ptr)
+                    p++;  /* skip closing ) */
+
+                /* Execute via /bin/sh -c */
+                {
+                    gchar *std_out = NULL;
+                    gint exit_status;
+                    gchar *argv[4];
+
+                    argv[0] = "/bin/sh";
+                    argv[1] = "-c";
+                    argv[2] = cmd;
+                    argv[3] = NULL;
+
+                    if (g_spawn_sync(NULL, argv, NULL,
+                                     G_SPAWN_STDERR_TO_DEV_NULL,
+                                     NULL, NULL,
+                                     &std_out, NULL,
+                                     &exit_status, &err)) {
+                        output = std_out;
+                    } else {
+                        g_clear_error(&err);
+                        output = g_strdup("");
+                    }
+                }
+
+                /* Trim trailing newlines */
+                if (output != NULL) {
+                    gsize len;
+
+                    len = strlen(output);
+                    while (len > 0 && output[len - 1] == '\n') {
+                        output[len - 1] = '\0';
+                        len--;
+                    }
+                }
+
+                trimmed = (output != NULL) ? output : g_strdup("");
+                g_string_append(result, trimmed);
+                g_free(trimmed);
+                g_free(cmd);
+                continue;
+            }
+
+            /* $? — last exit code */
+            if (*p == '?') {
+                /* TODO: hook into shell's last_exit_code */
+                g_string_append_c(result, '0');
+                p++;
+                continue;
+            }
+
+            /* $$ — PID */
+            if (*p == '$') {
+                g_string_append_printf(result, "%d", (int)getpid());
+                p++;
+                continue;
+            }
+
+            /* $VAR — plain variable reference */
+            if (g_ascii_isalpha(*p) || *p == '_') {
+                const gchar *start;
+                gchar *var_name;
+                const gchar *value;
+
+                start = p;
+                while (p < end_ptr &&
+                       (g_ascii_isalnum(*p) || *p == '_')) {
+                    p++;
+                }
+
+                var_name = g_strndup(start, (gsize)(p - start));
+                value = crsh_environment_get(env, var_name);
+                if (value != NULL)
+                    g_string_append(result, value);
+                g_free(var_name);
+                continue;
+            }
+
+            /* Unrecognised $ — pass through */
+            g_string_append_c(result, '$');
+            continue;
+        }
+
+        /* Regular character */
+        g_string_append_c(result, *p);
+        p++;
+    }
+
+    return g_string_free(result, FALSE);
+}
+
+/* ---- Tilde expansion ---- */
+
+gchar *
+crsh_parser_expand_tilde(CrshParser  *self,
+                          const gchar *text)
+{
+    const gchar *home;
+
+    g_return_val_if_fail(CRSH_IS_PARSER(self), NULL);
+    g_return_val_if_fail(text != NULL, NULL);
+
+    if (text[0] != '~')
+        return g_strdup(text);
+
+    home = g_get_home_dir();
+    if (home == NULL)
+        return g_strdup(text);
+
+    if (text[1] == '\0') {
+        return g_strdup(home);
+    } else if (text[1] == '/') {
+        return g_strconcat(home, text + 1, NULL);
+    }
+
+    /* ~user form — not implemented yet, pass through */
+    return g_strdup(text);
+}
+
+/* ---- Glob expansion ---- */
+
+GPtrArray *
+crsh_parser_expand_glob(CrshParser  *self,
+                         const gchar *pattern)
+{
+    g_return_val_if_fail(CRSH_IS_PARSER(self), NULL);
+    g_return_val_if_fail(pattern != NULL, NULL);
+
+    return crsh_glob_expand(pattern);
+}
+
+/* ---- Full parser ---- */
+
+/**
+ * is_redirect_token:
+ * @type: a #CrshTokenType
+ *
+ * Returns %TRUE if @type is a redirection operator.
+ */
+static gboolean
+is_redirect_token(CrshTokenType type)
+{
+    return (type == CRSH_TOKEN_REDIRECT_IN ||
+            type == CRSH_TOKEN_REDIRECT_OUT ||
+            type == CRSH_TOKEN_REDIRECT_APPEND ||
+            type == CRSH_TOKEN_REDIRECT_ERR ||
+            type == CRSH_TOKEN_HEREDOC);
+}
+
+/**
+ * redirect_mode_from_token:
+ * @token: a #CrshToken
+ *
+ * Converts a redirection token to its #CrshRedirectionMode.
+ */
+static CrshRedirectionMode
+redirect_mode_from_token(const CrshToken *token)
+{
+    const gchar *text;
+
+    text = token->text;
+
+    if (token->type == CRSH_TOKEN_REDIRECT_IN)
+        return CRSH_REDIR_INPUT;
+    if (token->type == CRSH_TOKEN_REDIRECT_OUT)
+        return CRSH_REDIR_OUTPUT;
+    if (token->type == CRSH_TOKEN_REDIRECT_APPEND)
+        return CRSH_REDIR_APPEND;
+    if (token->type == CRSH_TOKEN_HEREDOC)
+        return CRSH_REDIR_HEREDOC;
+    if (token->type == CRSH_TOKEN_REDIRECT_ERR) {
+        if (g_str_has_suffix(text, ">>"))
+            return CRSH_REDIR_ERR_APPEND;
+        return CRSH_REDIR_ERR_OUTPUT;
+    }
+
+    return CRSH_REDIR_OUTPUT;
+}
+
+/**
+ * redirect_fd_from_token:
+ * @token: a #CrshToken
+ *
+ * Returns the default file descriptor for a redirection token.
+ */
+static gint
+redirect_fd_from_token(const CrshToken *token)
+{
+    if (token->type == CRSH_TOKEN_REDIRECT_IN ||
+        token->type == CRSH_TOKEN_HEREDOC)
+        return 0;
+    if (token->type == CRSH_TOKEN_REDIRECT_ERR)
+        return 2;
+    return 1;
+}
+
+GPtrArray *
+crsh_parser_parse(CrshParser   *self,
+                   const gchar  *text,
+                   GError      **error)
+{
+    GPtrArray *tokens;
+    GPtrArray *pipelines;
+    CrshPipeline *current_pipeline;
+    GPtrArray *current_argv;
+    GPtrArray *current_redirs;
+    guint i;
+
+    g_return_val_if_fail(CRSH_IS_PARSER(self), NULL);
+    g_return_val_if_fail(text != NULL, NULL);
+    g_return_val_if_fail(error == NULL || *error == NULL, NULL);
+
+    tokens = crsh_parser_tokenize(self, text);
+    if (tokens == NULL || tokens->len == 0) {
+        if (tokens != NULL)
+            g_ptr_array_unref(tokens);
+        return NULL;
+    }
+
+    pipelines = g_ptr_array_new_with_free_func(g_object_unref);
+    current_pipeline = crsh_pipeline_new();
+    current_argv = g_ptr_array_new_with_free_func(g_free);
+    current_redirs = g_ptr_array_new_with_free_func(
+        (GDestroyNotify)crsh_redirection_free);
+
+    for (i = 0; i < tokens->len; i++) {
+        CrshToken *tok;
+
+        tok = g_ptr_array_index(tokens, i);
+
+        if (tok->type == CRSH_TOKEN_WORD) {
+            g_ptr_array_add(current_argv, g_strdup(tok->text));
+            continue;
+        }
+
+        /* Redirection: consume the next WORD token as the target */
+        if (is_redirect_token(tok->type)) {
+            CrshRedirectionMode mode;
+            gint fd;
+            CrshRedirection *redir;
+
+            mode = redirect_mode_from_token(tok);
+            fd = redirect_fd_from_token(tok);
+
+            if ((i + 1) < tokens->len) {
+                CrshToken *next_tok;
+
+                next_tok = g_ptr_array_index(tokens, i + 1);
+                if (next_tok->type == CRSH_TOKEN_WORD) {
+                    redir = crsh_redirection_new(mode, fd,
+                                                  next_tok->text, TRUE);
+                    g_ptr_array_add(current_redirs, redir);
+                    i++;  /* consume the target token */
+                }
+            }
+            continue;
+        }
+
+        /* Pipe: finish current stage, start a new one */
+        if (tok->type == CRSH_TOKEN_PIPE) {
+            if (current_argv->len > 0) {
+                CrshPipelineStage *stage;
+                guint j;
+
+                stage = crsh_pipeline_stage_new(current_argv);
+                for (j = 0; j < current_redirs->len; j++) {
+                    CrshRedirection *r;
+
+                    r = g_ptr_array_index(current_redirs, j);
+                    crsh_pipeline_stage_add_redirection(stage, r);
+                }
+                crsh_pipeline_add_stage(current_pipeline, stage);
+                g_object_unref(stage);
+            }
+            g_ptr_array_set_size(current_argv, 0);
+            g_ptr_array_set_size(current_redirs, 0);
+            continue;
+        }
+
+        /* Chain operators: &&, ||, ; — finish current pipeline */
+        if (tok->type == CRSH_TOKEN_AND ||
+            tok->type == CRSH_TOKEN_OR ||
+            tok->type == CRSH_TOKEN_SEMICOLON ||
+            tok->type == CRSH_TOKEN_NEWLINE ||
+            tok->type == CRSH_TOKEN_EOF) {
+
+            /* Finish current stage */
+            if (current_argv->len > 0) {
+                CrshPipelineStage *stage;
+                guint j;
+
+                stage = crsh_pipeline_stage_new(current_argv);
+                for (j = 0; j < current_redirs->len; j++) {
+                    CrshRedirection *r;
+
+                    r = g_ptr_array_index(current_redirs, j);
+                    crsh_pipeline_stage_add_redirection(stage, r);
+                }
+                crsh_pipeline_add_stage(current_pipeline, stage);
+                g_object_unref(stage);
+            }
+            g_ptr_array_set_size(current_argv, 0);
+            g_ptr_array_set_size(current_redirs, 0);
+
+            /* Set operator and add pipeline if it has stages */
+            if (crsh_pipeline_get_stages(current_pipeline)->len > 0) {
+                CrshPipelineOperator op;
+
+                op = CRSH_PIPELINE_OP_NONE;
+                if (tok->type == CRSH_TOKEN_AND)
+                    op = CRSH_PIPELINE_OP_AND;
+                else if (tok->type == CRSH_TOKEN_OR)
+                    op = CRSH_PIPELINE_OP_OR;
+                else if (tok->type == CRSH_TOKEN_SEMICOLON)
+                    op = CRSH_PIPELINE_OP_SEQ;
+
+                crsh_pipeline_set_operator(current_pipeline, op);
+                g_ptr_array_add(pipelines, current_pipeline);
+                current_pipeline = crsh_pipeline_new();
+            }
+
+            continue;
+        }
+
+        /* Background operator */
+        if (tok->type == CRSH_TOKEN_AMPERSAND) {
+            /* Finish current stage */
+            if (current_argv->len > 0) {
+                CrshPipelineStage *stage;
+                guint j;
+
+                stage = crsh_pipeline_stage_new(current_argv);
+                for (j = 0; j < current_redirs->len; j++) {
+                    CrshRedirection *r;
+
+                    r = g_ptr_array_index(current_redirs, j);
+                    crsh_pipeline_stage_add_redirection(stage, r);
+                }
+                crsh_pipeline_add_stage(current_pipeline, stage);
+                g_object_unref(stage);
+            }
+            g_ptr_array_set_size(current_argv, 0);
+            g_ptr_array_set_size(current_redirs, 0);
+
+            crsh_pipeline_set_background(current_pipeline, TRUE);
+
+            if (crsh_pipeline_get_stages(current_pipeline)->len > 0) {
+                g_ptr_array_add(pipelines, current_pipeline);
+                current_pipeline = crsh_pipeline_new();
+            }
+            continue;
+        }
+    }
+
+    /* Handle any remaining tokens */
+    if (current_argv->len > 0) {
+        CrshPipelineStage *stage;
+        guint j;
+
+        stage = crsh_pipeline_stage_new(current_argv);
+        for (j = 0; j < current_redirs->len; j++) {
+            CrshRedirection *r;
+
+            r = g_ptr_array_index(current_redirs, j);
+            crsh_pipeline_stage_add_redirection(stage, r);
+        }
+        crsh_pipeline_add_stage(current_pipeline, stage);
+        g_object_unref(stage);
+    }
+
+    if (crsh_pipeline_get_stages(current_pipeline)->len > 0) {
+        g_ptr_array_add(pipelines, current_pipeline);
+    } else {
+        g_object_unref(current_pipeline);
+    }
+
+    g_ptr_array_unref(current_argv);
+    g_ptr_array_unref(current_redirs);
+    g_ptr_array_unref(tokens);
+
+    if (pipelines->len == 0) {
+        g_ptr_array_unref(pipelines);
+        return NULL;
+    }
+
+    return pipelines;
+}
