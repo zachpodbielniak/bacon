@@ -18,7 +18,7 @@
 #   make UBSAN=1     - Build with UndefinedBehaviorSanitizer
 
 .DEFAULT_GOAL := all
-.PHONY: all lib bacon gir modules test deps check-deps
+.PHONY: all lib bacon gir modules lsp test deps check-deps
 
 # Include configuration
 include config.mk
@@ -77,7 +77,8 @@ LIB_SRCS := \
 	src/boxed/bacon-redirection.c \
 	src/boxed/bacon-completion.c \
 	src/boxed/bacon-pipeline-result.c \
-	src/boxed/bacon-bash-result.c
+	src/boxed/bacon-bash-result.c \
+	src/core/bacon-c-detect.c
 
 # ── Header files (for GIR scanner and installation) ──────────────────
 
@@ -110,9 +111,20 @@ CRISPY_SRCS := \
 	deps/crispy/src/core/crispy-config-context.c \
 	deps/crispy/src/core/crispy-config-loader.c
 
+# ── C detection module (shared between shell and LSP) ──────────────
+C_DETECT_SRC := src/core/bacon-c-detect.c
+C_DETECT_OBJ := $(OBJDIR)/core/bacon-c-detect.o
+
+# ── LSP Server ─────────────────────────────────────────────────────
+LSP_SRCS     := $(wildcard lsp/*.c)
+LSP_OBJS     := $(patsubst lsp/%.c,$(OBJDIR)/lsp/%.o,$(LSP_SRCS))
+LSP_LIB_OBJS := $(filter-out $(OBJDIR)/lsp/main.o,$(LSP_OBJS))
+LSP_BIN      := $(OUTDIR)/bacon-language-server
+
 # ── Test sources ─────────────────────────────────────────────────────
 
-TEST_SRCS := $(wildcard tests/test-*.c)
+CORE_TEST_SRCS := $(filter-out tests/test-lsp-%.c,$(wildcard tests/test-*.c))
+LSP_TEST_SRCS  := $(wildcard tests/test-lsp-*.c)
 
 # ── Module directories ───────────────────────────────────────────────
 
@@ -124,15 +136,18 @@ LIB_OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(LIB_SRCS))
 YAMLGLIB_OBJS := $(patsubst deps/%.c,$(OBJDIR)/deps/%.o,$(YAMLGLIB_SRCS))
 CRISPY_OBJS := $(patsubst deps/%.c,$(OBJDIR)/deps/%.o,$(CRISPY_SRCS))
 MAIN_OBJ := $(OBJDIR)/main.o
-TEST_OBJS := $(patsubst tests/%.c,$(OBJDIR)/tests/%.o,$(TEST_SRCS))
-TEST_BINS := $(patsubst tests/%.c,$(OUTDIR)/%,$(TEST_SRCS))
+CORE_TEST_OBJS := $(patsubst tests/%.c,$(OBJDIR)/tests/%.o,$(CORE_TEST_SRCS))
+CORE_TEST_BINS := $(patsubst tests/%.c,$(OUTDIR)/%,$(CORE_TEST_SRCS))
+LSP_TEST_OBJS  := $(patsubst tests/%.c,$(OBJDIR)/tests/%.o,$(LSP_TEST_SRCS))
+LSP_TEST_BINS  := $(patsubst tests/%.c,$(OUTDIR)/%,$(LSP_TEST_SRCS))
+TEST_BINS      := $(CORE_TEST_BINS) $(LSP_TEST_BINS)
 
 # Include build rules
 include rules.mk
 
 # ── Default target ───────────────────────────────────────────────────
 
-all: src/bacon-version.h deps/crispy/src/crispy-version.h lib bacon
+all: src/bacon-version.h deps/crispy/src/crispy-version.h lib bacon lsp
 ifeq ($(BUILD_MODULES),1)
 all: modules
 endif
@@ -174,11 +189,15 @@ modules: lib $(OUTDIR)/modules
 
 # ── Build and run tests ──────────────────────────────────────────────
 
-# Build individual test binaries
+# LSP test binaries (link LSP library objects + main lib, excluding lsp/main.o)
+$(OUTDIR)/test-lsp-%: $(OBJDIR)/tests/test-lsp-%.o $(LSP_LIB_OBJS) $(OUTDIR)/$(LIB_SHARED_FULL)
+	$(CC) -o $@ $< $(LSP_LIB_OBJS) $(TEST_LDFLAGS)
+
+# Core test binaries
 $(OUTDIR)/test-%: $(OBJDIR)/tests/test-%.o $(OUTDIR)/$(LIB_SHARED_FULL)
 	$(CC) -o $@ $< $(TEST_LDFLAGS)
 
-test: lib $(TEST_BINS)
+test: lib lsp $(TEST_BINS)
 	@echo "Running tests..."
 	@failed=0; \
 	total=0; \
@@ -256,7 +275,7 @@ help:
 # ── Dependency tracking (incremental builds) ─────────────────────────
 # Skip when cleaning to avoid regenerating headers that clean will delete
 
-ALL_DEPS := $(LIB_OBJS:.o=.d) $(YAMLGLIB_OBJS:.o=.d) $(CRISPY_OBJS:.o=.d)
+ALL_DEPS := $(LIB_OBJS:.o=.d) $(YAMLGLIB_OBJS:.o=.d) $(CRISPY_OBJS:.o=.d) $(LSP_OBJS:.o=.d) $(CORE_TEST_OBJS:.o=.d) $(LSP_TEST_OBJS:.o=.d)
 ifneq ($(MAIN_OBJ),)
 ALL_DEPS += $(MAIN_OBJ:.o=.d)
 endif

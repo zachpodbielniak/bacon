@@ -39,6 +39,11 @@ $(OBJDIR)/boxed/%.o: src/boxed/%.c | $(OBJDIR)
 
 # ── Test compilation ─────────────────────────────────────────────────
 
+# LSP test compilation (must come before generic rule for precedence)
+$(OBJDIR)/tests/test-lsp-%.o: tests/test-lsp-%.c | $(OBJDIR)
+	@$(MKDIR_P) $(dir $@)
+	$(CC) $(TEST_CFLAGS) -Ilsp -MMD -MP -c $< -o $@
+
 $(OBJDIR)/tests/%.o: tests/%.c | $(OBJDIR)
 	@$(MKDIR_P) $(dir $@)
 	$(CC) $(TEST_CFLAGS) -MMD -MP -c $< -o $@
@@ -77,6 +82,19 @@ $(OUTDIR)/$(LIB_SHARED_FULL): $(LIB_OBJS) $(YAMLGLIB_OBJS) $(CRISPY_OBJS)
 
 $(OUTDIR)/bacon: $(OBJDIR)/main.o $(OUTDIR)/$(LIB_SHARED_FULL)
 	$(CC) -o $@ $(OBJDIR)/main.o -L$(OUTDIR) -l$(LIB_NAME) $(LDFLAGS) -Wl,-rpath,'$$ORIGIN'
+
+# ── LSP Server target ─────────────────────────────────────────────
+
+$(OBJDIR)/lsp/%.o: lsp/%.c | $(OBJDIR)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -Ilsp -MMD -MP -c $< -o $@
+
+$(LSP_BIN): $(LSP_OBJS) $(OUTDIR)/$(LIB_STATIC)
+	@echo "  LINK    $@"
+	$(CC) -o $@ $(LSP_OBJS) -L$(OUTDIR) -l$(LIB_NAME) $(LDFLAGS) -Wl,-rpath,'$$ORIGIN'
+
+.PHONY: lsp
+lsp: lib $(LSP_BIN)
 
 # ── GIR generation ───────────────────────────────────────────────────
 
@@ -144,6 +162,7 @@ $(OBJDIR): | $(BUILDDIR)
 	@$(MKDIR_P) $(OBJDIR)/executables
 	@$(MKDIR_P) $(OBJDIR)/boxed
 	@$(MKDIR_P) $(OBJDIR)/tests
+	@$(MKDIR_P) $(OBJDIR)/lsp
 	@$(MKDIR_P) $(OBJDIR)/deps/yaml-glib/src
 	@$(MKDIR_P) $(OBJDIR)/deps/crispy/src/core
 	@$(MKDIR_P) $(OBJDIR)/deps/crispy/src/interfaces
@@ -170,7 +189,7 @@ clean-all:
 
 # ── Installation rules ───────────────────────────────────────────────
 
-.PHONY: install install-lib install-bin install-headers install-pc install-gir install-modules
+.PHONY: install install-lib install-bin install-lsp install-headers install-pc install-gir install-modules
 
 install: install-lib install-bin install-headers install-pc
 ifeq ($(BUILD_GIR),1)
@@ -185,6 +204,10 @@ install-bin: $(OBJDIR)/main.o $(OUTDIR)/$(LIB_SHARED_FULL)
 	$(CC) -o $(DESTDIR)$(BINDIR)/bacon $(OBJDIR)/main.o \
 		-L$(OUTDIR) -l$(LIB_NAME) $(LDFLAGS) -Wl,-rpath,$(LIBDIR)
 	chmod 755 $(DESTDIR)$(BINDIR)/bacon
+
+install-lsp: $(LSP_BIN)
+	$(MKDIR_P) $(DESTDIR)$(BINDIR)
+	$(INSTALL) -m 755 $(LSP_BIN) $(DESTDIR)$(BINDIR)/
 
 install-lib: $(OUTDIR)/$(LIB_STATIC) $(OUTDIR)/$(LIB_SHARED_FULL)
 	$(MKDIR_P) $(DESTDIR)$(LIBDIR)
