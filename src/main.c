@@ -23,6 +23,9 @@
 #include "core/bacon-config.h"
 #include "core/bacon-environment.h"
 #include "core/bacon-parser.h"
+#include "core/bacon-pipeline.h"
+#include "core/bacon-pipeline-stage.h"
+#include "boxed/bacon-redirection.h"
 #include "commands/bacon-cd-command.h"
 #include "commands/bacon-export-command.h"
 #include "commands/bacon-alias-command.h"
@@ -706,12 +709,127 @@ dump_tokens(BaconShell *shell, const gchar *line)
 
 /* --- Dump AST (debugging) --- */
 
+static const gchar *
+pipeline_op_name(BaconPipelineOperator op)
+{
+    switch (op) {
+    case BACON_PIPELINE_OP_NONE: return "NONE";
+    case BACON_PIPELINE_OP_AND:  return "AND (&&)";
+    case BACON_PIPELINE_OP_OR:   return "OR (||)";
+    case BACON_PIPELINE_OP_SEQ:  return "SEQ (;)";
+    default:                     return "UNKNOWN";
+    }
+}
+
+static const gchar *
+redir_mode_name(BaconRedirectionMode mode)
+{
+    switch (mode) {
+    case BACON_REDIR_INPUT:      return "INPUT (<)";
+    case BACON_REDIR_OUTPUT:     return "OUTPUT (>)";
+    case BACON_REDIR_APPEND:     return "APPEND (>>)";
+    case BACON_REDIR_ERR_OUTPUT: return "ERR_OUTPUT (2>)";
+    case BACON_REDIR_ERR_APPEND: return "ERR_APPEND (2>>)";
+    case BACON_REDIR_HEREDOC:    return "HEREDOC (<<)";
+    case BACON_REDIR_HERESTRING: return "HERESTRING (<<<)";
+    default:                     return "UNKNOWN";
+    }
+}
+
 static void
 dump_ast(BaconShell *shell, const gchar *line)
 {
-    g_print("Parsing: \"%s\"\n", line);
-    g_print("  (AST dump not yet fully implemented)\n");
-    (void)shell;
+    BaconParser *parser;
+    GPtrArray *pipelines;
+    GError *error;
+    guint pi;
+
+    parser = bacon_parser_new(shell);
+    error = NULL;
+    pipelines = bacon_parser_parse(parser, line, &error);
+
+    g_print("AST for: \"%s\"\n", line);
+
+    if (pipelines == NULL) {
+        if (error != NULL) {
+            g_print("  Parse error: %s\n", error->message);
+            g_error_free(error);
+        } else {
+            g_print("  (empty)\n");
+        }
+        g_object_unref(parser);
+        return;
+    }
+
+    for (pi = 0; pi < pipelines->len; pi++) {
+        BaconPipeline *pipeline;
+        GPtrArray *stages;
+        BaconPipelineOperator op;
+        gboolean bg;
+        guint si;
+
+        pipeline = g_ptr_array_index(pipelines, pi);
+        stages = bacon_pipeline_get_stages(pipeline);
+        op = bacon_pipeline_get_operator(pipeline);
+        bg = bacon_pipeline_get_background(pipeline);
+
+        g_print("  Pipeline[%u]", pi);
+        if (bg)
+            g_print(" [background]");
+        if (op != BACON_PIPELINE_OP_NONE)
+            g_print(" -> %s", pipeline_op_name(op));
+        g_print("\n");
+
+        if (stages == NULL || stages->len == 0) {
+            g_print("    (no stages)\n");
+            continue;
+        }
+
+        for (si = 0; si < stages->len; si++) {
+            BaconPipelineStage *stage;
+            GPtrArray *argv;
+            GPtrArray *redirs;
+            guint ai;
+
+            stage = g_ptr_array_index(stages, si);
+            argv = bacon_pipeline_stage_get_argv(stage);
+            redirs = bacon_pipeline_stage_get_redirections(stage);
+
+            g_print("    Stage[%u]", si);
+            if (si < stages->len - 1)
+                g_print(" |");
+            g_print("\n");
+
+            /* argv */
+            if (argv != NULL && argv->len > 0) {
+                g_print("      argv:");
+                for (ai = 0; ai < argv->len; ai++)
+                    g_print(" \"%s\"", (const gchar *)g_ptr_array_index(argv, ai));
+                g_print("\n");
+            }
+
+            /* redirections */
+            if (redirs != NULL) {
+                guint ri;
+
+                for (ri = 0; ri < redirs->len; ri++) {
+                    BaconRedirection *r;
+
+                    r = g_ptr_array_index(redirs, ri);
+                    g_print("      redir: fd=%d %s -> \"%s\"",
+                            r->source_fd,
+                            redir_mode_name(r->mode),
+                            r->target);
+                    if (r->clobber)
+                        g_print(" [clobber]");
+                    g_print("\n");
+                }
+            }
+        }
+    }
+
+    g_ptr_array_unref(pipelines);
+    g_object_unref(parser);
 }
 
 /* --- Print license --- */
