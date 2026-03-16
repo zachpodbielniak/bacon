@@ -1,0 +1,24 @@
+#!/usr/bin/env bacon
+# 18-text-processing.strip — Text processing pipelines
+#
+# Combine C string generation with unix text tools.
+
+# Generate a word list and sort it
+echo "--- Sorted words ---"
+g_print("banana\napple\ncherry\ndate\nelderberry\nfig\ngrape\n") | sort
+
+# Unique values
+echo ""
+echo "--- Unique values ---"
+g_print("red\nblue\nred\ngreen\nblue\nred\n") | sort | uniq -c | sort -rn
+
+# Field extraction from structured data
+echo ""
+echo "--- Process info (top 5 by memory) ---"
+ps aux --no-headers | sort -rnk4 | head -5 | awk '{printf "%-10s %5s%% %s\n", $1, $4, $11}'
+
+# Generate and process CSV
+echo ""
+echo "--- Generated report ---"
+g_print("server,status,load\nweb01,up,0.5\nweb02,up,1.2\ndb01,up,3.8\nweb03,down,0.0\n") | grep "down"
+echo "^ servers that are down"

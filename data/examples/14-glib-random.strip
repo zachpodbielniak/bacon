@@ -1,0 +1,21 @@
+#!/usr/bin/env bacon
+# 14-glib-random.strip — Random number generation with GLib
+#
+# GLib's GRand provides portable, reproducible randomness.
+
+# Quick random numbers using g_random
+g_print("Random int: %d\n", g_random_int())
+g_print("Random [0,100): %d\n", g_random_int_range(0, 100))
+g_print("Random float [0,1): %f\n", g_random_double())
+g_print("Random float [1,6): %f\n", g_random_double_range(1.0, 6.0))
+
+# Dice roll simulation
+g_print("\nRolling 5 dice: ")
+g_print("%d ", g_random_int_range(1, 7))
+g_print("%d ", g_random_int_range(1, 7))
+g_print("%d ", g_random_int_range(1, 7))
+g_print("%d ", g_random_int_range(1, 7))
+g_print("%d\n", g_random_int_range(1, 7))
+
+# Coin flip
+g_print("Coin flip: %s\n", g_random_boolean() ? "heads" : "tails")

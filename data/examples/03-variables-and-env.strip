@@ -1,0 +1,29 @@
+#!/usr/bin/env bacon
+# 03-variables-and-env.strip — Variables, expansion, and environment
+#
+# bacon supports shell-style variable assignment and expansion.
+
+# Simple variable assignment
+NAME="bacon"
+echo "Shell name: $NAME"
+
+# Variable with braces
+echo "File: ${NAME}.strip"
+
+# Default values
+echo "Editor: ${EDITOR:-vim}"
+
+# Export to child processes
+export GREETING="hello from bacon"
+env | grep GREETING
+
+# Home directory expansion
+echo "Home: ~"
+echo "Config: ~/.config/bacon"
+
+# Command substitution
+echo "Today is $(date +%A)"
+echo "You are $(whoami)"
+
+# Special variables
+echo "PID: $$"

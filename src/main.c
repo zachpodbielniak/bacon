@@ -52,7 +52,7 @@ static gchar   *opt_set_option    = NULL;
 static gboolean opt_posix         = FALSE;
 static gboolean opt_norc          = FALSE;
 static gchar   *opt_gdb_script    = NULL;
-static gboolean opt_generate_c    = FALSE;
+static gchar   *opt_generate_c    = NULL;
 static gchar   *opt_dump_tokens   = NULL;
 static gchar   *opt_dump_ast      = NULL;
 static gchar   *opt_module_dir    = NULL;
@@ -101,8 +101,8 @@ static GOptionEntry option_entries[] = {
         "Compile C script with debug symbols and launch under gdb", "SCRIPT"
     },
     {
-        "generate-c", 0, 0, G_OPTION_ARG_NONE, &opt_generate_c,
-        "Generate intermediate C code and print it", NULL
+        "generate-c", 0, 0, G_OPTION_ARG_STRING, &opt_generate_c,
+        "Generate intermediate C code and print it", "NAME"
     },
     {
         "dump-tokens", 0, 0, G_OPTION_ARG_STRING, &opt_dump_tokens,
@@ -521,6 +521,161 @@ run_gdb_mode(const gchar *script_path)
     return 1;
 }
 
+/* --- Generate C source (--generate-c) --- */
+
+/**
+ * resolve_function_path:
+ * @name: function name or file path
+ *
+ * Searches for a crispy C source file matching @name.  Search order:
+ *  1. If @name is an existing file path, use it directly
+ *  2. @name with ".c" appended if it lacks an extension
+ *  3. Each function directory: dir/@name, dir/@name.c
+ *
+ * Returns: (transfer full) (nullable): resolved path, or %NULL
+ */
+static gchar *
+resolve_function_path(const gchar *name)
+{
+    const gchar *home;
+    gchar *path;
+
+    /* 1. Direct path */
+    if (g_file_test(name, G_FILE_TEST_IS_REGULAR))
+        return g_strdup(name);
+
+    /* 2. Append .c if no extension */
+    if (strchr(name, '.') == NULL) {
+        path = g_strdup_printf("%s.c", name);
+        if (g_file_test(path, G_FILE_TEST_IS_REGULAR))
+            return path;
+        g_free(path);
+    }
+
+    /* 3. Search ~/.bacon/functions/ */
+    home = g_get_home_dir();
+
+    path = g_build_filename(home, ".bacon", "functions", name, NULL);
+    if (g_file_test(path, G_FILE_TEST_IS_REGULAR))
+        return path;
+    g_free(path);
+
+    /* Try with .c */
+    if (strchr(name, '.') == NULL) {
+        gchar *name_c;
+
+        name_c = g_strdup_printf("%s.c", name);
+        path = g_build_filename(home, ".bacon", "functions", name_c, NULL);
+        g_free(name_c);
+        if (g_file_test(path, G_FILE_TEST_IS_REGULAR))
+            return path;
+        g_free(path);
+    }
+
+    /* 4. Search XDG config dir */
+    path = g_build_filename(g_get_user_config_dir(),
+                             "bacon", "functions", name, NULL);
+    if (g_file_test(path, G_FILE_TEST_IS_REGULAR))
+        return path;
+    g_free(path);
+
+    if (strchr(name, '.') == NULL) {
+        gchar *name_c;
+
+        name_c = g_strdup_printf("%s.c", name);
+        path = g_build_filename(g_get_user_config_dir(),
+                                 "bacon", "functions", name_c, NULL);
+        g_free(name_c);
+        if (g_file_test(path, G_FILE_TEST_IS_REGULAR))
+            return path;
+        g_free(path);
+    }
+
+    return NULL;
+}
+
+/**
+ * file_has_main:
+ * @contents: file contents to scan
+ *
+ * Simple heuristic: returns %TRUE if the file contains a main()
+ * function definition (standalone program, not a bacon function).
+ */
+static gboolean
+file_has_main(const gchar *contents)
+{
+    const gchar *p;
+
+    p = contents;
+    while ((p = strstr(p, "main")) != NULL) {
+        const gchar *before;
+        const gchar *after;
+
+        /* Check it's not part of a larger identifier */
+        before = (p > contents) ? p - 1 : NULL;
+        if (before != NULL && (g_ascii_isalnum(*before) || *before == '_')) {
+            p += 4;
+            continue;
+        }
+
+        after = p + 4;
+        while (*after == ' ' || *after == '\t')
+            after++;
+
+        if (*after == '(') {
+            return TRUE;
+        }
+
+        p += 4;
+    }
+
+    return FALSE;
+}
+
+static gint
+run_generate_c(const gchar *name)
+{
+    gchar *path;
+    gchar *contents;
+    GError *err = NULL;
+
+    path = resolve_function_path(name);
+    if (path == NULL) {
+        g_printerr("bacon: --generate-c: cannot find '%s'\n", name);
+        g_printerr("Searched: current directory, ~/.bacon/functions/\n");
+        return 1;
+    }
+
+    if (!g_file_get_contents(path, &contents, NULL, &err)) {
+        g_printerr("bacon: --generate-c: %s: %s\n", path, err->message);
+        g_error_free(err);
+        g_free(path);
+        return 1;
+    }
+
+    /*
+     * If the file already has a main(), it's a standalone program —
+     * print as-is with a comment showing the source path.
+     */
+    if (file_has_main(contents)) {
+        g_print("/* Source: %s (standalone — no wrapping needed) */\n\n",
+                path);
+        g_print("%s", contents);
+    } else {
+        gchar *generated;
+
+        generated = bacon_shell_generate_c_source(contents);
+        g_print("/* Generated from: %s */\n\n", path);
+        g_print("%s", generated);
+        g_free(generated);
+    }
+
+    g_free(contents);
+    g_free(path);
+
+    return 0;
+}
+
 /* --- Dump tokens (debugging) --- */
 
 static void
@@ -565,7 +720,7 @@ static void
 print_license(void)
 {
     g_print(
-        "bacon %s -- Bourne-Ascended C Orchestrated Nutshell\n"
+        "bacon %s -- Bourne-Ascended C Orchestration in a Nutshell\n"
         "\n"
         "Copyright (C) 2026\n"
         "\n"
@@ -601,7 +756,7 @@ main(int argc, char **argv)
 
     context = g_option_context_new("[SCRIPT [ARGS...]]");
     g_option_context_set_summary(context,
-        "bacon -- Bourne-Ascended C Orchestrated Nutshell: a modular, GObject-based login shell");
+        "bacon -- Bourne-Ascended C Orchestration in a Nutshell: a modular, GObject-based login shell");
     g_option_context_add_main_entries(context, option_entries, NULL);
 
     if (!g_option_context_parse(context, &argc, &argv, &error)) {
@@ -633,10 +788,11 @@ main(int argc, char **argv)
         return ret;
     }
 
-    /* Handle --generate-c */
-    if (opt_generate_c) {
-        g_print("/* --generate-c: code generation not yet implemented */\n");
-        return 0;
+    /* Handle --generate-c NAME */
+    if (opt_generate_c != NULL) {
+        ret = run_generate_c(opt_generate_c);
+        g_free(opt_generate_c);
+        return ret;
     }
 
     /* Detect mode */
@@ -727,8 +883,30 @@ main(int argc, char **argv)
         return ret;
     }
 
+    /* Piped stdin: read and execute as script */
+    if (!isatty(STDIN_FILENO)) {
+        GString *buf;
+        gchar **lines;
+        gchar chunk[4096];
+        gsize n;
+
+        buf = g_string_new(NULL);
+        while ((n = fread(chunk, 1, sizeof(chunk), stdin)) > 0)
+            g_string_append_len(buf, chunk, (gssize)n);
+
+        lines = g_strsplit(buf->str, "\n", -1);
+        g_string_free(buf, TRUE);
+
+        bacon_shell_execute_lines(shell, lines);
+
+        g_strfreev(lines);
+        ret = bacon_shell_get_last_exit_code(shell);
+        g_object_unref(shell);
+        return ret;
+    }
+
     /* Interactive REPL */
-    g_print("bacon %s -- Bourne-Ascended C Orchestrated Nutshell\n", BACON_VERSION);
+    g_print("bacon %s -- Bourne-Ascended C Orchestration in a Nutshell\n", BACON_VERSION);
     bacon_shell_run(shell);
     ret = bacon_shell_get_last_exit_code(shell);
     g_object_unref(shell);

@@ -1,0 +1,47 @@
+#!/usr/bin/env bacon
+# 20-showcase.strip — The bacon experience in one script
+#
+# Everything bacon can do, in one place.
+
+echo "============================================"
+echo "  bacon — Bourne-Ascended C Orchestration in a Nutshell"
+echo "============================================"
+echo ""
+
+# 1. Shell basics work as expected
+echo "1. Shell commands: $(whoami)@$(hostname)"
+
+# 2. C expressions evaluate inline
+g_print("2. C expressions: 6 * 7 = %d\n", 6 * 7)
+
+# 3. GLib is always available
+g_print("3. GLib %d.%d.%d: g_ascii_strup(\"bacon\") = %s\n", GLIB_MAJOR_VERSION, GLIB_MINOR_VERSION, GLIB_MICRO_VERSION, g_ascii_strup("bacon", -1))
+
+# 4. C pipes to shell
+g_print("WHISPER\n") | tr A-Z a-z
+
+# 5. Variables and expansion
+FAVORITE="bacon"
+echo "5. Variables: \$FAVORITE = $FAVORITE"
+
+# 6. Logical operators
+true && echo "6. Conditionals: && works" || echo "6. FAIL"
+
+# 7. Aliases
+alias hi='echo 7. Aliases: hi is aliased'
+hi
+
+# 8. Environment
+export BACON_SHOWCASE=1
+echo "8. Environment: BACON_SHOWCASE=$(env | grep BACON_SHOWCASE | cut -d= -f2)"
+
+# 9. Checksums from C
+g_print("9. SHA256(\"bacon\"): %.16s...\n", g_compute_checksum_for_string(G_CHECKSUM_SHA256, "bacon", -1))
+
+# 10. File operations from C
+g_print("10. Home dir: %s\n", g_get_home_dir())
+
+echo ""
+echo "============================================"
+echo "  All features working. Sizzle on."
+echo "============================================"

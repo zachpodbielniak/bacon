@@ -1,0 +1,16 @@
+#!/usr/bin/env bacon
+# 01-hello-world.strip — The basics
+#
+# bacon lets you mix C function calls and shell commands freely.
+
+# Plain shell command
+echo "Hello from bash!"
+
+# C function call — g_print is available out of the box
+g_print("Hello from C!\n")
+
+# C with format strings — GLib macros are available
+g_print("GLib version: %d.%d.%d\n", GLIB_MAJOR_VERSION, GLIB_MINOR_VERSION, GLIB_MICRO_VERSION)
+
+# printf works too
+printf("The answer is %d\n", 42)

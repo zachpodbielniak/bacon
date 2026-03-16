@@ -1,0 +1,27 @@
+#!/usr/bin/env bacon
+# 10-mixed-pipeline.strip — C and shell in the same pipeline
+#
+# The real power of bacon: C functions and shell commands
+# are interchangeable pipeline stages.
+
+# Generate structured data in C, process in shell
+echo "--- CSV generation ---"
+g_print("name,age,lang\nAlice,30,C\nBob,25,Rust\nCharlie,35,Haskell\n") | column -t -s,
+
+# Count lines of C output
+echo ""
+echo "--- Line counting ---"
+g_print("one\ntwo\nthree\nfour\nfive\n") | wc -l
+
+# Use C for computation, shell for display
+echo ""
+echo "--- Fibonacci ---"
+g_print("%d\n%d\n%d\n%d\n%d\n%d\n%d\n%d\n", 1, 1, 2, 3, 5, 8, 13, 21) | nl
+
+# Shell generates data, C-style processing via standard tools
+echo ""
+echo "--- System info ---"
+echo "hostname: $(hostname)"
+echo "kernel: $(uname -r)"
+echo "arch: $(uname -m)"
+g_print("glib: %d.%d.%d\n", GLIB_MAJOR_VERSION, GLIB_MINOR_VERSION, GLIB_MICRO_VERSION)

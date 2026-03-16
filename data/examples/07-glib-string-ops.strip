@@ -1,0 +1,21 @@
+#!/usr/bin/env bacon
+# 07-glib-string-ops.strip — GLib string functions
+#
+# bacon gives you the full GLib C library at your fingertips.
+# Use g_print to display results, or pipe them to shell tools.
+
+# String length
+g_print("length of 'bacon': %lu\n", (unsigned long)strlen("bacon"))
+
+# String formatting
+g_print("Hex: 0x%X\n", 255)
+g_print("Padded: [%20s]\n", "right-aligned")
+g_print("Padded: [%-20s]\n", "left-aligned")
+g_print("Float: %.4f\n", 3.14159265)
+
+# GLib string utilities
+g_print("uppercase: %s\n", g_ascii_strup("bacon", -1))
+g_print("lowercase: %s\n", g_ascii_strdown("BACON", -1))
+g_print("reversed: %s\n", g_strreverse(g_strdup("bacon")))
+g_print("has prefix 'ba': %s\n", g_str_has_prefix("bacon", "ba") ? "yes" : "no")
+g_print("has suffix 'on': %s\n", g_str_has_suffix("bacon", "on") ? "yes" : "no")

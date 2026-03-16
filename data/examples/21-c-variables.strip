@@ -1,0 +1,30 @@
+#!/usr/bin/env bacon
+# 21-c-variables.strip — C variables in bacon
+#
+# C type declarations are detected automatically.
+# Consecutive C lines compile together — variables persist.
+
+# Declare variables, use them across lines
+int x = 42;
+double pi = 3.14159;
+gchar *name = g_strdup("bacon");
+g_print("x = %d, pi = %.5f, name = %s\n", x, pi, name);
+g_free(name);
+
+echo "--- shell break ---"
+
+# GLib types
+gboolean flag = TRUE;
+gsize len = strlen("hello world");
+g_print("flag = %s, length = %lu\n",
+        flag ? "true" : "false",
+        (unsigned long)len);
+
+echo ""
+
+# Pointers and string operations
+const gchar *greeting = "hello from C";
+gchar *upper = g_ascii_strup(greeting, -1);
+g_print("original: %s\n", greeting);
+g_print("shouting: %s\n", upper);
+g_free(upper);

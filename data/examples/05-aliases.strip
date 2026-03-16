@@ -1,0 +1,22 @@
+#!/usr/bin/env bacon
+# 05-aliases.strip — Alias definition and usage
+#
+# Aliases replace the first word of a command before execution.
+
+# Define some aliases
+alias ll='ls -lah'
+alias cls='clear'
+alias greet='echo hello from alias'
+
+# Use them
+greet
+
+# Show what an alias expands to
+type greet
+
+# List all aliases
+alias
+
+# Alias with pipes
+alias ccount='wc -c'
+echo "how many bytes?" | ccount

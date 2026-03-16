@@ -1,0 +1,63 @@
+#!/usr/bin/env bacon
+# 32-c-enums-unions.strip — Enums and unions in bacon
+#
+# Enums and unions go to file scope automatically.
+# Keep related code in one C region so types are visible.
+
+echo "=== Enums ==="
+typedef enum {
+    COLOR_RED,
+    COLOR_GREEN,
+    COLOR_BLUE,
+    COLOR_YELLOW,
+    COLOR_COUNT
+} Color;
+
+const gchar *color_name(Color c) {
+    switch (c) {
+        case COLOR_RED:    return "red";
+        case COLOR_GREEN:  return "green";
+        case COLOR_BLUE:   return "blue";
+        case COLOR_YELLOW: return "yellow";
+        default:           return "unknown";
+    }
+}
+
+Color i;
+for (i = 0; i < COLOR_COUNT; i++)
+    g_print("  Color %d = %s\n", i, color_name(i));
+
+echo ""
+echo "=== Tagged union (variant type) ==="
+typedef enum { VAL_INT, VAL_FLOAT, VAL_STRING } ValType;
+
+typedef struct {
+    ValType type;
+    union {
+        int i;
+        double f;
+        const gchar *s;
+    } data;
+} Value;
+
+void val_print(Value v) {
+    switch (v.type) {
+        case VAL_INT:    g_print("int(%d)", v.data.i); break;
+        case VAL_FLOAT:  g_print("float(%.2f)", v.data.f); break;
+        case VAL_STRING: g_print("str(\"%s\")", v.data.s); break;
+    }
+}
+
+Value values[3];
+values[0].type = VAL_INT;    values[0].data.i = 42;
+values[1].type = VAL_FLOAT;  values[1].data.f = 3.14;
+values[2].type = VAL_STRING; values[2].data.s = "hello";
+
+int j;
+for (j = 0; j < 3; j++) {
+    g_print("  values[%d] = ", j);
+    val_print(values[j]);
+    g_print("\n");
+}
+
+g_print("  sizeof(Value) = %lu\n", (unsigned long)sizeof(Value));

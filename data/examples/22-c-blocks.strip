@@ -1,0 +1,53 @@
+#!/usr/bin/env bacon
+# 22-c-blocks.strip — Multi-line C blocks with { ... }
+#
+# A bare { on its own line starts a C block. Everything until
+# the matching } is compiled as C. Variables, loops, structs,
+# conditionals — the full language is available.
+
+echo "--- For loop ---"
+{
+    int i;
+    for (i = 1; i <= 5; i++)
+        g_print("  %d squared = %d\n", i, i * i);
+}
+
+echo ""
+echo "--- While loop ---"
+{
+    int n = 1;
+    while (n <= 1024) {
+        g_print("  2^? = %d\n", n);
+        n *= 2;
+    }
+}
+
+echo ""
+echo "--- If/else ---"
+{
+    int hour = 14;
+
+    if (hour < 12)
+        g_print("  Good morning!\n");
+    else if (hour < 17)
+        g_print("  Good afternoon!\n");
+    else
+        g_print("  Good evening!\n");
+}
+
+echo ""
+echo "--- Switch ---"
+{
+    int day = 7;
+
+    switch (day) {
+    case 1: g_print("  Monday\n"); break;
+    case 2: g_print("  Tuesday\n"); break;
+    case 3: g_print("  Wednesday\n"); break;
+    case 4: g_print("  Thursday\n"); break;
+    case 5: g_print("  Friday\n"); break;
+    case 6: g_print("  Saturday\n"); break;
+    case 7: g_print("  Sunday\n"); break;
+    default: g_print("  ???\n"); break;
+    }
+}

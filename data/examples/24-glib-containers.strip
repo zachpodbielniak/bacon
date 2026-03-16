@@ -1,0 +1,83 @@
+#!/usr/bin/env bacon
+# 24-glib-containers.strip — GLib data structures in C blocks
+#
+# GList, GHashTable, GPtrArray, GString — all work in blocks.
+
+echo "--- GList (linked list) ---"
+{
+    GList *fruits = NULL;
+    GList *l;
+
+    fruits = g_list_append(fruits, "apple");
+    fruits = g_list_append(fruits, "banana");
+    fruits = g_list_append(fruits, "cherry");
+    fruits = g_list_append(fruits, "date");
+    fruits = g_list_append(fruits, "elderberry");
+
+    g_print("  Count: %u\n", g_list_length(fruits));
+
+    for (l = fruits; l != NULL; l = l->next)
+        g_print("  - %s\n", (char *)l->data);
+
+    /* Reverse it */
+    fruits = g_list_reverse(fruits);
+    g_print("  Reversed first: %s\n", (char *)fruits->data);
+
+    g_list_free(fruits);
+}
+
+echo ""
+echo "--- GHashTable (hash map) ---"
+{
+    GHashTable *capitals;
+    GHashTableIter iter;
+    gpointer key, value;
+
+    capitals = g_hash_table_new(g_str_hash, g_str_equal);
+    g_hash_table_insert(capitals, "France", "Paris");
+    g_hash_table_insert(capitals, "Japan", "Tokyo");
+    g_hash_table_insert(capitals, "Brazil", "Brasilia");
+    g_hash_table_insert(capitals, "Egypt", "Cairo");
+
+    g_hash_table_iter_init(&iter, capitals);
+    while (g_hash_table_iter_next(&iter, &key, &value))
+        g_print("  %s -> %s\n", (char *)key, (char *)value);
+
+    g_print("  Total: %u countries\n", g_hash_table_size(capitals));
+    g_hash_table_destroy(capitals);
+}
+
+echo ""
+echo "--- GPtrArray (dynamic array) ---"
+{
+    GPtrArray *arr = g_ptr_array_new();
+    guint i;
+
+    g_ptr_array_add(arr, "first");
+    g_ptr_array_add(arr, "second");
+    g_ptr_array_add(arr, "third");
+    g_ptr_array_add(arr, "fourth");
+
+    for (i = 0; i < arr->len; i++)
+        g_print("  [%u] = %s\n", i, (char *)g_ptr_array_index(arr, i));
+
+    g_ptr_array_free(arr, TRUE);
+}
+
+echo ""
+echo "--- GString (mutable string) ---"
+{
+    GString *s = g_string_new("bacon");
+    g_string_prepend(s, "I love ");
+    g_string_append(s, " — ");
+    g_string_append_printf(s, "it has %d letters", 5);
+    g_string_append_c(s, '!');
+
+    g_print("  %s\n", s->str);
+    g_print("  Length: %lu\n", (unsigned long)s->len);
+
+    g_string_ascii_up(s);
+    g_print("  Shouting: %s\n", s->str);
+
+    g_string_free(s, TRUE);
+}

@@ -1,0 +1,69 @@
+#!/usr/bin/env bacon
+# 29-c-linked-list.strip — GList with custom structs
+#
+# Structs, functions, and variables all in one C region.
+# Everything compiles together as one C program.
+
+echo "=== Task list with GList ==="
+
+typedef struct {
+    const gchar *title;
+    int priority;
+    gboolean done;
+} Task;
+
+Task *task_new(const gchar *title, int priority) {
+    Task *t = g_new0(Task, 1);
+    t->title = title;
+    t->priority = priority;
+    t->done = FALSE;
+    return t;
+}
+
+void task_print(Task *t) {
+    g_print("  [%s] (P%d) %s\n",
+            t->done ? "x" : " ",
+            t->priority,
+            t->title);
+}
+
+gint task_cmp_priority(gconstpointer a, gconstpointer b) {
+    const Task *ta = (const Task *)a;
+    const Task *tb = (const Task *)b;
+    return ta->priority - tb->priority;
+}
+
+GList *tasks = NULL;
+tasks = g_list_append(tasks, task_new("Write examples", 2));
+tasks = g_list_append(tasks, task_new("Fix parser bug", 1));
+tasks = g_list_append(tasks, task_new("Update docs", 3));
+tasks = g_list_append(tasks, task_new("Add tests", 1));
+tasks = g_list_append(tasks, task_new("Code review", 2));
+
+g_print("Unsorted:\n");
+GList *l;
+for (l = tasks; l != NULL; l = l->next)
+    task_print((Task *)l->data);
+
+g_print("\nSorted by priority:\n");
+tasks = g_list_sort(tasks, task_cmp_priority);
+for (l = tasks; l != NULL; l = l->next)
+    task_print((Task *)l->data);
+
+g_print("\nAfter completing P1 tasks:\n");
+for (l = tasks; l != NULL; l = l->next) {
+    Task *t = (Task *)l->data;
+    if (t->priority == 1)
+        t->done = TRUE;
+}
+for (l = tasks; l != NULL; l = l->next)
+    task_print((Task *)l->data);
+
+g_print("\nTotal: %u tasks\n", g_list_length(tasks));
+
+for (l = tasks; l != NULL; l = l->next)
+    g_free(l->data);
+g_list_free(tasks);
+
+echo ""
+echo "Done."

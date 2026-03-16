@@ -1,0 +1,25 @@
+#!/usr/bin/env bacon
+# 06-redirections.strip — I/O redirection
+#
+# Redirect stdout and stderr. Note: C expressions with > are
+# interpreted as C comparison, so use shell commands for file I/O.
+
+# Write to a file using tee
+echo "line 1" | tee /tmp/bacon-test-redir.txt
+echo "line 2" | tee -a /tmp/bacon-test-redir.txt
+echo "line 3" | tee -a /tmp/bacon-test-redir.txt
+
+# Read it back
+echo "--- contents ---"
+cat /tmp/bacon-test-redir.txt
+
+# Line count
+echo "--- line count ---"
+wc -l /tmp/bacon-test-redir.txt
+
+# Stderr suppression
+ls /nonexistent 2> /dev/null || echo "(error suppressed)"
+
+# Cleanup
+rm -f /tmp/bacon-test-redir.txt
+echo "cleaned up"

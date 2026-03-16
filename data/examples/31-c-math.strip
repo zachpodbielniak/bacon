@@ -1,0 +1,52 @@
+#!/usr/bin/env bacon
+# 31-c-math.strip — Math functions and computations
+#
+# math.h is auto-included, -lm is linked.
+
+echo "=== Constants ==="
+g_print("  pi     = %.15f\n", M_PI);
+g_print("  e      = %.15f\n", M_E);
+g_print("  sqrt2  = %.15f\n", M_SQRT2);
+g_print("  ln2    = %.15f\n", M_LN2);
+
+echo ""
+echo "=== Trig ==="
+double angle = M_PI / 4.0;
+g_print("  sin(45) = %.6f\n", sin(angle));
+g_print("  cos(45) = %.6f\n", cos(angle));
+g_print("  tan(45) = %.6f\n", tan(angle));
+
+echo ""
+echo "=== Powers and roots ==="
+g_print("  2^32     = %.0f\n", pow(2, 32));
+g_print("  sqrt(2)  = %.10f\n", sqrt(2));
+g_print("  cbrt(27) = %.1f\n", cbrt(27));
+g_print("  hypot(3,4) = %.1f\n", hypot(3, 4));
+
+echo ""
+echo "=== Logarithms ==="
+g_print("  log(e)      = %.6f\n", log(M_E));
+g_print("  log10(1000) = %.1f\n", log10(1000));
+g_print("  log2(1024)  = %.1f\n", log2(1024));
+
+echo ""
+echo "=== Floor/ceil/round ==="
+g_print("  floor(3.7)  = %g\n", floor(3.7));
+g_print("  ceil(3.7)   = %g\n", ceil(3.7));
+g_print("  round(3.7)  = %g\n", round(3.7));
+g_print("  floor(-2.3) = %g\n", floor(-2.3));
+g_print("  fabs(-2.3)  = %g\n", fabs(-2.3));
+
+echo ""
+echo "=== Quadratic formula ==="
+double a = 1.0, b = -5.0, c = 6.0;
+double disc = b * b - 4 * a * c;
+g_print("  %gx^2 + %gx + %g = 0\n", a, b, c);
+if (disc >= 0) {
+    double x1 = (-b + sqrt(disc)) / (2 * a);
+    double x2 = (-b - sqrt(disc)) / (2 * a);
+    g_print("  x1 = %g\n", x1);
+    g_print("  x2 = %g\n", x2);
+} else {
+    g_print("  No real roots\n");
+}

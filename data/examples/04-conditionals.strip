@@ -1,0 +1,21 @@
+#!/usr/bin/env bacon
+# 04-conditionals.strip — Logical operators and control flow
+#
+# && (AND), || (OR), and ; (sequence) work like bash.
+
+# AND: second command runs only if first succeeds
+echo "step 1" && echo "step 2 (only if step 1 worked)"
+
+# OR: second command runs only if first fails
+false || echo "fallback: first command failed"
+
+# Chained logic
+true && echo "pass" || echo "fail"
+false && echo "pass" || echo "fail"
+
+# Sequential execution with semicolons
+echo "first" ; echo "second" ; echo "third"
+
+# Real-world pattern: check then act
+test -f /etc/hostname && echo "hostname file exists" || echo "no hostname file"
+which gcc && echo "gcc is installed" || echo "gcc not found"

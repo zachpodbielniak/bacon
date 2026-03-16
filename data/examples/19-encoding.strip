@@ -1,0 +1,21 @@
+#!/usr/bin/env bacon
+# 19-encoding.strip — Base64, checksums, and encoding
+#
+# GLib provides encoding/hashing utilities.
+
+# Base64 encode/decode
+echo "--- Base64 ---"
+g_print("encoded: %s\n", g_base64_encode((const guchar *)"bacon is delicious", 18))
+echo "decoded: $(echo YmFjb24gaXMgZGVsaWNpb3Vz | base64 -d)"
+
+# Checksums
+echo ""
+echo "--- Checksums ---"
+g_print("MD5:    %s\n", g_compute_checksum_for_string(G_CHECKSUM_MD5, "bacon", -1))
+g_print("SHA1:   %s\n", g_compute_checksum_for_string(G_CHECKSUM_SHA1, "bacon", -1))
+g_print("SHA256: %s\n", g_compute_checksum_for_string(G_CHECKSUM_SHA256, "bacon", -1))
+
+# Compare with shell tools
+echo ""
+echo "--- Shell verification ---"
+echo -n "bacon" | sha256sum

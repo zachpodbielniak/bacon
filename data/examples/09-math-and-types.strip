@@ -1,0 +1,27 @@
+#!/usr/bin/env bacon
+# 09-math-and-types.strip — C math and type operations
+#
+# Full C arithmetic and math.h available.
+
+# Integer arithmetic
+g_print("2 + 3 = %d\n", 2 + 3)
+g_print("10 / 3 = %d (integer)\n", 10 / 3)
+g_print("10 %% 3 = %d (modulo)\n", 10 % 3)
+g_print("1 << 10 = %d (bit shift)\n", 1 << 10)
+g_print("0xFF & 0x0F = 0x%02X (bitwise AND)\n", 0xFF & 0x0F)
+
+# Floating point
+g_print("\npi = %.10f\n", G_PI)
+g_print("e = %.10f\n", 2.718281828)
+g_print("sqrt(2) = %f\n", sqrt(2.0))
+
+# Size of types
+g_print("\nsizeof(int) = %lu\n", (unsigned long)sizeof(int))
+g_print("sizeof(long) = %lu\n", (unsigned long)sizeof(long))
+g_print("sizeof(gpointer) = %lu\n", (unsigned long)sizeof(gpointer))
+g_print("sizeof(gsize) = %lu\n", (unsigned long)sizeof(gsize))
+
+# GLib type limits
+g_print("\nG_MAXINT = %d\n", G_MAXINT)
+g_print("G_MAXUINT = %u\n", G_MAXUINT)
+g_print("G_MAXINT64 = %" G_GINT64_FORMAT "\n", G_MAXINT64)

@@ -1,0 +1,23 @@
+#!/usr/bin/env bacon
+# 17-glib-datetime.strip — Date/time with GLib
+#
+# GLib's GDateTime API — portable, timezone-aware.
+# Each expression must be a single call (no multi-statement lines).
+
+# Current time formatting
+echo "--- GLib DateTime ---"
+g_print("Now: %s\n", g_date_time_format(g_date_time_new_now_local(), "%Y-%m-%d %H:%M:%S %Z"))
+g_print("ISO: %s\n", g_date_time_format_iso8601(g_date_time_new_now_local()))
+g_print("Day of week: %d (1=Mon)\n", g_date_time_get_day_of_week(g_date_time_new_now_local()))
+g_print("Day of year: %d\n", g_date_time_get_day_of_year(g_date_time_new_now_local()))
+g_print("Unix epoch: %" G_GINT64_FORMAT "\n", g_date_time_to_unix(g_date_time_new_now_local()))
+
+# UTC
+echo ""
+echo "--- UTC ---"
+g_print("UTC: %s\n", g_date_time_format(g_date_time_new_now_utc(), "%Y-%m-%d %H:%M:%S"))
+
+# Compare with shell
+echo ""
+echo "--- Shell date ---"
+echo "$(date)"

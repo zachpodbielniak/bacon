@@ -1,0 +1,49 @@
+#!/usr/bin/env bacon
+# 30-c-file-io.strip — GLib file I/O mixed with shell
+#
+# C writes files, shell verifies, C reads them back.
+
+echo "=== Write a file with GLib ==="
+GError *err = NULL;
+const gchar *content = "line one\nline two\nline three\nbacon is great\n";
+gboolean ok = g_file_set_contents("/tmp/bacon-fileio-test.txt",
+                                   content, -1, &err);
+if (!ok) {
+    g_print("  Write failed: %s\n", err->message);
+    g_error_free(err);
+} else {
+    g_print("  Wrote %d bytes\n", (int)strlen(content));
+}
+
+echo ""
+echo "Shell verification:"
+cat /tmp/bacon-fileio-test.txt
+echo ""
+wc -l /tmp/bacon-fileio-test.txt
+
+echo ""
+echo "=== Read it back with GLib ==="
+GError *err2 = NULL;
+gchar *data = NULL;
+gsize len = 0;
+g_file_get_contents("/tmp/bacon-fileio-test.txt", &data, &len, &err2);
+gchar **lines = g_strsplit(data, "\n", -1);
+int i;
+for (i = 0; lines[i] != NULL && lines[i][0] != '\0'; i++)
+    g_print("  %d: %s\n", i + 1, lines[i]);
+g_strfreev(lines);
+g_free(data);
+
+echo ""
+echo "=== File info (via GFile) ==="
+GFile *gf = g_file_new_for_path("/tmp/bacon-fileio-test.txt");
+GFileInfo *info = g_file_query_info(gf, "standard::size,time::modified",
+                                     G_FILE_QUERY_INFO_NONE, NULL, NULL);
+g_print("  Size: %ld bytes\n", (long)g_file_info_get_size(info));
+g_object_unref(info);
+g_object_unref(gf);
+
+echo ""
+echo "=== Cleanup ==="
+rm /tmp/bacon-fileio-test.txt
+echo "Done."

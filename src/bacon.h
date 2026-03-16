@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
-/* bacon.h - Umbrella header for Bacon (Bourne-Ascended C Orchestrated Nutshell) */
+/* bacon.h - Umbrella header for Bacon (Bourne-Ascended C Orchestration in a Nutshell) */
 
 #ifndef BACON_H
 #define BACON_H
@@ -13,7 +13,7 @@
  * @title: Bacon
  * @short_description: GLib/GObject-native login shell
  *
- * Bacon (Bourne-Ascended C Orchestrated Nutshell) is a modular, GObject-based login shell
+ * Bacon (Bourne-Ascended C Orchestration in a Nutshell) is a modular, GObject-based login shell
  * with Crispy script integration and a rich plugin architecture.
  *
  * To use the library, include only this header:

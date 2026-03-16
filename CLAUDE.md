@@ -1,4 +1,4 @@
-# bacon — Bourne-Ascended C Orchestrated Nutshell
+# bacon — Bourne-Ascended C Orchestration in a Nutshell
 
 ## Build
 

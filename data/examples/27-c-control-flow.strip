@@ -1,0 +1,71 @@
+#!/usr/bin/env bacon
+# 27-c-control-flow.strip — C control flow outside { } blocks
+#
+# for(), while(), if/else, switch — all detected as C automatically.
+# Each section is a self-contained C region.
+
+echo "=== For loop (squares) ==="
+int i;
+for (i = 1; i <= 10; i++) {
+    g_print("  %2d² = %3d\n", i, i * i);
+}
+
+echo ""
+echo "=== While loop (Collatz from 27) ==="
+int n = 27;
+int steps = 0;
+g_print("  ");
+while (n != 1) {
+    g_print("%d -> ", n);
+    if (n % 2 == 0)
+        n /= 2;
+    else
+        n = 3 * n + 1;
+    steps++;
+}
+g_print("1\n");
+g_print("  (%d steps)\n", steps);
+
+echo ""
+echo "=== Nested if/else ==="
+int score = 87;
+g_print("  Score: %d -> ", score);
+if (score >= 90)
+    g_print("A\n");
+else if (score >= 80)
+    g_print("B\n");
+else if (score >= 70)
+    g_print("C\n");
+else
+    g_print("F\n");
+
+echo ""
+echo "=== Switch ==="
+int month = 3;
+g_print("  Month %d is in ", month);
+switch (month) {
+    case 12: case 1: case 2:
+        g_print("winter\n"); break;
+    case 3: case 4: case 5:
+        g_print("spring\n"); break;
+    case 6: case 7: case 8:
+        g_print("summer\n"); break;
+    case 9: case 10: case 11:
+        g_print("autumn\n"); break;
+    default:
+        g_print("???\n"); break;
+}
+
+echo ""
+echo "=== Do-while ==="
+int guess = 0;
+int target = 42;
+do {
+    guess += 7;
+} while (guess != target);
+g_print("  Found %d after %d iterations\n", guess, guess / 7);
+
+echo ""
+echo "=== Ternary ==="
+int x = 15;
+g_print("  %d is %s\n", x, (x % 2 == 0) ? "even" : "odd");

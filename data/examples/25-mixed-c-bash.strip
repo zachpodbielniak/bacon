@@ -1,0 +1,55 @@
+#!/usr/bin/env bacon
+# 25-mixed-c-bash.strip — Seamless C and bash interleaving
+#
+# The real power of bacon: C blocks and shell commands
+# woven together naturally in one script.
+
+# Shell: gather system info
+echo "=== System Report ==="
+echo "Host: $(hostname)"
+echo "User: $(whoami)"
+echo "Kernel: $(uname -r)"
+
+# C: compute and format
+{
+    g_print("\nGLib: %d.%d.%d\n",
+            GLIB_MAJOR_VERSION, GLIB_MINOR_VERSION, GLIB_MICRO_VERSION);
+    g_print("Pointer size: %lu-bit\n", (unsigned long)sizeof(void *) * 8);
+    g_print("Page size: %d bytes\n", getpagesize());
+}
+
+# Shell: disk usage
+echo ""
+echo "=== Disk ==="
+df -h / | tail -1
+
+# C: process /proc/meminfo
+echo ""
+echo "=== Memory (parsed by C) ==="
+{
+    gchar *contents = NULL;
+    gchar **lines;
+
+    if (g_file_get_contents("/proc/meminfo", &contents, NULL, NULL)) {
+        lines = g_strsplit(contents, "\n", 10);
+        int i;
+        for (i = 0; lines[i] != NULL && i < 4; i++)
+            g_print("  %s\n", lines[i]);
+        g_strfreev(lines);
+        g_free(contents);
+    }
+}
+
+# Shell: running processes
+echo ""
+echo "=== Top 3 Processes (by CPU) ==="
+ps aux --no-headers | sort -rnk3 | head -3 | awk '{printf "  %-10s %5s%%  %s\n", $1, $3, $11}'
+
+# C: timestamp
+echo ""
+{
+    GDateTime *now = g_date_time_new_now_local();
+    g_print("Report generated: %s\n",
+            g_date_time_format(now, "%Y-%m-%d %H:%M:%S %Z"));
+    g_date_time_unref(now);
+}

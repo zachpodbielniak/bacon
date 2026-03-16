@@ -1,0 +1,52 @@
+#!/usr/bin/env bacon
+# 08-glib-data-structures.strip — GLib data structures
+#
+# Now with C blocks, we can build real data structures.
+
+echo "--- GList ---"
+{
+    GList *list = NULL;
+    GList *l;
+
+    list = g_list_append(list, "alpha");
+    list = g_list_append(list, "bravo");
+    list = g_list_append(list, "charlie");
+
+    g_print("  length: %u\n", g_list_length(list));
+    for (l = list; l != NULL; l = l->next)
+        g_print("  - %s\n", (char *)l->data);
+
+    g_list_free(list);
+}
+
+echo ""
+echo "--- GHashTable ---"
+{
+    GHashTable *ht = g_hash_table_new(g_str_hash, g_str_equal);
+    g_hash_table_insert(ht, "shell", "bacon");
+    g_hash_table_insert(ht, "lang", "C");
+    g_hash_table_insert(ht, "toolkit", "GLib");
+
+    g_print("  shell = %s\n", (char *)g_hash_table_lookup(ht, "shell"));
+    g_print("  lang = %s\n", (char *)g_hash_table_lookup(ht, "lang"));
+    g_print("  entries: %u\n", g_hash_table_size(ht));
+
+    g_hash_table_destroy(ht);
+}
+
+echo ""
+echo "--- GString ---"
+{
+    GString *s = g_string_new("Hello");
+    g_string_append(s, ", bacon!");
+    g_string_ascii_up(s);
+
+    g_print("  result: %s (len=%lu)\n", s->str, (unsigned long)s->len);
+
+    g_string_free(s, TRUE);
+}
+
+echo ""
+echo "--- Checksums ---"
+g_print("  MD5(hello):    %s\n", g_compute_checksum_for_string(G_CHECKSUM_MD5, "hello", -1))
+g_print("  SHA256(hello): %s\n", g_compute_checksum_for_string(G_CHECKSUM_SHA256, "hello", -1))

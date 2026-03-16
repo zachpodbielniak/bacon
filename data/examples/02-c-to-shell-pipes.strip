@@ -1,0 +1,17 @@
+#!/usr/bin/env bacon
+# 02-c-to-shell-pipes.strip — Pipe C output into shell commands
+#
+# C function calls are first-class pipeline citizens.
+# Their stdout feeds into the next stage just like any command.
+
+# C output piped to grep
+g_print("apple\nbanana\ncherry\navocado\n") | grep a
+
+# C output piped through multiple stages
+g_print("hello world\n") | tr a-z A-Z | rev
+
+# String processing: generate data in C, filter in shell
+g_print("%d bottles of beer\n%d bottles of beer\n%d bottles of beer\n", 99, 98, 97) | head -2
+
+# Use C's math, pipe to shell
+g_print("result: %d\n", 6 * 7)

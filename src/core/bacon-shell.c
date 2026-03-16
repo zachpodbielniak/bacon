@@ -37,7 +37,7 @@
  * @title: BaconShell
  * @short_description: Top-level shell object
  *
- * #BaconShell is the central object of the Bourne-Ascended C Orchestrated Nutshell.  It owns the
+ * #BaconShell is the central object of the Bourne-Ascended C Orchestration in a Nutshell.  It owns the
  * environment, history, job manager, module manager, parser, and
  * configuration, and provides the main REPL loop as well as single-line
  * execution.
@@ -758,6 +758,147 @@ try_variable_assignment(BaconShellPrivate *priv, const gchar *text)
 
 /* ---- C expression REPL ---- */
 
+/* ---- C type keyword detection ---- */
+
+static const gchar *c_type_keywords[] = {
+    "int", "char", "short", "long", "float", "double", "void",
+    "unsigned", "signed", "const", "static", "volatile",
+    "register", "extern", "struct", "union", "enum", "typedef",
+    "gchar", "gint", "guint", "gboolean", "gdouble", "gfloat",
+    "glong", "gulong", "gsize", "gssize", "gpointer",
+    "gconstpointer", "gint8", "guint8", "gint16", "guint16",
+    "gint32", "guint32", "gint64", "guint64",
+    "size_t", "ssize_t", "off_t", "pid_t", "uid_t", "gid_t",
+    "FILE",
+    NULL
+};
+
+/**
+ * is_c_type_start:
+ * @text: the input line
+ *
+ * Checks if the line starts with a C type keyword or GObject type
+ * pattern (G followed by uppercase letter).
+ *
+ * Returns: %TRUE if the line looks like a C declaration
+ */
+static gboolean
+is_c_type_start(const gchar *text)
+{
+    const gchar *p;
+    guint i;
+
+    p = text;
+    while (*p == ' ' || *p == '\t')
+        p++;
+
+    /* GObject types: G followed by uppercase (GList, GString, etc.) */
+    if (p[0] == 'G' && g_ascii_isupper(p[1])) {
+        /* Make sure it's not a shell command — need space or * after type */
+        const gchar *s = p + 2;
+        while (g_ascii_isalnum(*s) || *s == '_')
+            s++;
+        if (*s == ' ' || *s == '\t' || *s == '*')
+            return TRUE;
+    }
+
+    /* Check against known C type keywords */
+    for (i = 0; c_type_keywords[i] != NULL; i++) {
+        gsize len;
+
+        len = strlen(c_type_keywords[i]);
+        if (strncmp(p, c_type_keywords[i], len) == 0 &&
+            !g_ascii_isalnum(p[len]) && p[len] != '_')
+        {
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+/**
+ * is_c_declaration:
+ * @text: the (expanded) input line
+ * @c_code: (out): the C code portion (caller must free)
+ * @rest: (out) (nullable): the rest of the pipeline after |
+ *
+ * Checks if the line starts with a C type keyword and extracts
+ * the C code portion (preserving semicolons as C, not shell
+ * separators).  Splits at the first top-level | for piping.
+ *
+ * Returns: %TRUE if it looks like a C declaration line
+ */
+static gboolean
+is_c_declaration(const gchar *text, gchar **c_code, gchar **rest)
+{
+    const gchar *scan;
+    int paren_depth;
+    int brace_depth;
+    gboolean in_dquote;
+    gboolean in_squote;
+
+    if (!is_c_type_start(text))
+        return FALSE;
+
+    /* Find the first top-level | to split C code from pipeline rest */
+    scan = text;
+    paren_depth = 0;
+    brace_depth = 0;
+    in_dquote = FALSE;
+    in_squote = FALSE;
+
+    while (*scan != '\0') {
+        if (!in_squote && *scan == '\\' && *(scan + 1) != '\0') {
+            scan += 2;
+            continue;
+        }
+        if (!in_squote && !in_dquote && *scan == '\'') {
+            in_squote = TRUE;
+            scan++;
+            continue;
+        }
+        if (in_squote && *scan == '\'') {
+            in_squote = FALSE;
+            scan++;
+            continue;
+        }
+        if (!in_squote && !in_dquote && *scan == '"') {
+            in_dquote = TRUE;
+            scan++;
+            continue;
+        }
+        if (in_dquote && *scan == '"') {
+            in_dquote = FALSE;
+            scan++;
+            continue;
+        }
+        if (!in_squote && !in_dquote) {
+            if (*scan == '(')
+                paren_depth++;
+            else if (*scan == ')')
+                paren_depth--;
+            else if (*scan == '{')
+                brace_depth++;
+            else if (*scan == '}')
+                brace_depth--;
+            else if (*scan == '|' && paren_depth == 0 &&
+                     brace_depth == 0 && *(scan + 1) != '|') {
+                *c_code = g_strstrip(g_strndup(text,
+                                     (gsize)(scan - text)));
+                *rest = g_strstrip(g_strdup(scan + 1));
+                return TRUE;
+            }
+        }
+        scan++;
+    }
+
+    /* No pipe — entire line is C code */
+    *c_code = g_strstrip(g_strdup(text));
+    *rest = NULL;
+    return TRUE;
+}
+
 /**
  * is_c_expression:
  * @text: the (expanded) input line
@@ -907,26 +1048,37 @@ is_c_expression(const gchar *text, gchar **c_expr, gchar **rest)
     return TRUE;
 }
 
+/* ---- C source compilation (shared backend) ---- */
+
+#define BACON_C_HEADERS \
+    "/* Auto-generated by bacon */\n" \
+    "#include <glib.h>\n" \
+    "#include <glib-object.h>\n" \
+    "#include <gio/gio.h>\n" \
+    "#include <stdio.h>\n" \
+    "#include <stdlib.h>\n" \
+    "#include <string.h>\n" \
+    "#include <math.h>\n" \
+    "#include <unistd.h>\n"
+
 /**
- * compile_c_expression:
- * @expr: the C expression text
+ * compile_c_source:
+ * @source_code: complete C source code to compile
  *
- * Wraps the expression in a main() function, compiles it, and
- * returns the path to the compiled binary.  Results are cached by
- * expression hash.
+ * Compiles the given C source code and returns the path to the
+ * compiled binary.  Results are cached by source hash.
  *
  * Returns: (transfer full) (nullable): path to the compiled binary,
  *     or %NULL on compilation failure.
  */
 static gchar *
-compile_c_expression(const gchar *expr)
+compile_c_source(const gchar *source_code)
 {
     gchar *cache_dir;
     GChecksum *checksum;
     const gchar *hash;
     gchar *binary_path;
     gchar *source_path;
-    gchar *source_code;
     gchar *compile_cmd;
     gchar *std_err;
     gint exit_status;
@@ -939,9 +1091,9 @@ compile_c_expression(const gchar *expr)
                                   "bacon", "c-eval", NULL);
     g_mkdir_with_parents(cache_dir, 0755);
 
-    /* Hash the expression for cache key */
+    /* Hash the source for cache key */
     checksum = g_checksum_new(G_CHECKSUM_SHA256);
-    g_checksum_update(checksum, (const guchar *)expr, -1);
+    g_checksum_update(checksum, (const guchar *)source_code, -1);
     hash = g_checksum_get_string(checksum);
 
     binary_path = g_build_filename(cache_dir, hash, NULL);
@@ -955,39 +1107,21 @@ compile_c_expression(const gchar *expr)
         return binary_path;
     }
 
-    /* Generate source wrapping the expression in main() */
-    source_code = g_strdup_printf(
-        "/* Auto-generated by bacon C expression REPL */\n"
-        "#include <glib.h>\n"
-        "#include <glib-object.h>\n"
-        "#include <gio/gio.h>\n"
-        "#include <stdio.h>\n"
-        "#include <stdlib.h>\n"
-        "#include <string.h>\n"
-        "\n"
-        "int main(int argc, char **argv) {\n"
-        "    (void)argc; (void)argv;\n"
-        "    %s;\n"
-        "    return 0;\n"
-        "}\n", expr);
-
     if (!g_file_set_contents(source_path, source_code, -1, &err)) {
         g_warning("bacon: failed to write C source: %s", err->message);
         g_error_free(err);
-        g_free(source_code);
         g_free(source_path);
         g_free(binary_path);
         g_free(cache_dir);
         g_checksum_free(checksum);
         return NULL;
     }
-    g_free(source_code);
 
-    /* Compile: gcc -std=gnu89 -O2 $(pkg-config ...) -o binary source */
+    /* Compile with GLib and math */
     compile_cmd = g_strdup_printf(
         "gcc -std=gnu89 -O2 "
         "$(pkg-config --cflags --libs glib-2.0 gobject-2.0 gio-2.0) "
-        "-o '%s' '%s' 2>&1",
+        "-lm -o '%s' '%s' 2>&1",
         binary_path, source_path);
 
     std_err = NULL;
@@ -1004,10 +1138,8 @@ compile_c_expression(const gchar *expr)
                        &exit_status, &err);
 
     if (!ok || !g_spawn_check_exit_status(exit_status, NULL)) {
-        /* Print compiler errors so user can see what went wrong */
-        if (std_err != NULL && std_err[0] != '\0') {
+        if (std_err != NULL && std_err[0] != '\0')
             g_printerr("%s", std_err);
-        }
         g_free(std_err);
         g_free(compile_cmd);
         g_free(source_path);
@@ -1025,6 +1157,611 @@ compile_c_expression(const gchar *expr)
     g_checksum_free(checksum);
 
     return binary_path;
+}
+
+/**
+ * compile_c_expression:
+ * @expr: a single C expression (e.g. "g_print(\"hello\")")
+ *
+ * Wraps the expression in main() and compiles it.
+ */
+static gchar *
+compile_c_expression(const gchar *expr)
+{
+    gchar *source;
+    gchar *result;
+
+    source = g_strdup_printf(
+        BACON_C_HEADERS
+        "\n"
+        "int main(int argc, char **argv) {\n"
+        "    (void)argc; (void)argv;\n"
+        "    %s;\n"
+        "    return 0;\n"
+        "}\n", expr);
+
+    result = compile_c_source(source);
+    g_free(source);
+    return result;
+}
+
+/* ---- File-scope detection for C region compilation ---- */
+
+/**
+ * count_braces:
+ *
+ * Adjusts @depth by counting { and } in @line, respecting
+ * string and character literals.
+ */
+static void
+count_braces(const gchar *line, int *depth)
+{
+    const gchar *s;
+
+    for (s = line; *s != '\0'; s++) {
+        if (*s == '"') {
+            s++;
+            while (*s != '\0' && *s != '"') {
+                if (*s == '\\' && *(s + 1) != '\0')
+                    s++;
+                s++;
+            }
+            if (*s == '\0') break;
+        } else if (*s == '\'') {
+            s++;
+            while (*s != '\0' && *s != '\'') {
+                if (*s == '\\' && *(s + 1) != '\0')
+                    s++;
+                s++;
+            }
+            if (*s == '\0') break;
+        } else if (*s == '{') {
+            (*depth)++;
+        } else if (*s == '}') {
+            (*depth)--;
+        }
+    }
+}
+
+/**
+ * is_file_scope_line:
+ *
+ * Returns %TRUE if a C line should be placed at file scope
+ * (before main) rather than inside main.  This includes:
+ * - preprocessor directives (#include, #define, etc.)
+ * - typedef declarations
+ * - struct/union/enum definitions (with { body })
+ * - function definitions and forward declarations
+ */
+static gboolean
+is_file_scope_line(const gchar *line)
+{
+    const gchar *p;
+    int paren_depth;
+
+    p = line;
+    while (*p == ' ' || *p == '\t')
+        p++;
+
+    /* C control flow keywords are never file-scope items */
+    {
+        static const gchar *ctrl[] = {
+            "if", "else", "while", "for", "do", "switch",
+            "return", "goto", "break", "continue", "case",
+            "default", NULL
+        };
+        guint ci;
+
+        for (ci = 0; ctrl[ci] != NULL; ci++) {
+            gsize cl = strlen(ctrl[ci]);
+
+            if (strncmp(p, ctrl[ci], cl) == 0 &&
+                !g_ascii_isalnum(p[cl]) && p[cl] != '_')
+                return FALSE;
+        }
+    }
+
+    /* Preprocessor directives */
+    if (*p == '#')
+        return TRUE;
+
+    /* typedef always goes to file scope */
+    if (strncmp(p, "typedef", 7) == 0 &&
+        !g_ascii_isalnum(p[7]) && p[7] != '_')
+        return TRUE;
+
+    /* struct/union/enum: file scope only if followed by name then { */
+    if ((strncmp(p, "struct", 6) == 0 &&
+         !g_ascii_isalnum(p[6]) && p[6] != '_') ||
+        (strncmp(p, "union", 5) == 0 &&
+         !g_ascii_isalnum(p[5]) && p[5] != '_') ||
+        (strncmp(p, "enum", 4) == 0 &&
+         !g_ascii_isalnum(p[4]) && p[4] != '_'))
+    {
+        const gchar *s = p;
+
+        /* Skip keyword */
+        while (g_ascii_isalpha(*s)) s++;
+        while (*s == ' ' || *s == '\t') s++;
+
+        /* Skip optional name */
+        if (g_ascii_isalpha(*s) || *s == '_') {
+            while (g_ascii_isalnum(*s) || *s == '_') s++;
+            while (*s == ' ' || *s == '\t') s++;
+        }
+
+        /* If next is {, it's a type definition → file scope */
+        if (*s == '{')
+            return TRUE;
+
+        /* Otherwise it's a variable: struct Foo x = ... → main body */
+        return FALSE;
+    }
+
+    /*
+     * Function definition detection:
+     * [static|extern|inline|const|volatile] TYPE [*...] NAME ( ... ) [{;]
+     *
+     * We skip qualifiers and type, find the name, check for (params),
+     * then check for { or ; after the closing ).
+     */
+    {
+        const gchar *s = p;
+
+        /* Skip storage-class and qualifier keywords */
+        while (1) {
+            gboolean matched = FALSE;
+            static const gchar *quals[] = {
+                "static", "extern", "inline", "const", "volatile", NULL
+            };
+            guint i;
+
+            for (i = 0; quals[i] != NULL; i++) {
+                gsize len = strlen(quals[i]);
+
+                if (strncmp(s, quals[i], len) == 0 &&
+                    !g_ascii_isalnum(s[len]) && s[len] != '_')
+                {
+                    s += len;
+                    while (*s == ' ' || *s == '\t') s++;
+                    matched = TRUE;
+                    break;
+                }
+            }
+            if (!matched)
+                break;
+        }
+
+        /* Must start with a type identifier */
+        if (!g_ascii_isalpha(*s) && *s != '_')
+            return FALSE;
+
+        /* Skip compound type: struct/union/enum + name */
+        if (strncmp(s, "struct", 6) == 0 ||
+            strncmp(s, "union", 5) == 0 ||
+            strncmp(s, "enum", 4) == 0)
+        {
+            while (g_ascii_isalpha(*s)) s++;
+            while (*s == ' ' || *s == '\t') s++;
+        }
+
+        /* Skip type name (int, gchar, GList, unsigned long, etc.) */
+        if (strncmp(s, "unsigned", 8) == 0 ||
+            strncmp(s, "signed", 6) == 0)
+        {
+            while (g_ascii_isalpha(*s)) s++;
+            while (*s == ' ' || *s == '\t') s++;
+        }
+        while (g_ascii_isalnum(*s) || *s == '_') s++;
+        while (*s == ' ' || *s == '\t') s++;
+
+        /* Skip pointer stars */
+        while (*s == '*') {
+            s++;
+            while (*s == ' ' || *s == '\t') s++;
+        }
+
+        /* Now should be at function/variable name */
+        if (!g_ascii_isalpha(*s) && *s != '_')
+            return FALSE;
+
+        /* Skip name */
+        while (g_ascii_isalnum(*s) || *s == '_') s++;
+        while (*s == ' ' || *s == '\t') s++;
+
+        /* Function: must have ( after name */
+        if (*s != '(')
+            return FALSE;
+
+        /* Find matching ) */
+        paren_depth = 1;
+        s++;
+        while (*s != '\0' && paren_depth > 0) {
+            if (*s == '(') paren_depth++;
+            else if (*s == ')') paren_depth--;
+            s++;
+        }
+        if (paren_depth != 0)
+            return FALSE;
+
+        while (*s == ' ' || *s == '\t') s++;
+
+        /* After ): { = body, ; = forward decl, EOL = body on next line */
+        if (*s == '{' || *s == ';' || *s == '\0')
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
+/**
+ * partition_c_code:
+ * @code: accumulated C code from multiple lines
+ * @file_scope: (out): receives struct/function/typedef definitions
+ * @main_body: (out): receives executable statements for main()
+ *
+ * Splits accumulated C code into file-scope definitions (placed
+ * before main) and main-body statements (placed inside main).
+ */
+static void
+partition_c_code(const gchar *code, GString *file_scope,
+                 GString *main_body)
+{
+    gchar **lines;
+    gchar **p;
+    gboolean in_file_block;
+    int depth;
+
+    lines = g_strsplit(code, "\n", -1);
+    in_file_block = FALSE;
+    depth = 0;
+
+    for (p = lines; *p != NULL; p++) {
+        const gchar *stripped;
+
+        stripped = *p;
+        while (*stripped == ' ' || *stripped == '\t')
+            stripped++;
+
+        /* Inside a file-scope multi-line block (struct body, func body) */
+        if (in_file_block) {
+            g_string_append(file_scope, *p);
+            g_string_append_c(file_scope, '\n');
+            count_braces(stripped, &depth);
+            if (depth <= 0) {
+                in_file_block = FALSE;
+                depth = 0;
+            }
+            continue;
+        }
+
+        if (stripped[0] == '\0')
+            continue;
+
+        if (is_file_scope_line(stripped)) {
+            g_string_append(file_scope, *p);
+            g_string_append_c(file_scope, '\n');
+
+            /* Check if this starts a multi-line block */
+            depth = 0;
+            count_braces(stripped, &depth);
+            if (depth > 0)
+                in_file_block = TRUE;
+        } else {
+            gsize slen = strlen(stripped);
+
+            g_string_append(main_body, "    ");
+            g_string_append(main_body, stripped);
+
+            /*
+             * Auto-append semicolon to C statements that need it.
+             * Skip lines ending with ; { } , or \ (already terminated
+             * or continuing).  Also skip C control flow lines like
+             * if(...), for(...), while(...), else, do — these are
+             * followed by a body statement, not a semicolon.
+             */
+            if (slen > 0) {
+                char last = stripped[slen - 1];
+
+                if (last != ';' && last != '{' && last != '}' &&
+                    last != ',' && last != '\\' && last != ':')
+                {
+                    gboolean is_ctrl = FALSE;
+
+                    if (strncmp(stripped, "if", 2) == 0 &&
+                        (stripped[2] == ' ' || stripped[2] == '('))
+                        is_ctrl = TRUE;
+                    else if (strncmp(stripped, "else", 4) == 0 &&
+                             (stripped[4] == '\0' || stripped[4] == ' '))
+                        is_ctrl = TRUE;
+                    else if (strncmp(stripped, "for", 3) == 0 &&
+                             (stripped[3] == ' ' || stripped[3] == '('))
+                        is_ctrl = TRUE;
+                    else if (strncmp(stripped, "while", 5) == 0 &&
+                             (stripped[5] == ' ' || stripped[5] == '('))
+                        is_ctrl = TRUE;
+                    else if (strncmp(stripped, "do", 2) == 0 &&
+                             (stripped[2] == '\0' || stripped[2] == ' '))
+                        is_ctrl = TRUE;
+                    else if (strncmp(stripped, "switch", 6) == 0 &&
+                             (stripped[6] == ' ' || stripped[6] == '('))
+                        is_ctrl = TRUE;
+
+                    if (!is_ctrl)
+                        g_string_append_c(main_body, ';');
+                }
+            }
+
+            g_string_append_c(main_body, '\n');
+        }
+    }
+
+    g_strfreev(lines);
+}
+
+/**
+ * compile_c_region:
+ * @code: accumulated C code (may contain file-scope and main-body items)
+ *
+ * Partitions the code into file-scope definitions and main-body
+ * statements, generates a complete C source file, and compiles it.
+ *
+ * Returns: (transfer full) (nullable): path to the compiled binary
+ */
+static gchar *
+compile_c_region(const gchar *code)
+{
+    GString *file_scope;
+    GString *main_body;
+    gchar *source;
+    gchar *result;
+
+    file_scope = g_string_new(NULL);
+    main_body = g_string_new(NULL);
+
+    partition_c_code(code, file_scope, main_body);
+
+    source = g_strdup_printf(
+        BACON_C_HEADERS
+        "\n"
+        "%s"
+        "\n"
+        "int main(int argc, char **argv) {\n"
+        "    (void)argc; (void)argv;\n"
+        "%s"
+        "    return 0;\n"
+        "}\n",
+        file_scope->str, main_body->str);
+
+    g_string_free(file_scope, TRUE);
+    g_string_free(main_body, TRUE);
+
+    result = compile_c_source(source);
+    g_free(source);
+    return result;
+}
+
+/**
+ * bacon_shell_generate_c_source:
+ * @code: C source code (may contain file-scope and main-body items)
+ *
+ * Public wrapper for the partition+wrap logic.  Returns the complete
+ * C source that bacon would compile, without actually compiling it.
+ *
+ * Returns: (transfer full): the generated C source.  Free with g_free().
+ */
+gchar *
+bacon_shell_generate_c_source(const gchar *code)
+{
+    GString *file_scope;
+    GString *main_body;
+    gchar *source;
+
+    g_return_val_if_fail(code != NULL, NULL);
+
+    file_scope = g_string_new(NULL);
+    main_body = g_string_new(NULL);
+
+    partition_c_code(code, file_scope, main_body);
+
+    source = g_strdup_printf(
+        BACON_C_HEADERS
+        "\n"
+        "%s"
+        "\n"
+        "int main(int argc, char **argv) {\n"
+        "    (void)argc; (void)argv;\n"
+        "%s"
+        "    return 0;\n"
+        "}\n",
+        file_scope->str, main_body->str);
+
+    g_string_free(file_scope, TRUE);
+    g_string_free(main_body, TRUE);
+
+    return source;
+}
+
+/**
+ * looks_like_c:
+ *
+ * Quick check: returns %TRUE if a line looks like C code
+ * (type declaration, function call, or block start).
+ */
+static gboolean
+looks_like_c(const gchar *text)
+{
+    const gchar *p;
+    const gchar *id_end;
+    gchar *word;
+    gboolean is_keyword;
+
+    p = text;
+    while (*p == ' ' || *p == '\t')
+        p++;
+
+    /* Block start or end */
+    if (*p == '{' || *p == '}')
+        return TRUE;
+
+    /* return statement */
+    if (strncmp(p, "return ", 7) == 0 || strncmp(p, "return;", 7) == 0)
+        return TRUE;
+
+    /* C else keyword (else, else {, else if) */
+    if (strncmp(p, "else", 4) == 0 &&
+        (p[4] == '\0' || p[4] == ' ' || p[4] == '\t' || p[4] == '{'))
+        return TRUE;
+
+    /* C do keyword (do { ... } while) */
+    if (strncmp(p, "do", 2) == 0 &&
+        (p[2] == '\0' || p[2] == ' ' || p[2] == '\t' || p[2] == '{'))
+        return TRUE;
+
+    /* Type keyword → declaration */
+    if (is_c_type_start(text))
+        return TRUE;
+
+    /* identifier-based checks */
+    if (g_ascii_isalpha(*p) || *p == '_') {
+        id_end = p;
+        while (g_ascii_isalnum(*id_end) || *id_end == '_')
+            id_end++;
+
+        /* identifier( → C function call (exclude shell keywords) */
+        if (*id_end == '(') {
+            word = g_strndup(p, (gsize)(id_end - p));
+            is_keyword = (g_strcmp0(word, "if") == 0 ||
+                          g_strcmp0(word, "then") == 0 ||
+                          g_strcmp0(word, "else") == 0 ||
+                          g_strcmp0(word, "elif") == 0 ||
+                          g_strcmp0(word, "fi") == 0 ||
+                          g_strcmp0(word, "while") == 0 ||
+                          g_strcmp0(word, "do") == 0 ||
+                          g_strcmp0(word, "done") == 0 ||
+                          g_strcmp0(word, "for") == 0 ||
+                          g_strcmp0(word, "case") == 0 ||
+                          g_strcmp0(word, "esac") == 0 ||
+                          g_strcmp0(word, "until") == 0 ||
+                          g_strcmp0(word, "function") == 0 ||
+                          g_strcmp0(word, "test") == 0);
+            g_free(word);
+            if (!is_keyword)
+                return TRUE;
+        }
+
+        /*
+         * C control flow: for/while/if/switch followed by space then (
+         * Shell uses different syntax (for x in, while cmd; do, if cmd; then)
+         * so keyword + ( is reliably C.
+         */
+        {
+            const gchar *after = id_end;
+
+            while (*after == ' ' || *after == '\t')
+                after++;
+            if (*after == '(') {
+                word = g_strndup(p, (gsize)(id_end - p));
+                if (g_strcmp0(word, "for") == 0 ||
+                    g_strcmp0(word, "while") == 0 ||
+                    g_strcmp0(word, "if") == 0 ||
+                    g_strcmp0(word, "switch") == 0 ||
+                    g_strcmp0(word, "else") == 0)
+                {
+                    g_free(word);
+                    return TRUE;
+                }
+                g_free(word);
+            }
+        }
+
+        /*
+         * User-defined type declaration: UpperCase [*]ident
+         * Catches: Point p = ..., MyStruct *ptr, GValue val;
+         * Requires first identifier to start uppercase to avoid
+         * false positives with shell commands (echo, ls, etc.).
+         */
+        if (g_ascii_isupper(*p)) {
+            const gchar *q = id_end;
+            gboolean has_ptr = FALSE;
+
+            while (*q == ' ' || *q == '\t')
+                q++;
+
+            /* Pointer stars */
+            if (*q == '*') {
+                has_ptr = TRUE;
+                while (*q == '*' || *q == ' ' || *q == '\t')
+                    q++;
+            }
+
+            /* Must be followed by another identifier */
+            if (g_ascii_isalpha(*q) || *q == '_') {
+                if (has_ptr)
+                    return TRUE;  /* Type *var — pointer declaration */
+
+                /* Type var — check for = [ ; , to confirm */
+                {
+                    const gchar *r = q;
+
+                    while (g_ascii_isalnum(*r) || *r == '_')
+                        r++;
+                    while (*r == ' ' || *r == '\t')
+                        r++;
+                    if (*r == '=' || *r == '[' || *r == ';' ||
+                        *r == ',' || *r == '{')
+                        return TRUE;
+                }
+            }
+        }
+
+        /*
+         * C assignment: ident = expr (space before =, unlike shell FOO=bar)
+         * Also catches: ident += -= *= /= etc., ident++ ident--
+         * And: ident[expr] = ..., ident.field = ..., ident->field = ...
+         */
+        {
+            const gchar *q = id_end;
+
+            /* Skip array subscript or member access */
+            while (*q == '[' || *q == '.' ||
+                   (*q == '-' && q[1] == '>')) {
+                if (*q == '[') {
+                    while (*q != '\0' && *q != ']') q++;
+                    if (*q == ']') q++;
+                } else if (*q == '-' && q[1] == '>') {
+                    q += 2;
+                    while (g_ascii_isalnum(*q) || *q == '_') q++;
+                } else {
+                    q++;
+                    while (g_ascii_isalnum(*q) || *q == '_') q++;
+                }
+            }
+
+            /* Need space before operator to distinguish from shell FOO=bar */
+            if (*q == ' ' || *q == '\t') {
+                while (*q == ' ' || *q == '\t')
+                    q++;
+
+                /* ident++ or ident-- */
+                if ((*q == '+' && q[1] == '+') ||
+                    (*q == '-' && q[1] == '-'))
+                    return TRUE;
+
+                /* ident = expr  (space before =, not ==) */
+                if (*q == '=' && q[1] != '=')
+                    return TRUE;
+
+                /* ident += -= *= /= %= etc. */
+                if ((*q == '+' || *q == '-' || *q == '*' ||
+                     *q == '/' || *q == '%' || *q == '&' ||
+                     *q == '|' || *q == '^') && q[1] == '=')
+                    return TRUE;
+            }
+        }
+    }
+
+    return FALSE;
 }
 
 gint
@@ -1082,19 +1819,26 @@ bacon_shell_execute_line(BaconShell   *self,
     }
 
     /*
-     * Check for C expression (e.g. g_print("hello") | tr a-z A-Z).
-     * If the line starts with identifier( ... ), try to compile
-     * and run it as an inline C expression.  On compilation failure,
-     * fall through to normal shell parsing.
+     * Check for C code: either a function call (identifier(...)) or
+     * a type declaration (int x = ..., gchar *s = ..., GList *l, etc.).
+     * Declarations preserve semicolons as C statement separators.
+     * On compilation failure, fall through to normal shell parsing.
      */
     {
-        gchar *c_expr = NULL;
+        gchar *c_code = NULL;
         gchar *rest = NULL;
+        gboolean is_c = FALSE;
 
-        if (is_c_expression(var_expanded, &c_expr, &rest)) {
+        if (is_c_declaration(var_expanded, &c_code, &rest)) {
+            is_c = TRUE;
+        } else if (is_c_expression(var_expanded, &c_code, &rest)) {
+            is_c = TRUE;
+        }
+
+        if (is_c) {
             gchar *binary;
 
-            binary = compile_c_expression(c_expr);
+            binary = compile_c_expression(c_code);
             if (binary != NULL) {
                 gchar *new_text;
 
@@ -1108,7 +1852,7 @@ bacon_shell_execute_line(BaconShell   *self,
                 g_free(binary);
             }
             /* If compile failed, fall through to normal shell parsing */
-            g_free(c_expr);
+            g_free(c_code);
             g_free(rest);
         }
     }
@@ -1217,6 +1961,11 @@ bacon_shell_execute_line(BaconShell   *self,
     return last_exit;
 }
 
+/* ---- Forward declarations for C block support ---- */
+
+static gboolean is_c_block_start(const gchar *line);
+static void flush_c_region(BaconShell *self, GString *c_accum);
+
 /* ---- REPL ---- */
 
 void
@@ -1224,11 +1973,15 @@ bacon_shell_run(BaconShell *self)
 {
     BaconShellPrivate *priv;
     char *line;
+    GString *repl_c_accum;
+    int repl_brace_depth;
 
     g_return_if_fail(BACON_IS_SHELL(self));
 
     priv = bacon_shell_get_instance_private(self);
     priv->running = TRUE;
+    repl_c_accum = NULL;
+    repl_brace_depth = 0;
 
     /* Use readline for interactive input */
     rl_initialize();
@@ -1315,25 +2068,97 @@ bacon_shell_run(BaconShell *self)
             }
         }
 
-        line = readline(prompt);
+        if (repl_c_accum != NULL)
+            line = readline("  ... ");
+        else
+            line = readline(prompt);
         g_free(prompt);
 
         if (line == NULL) {
-            /* EOF (Ctrl-D) */
+            /* EOF (Ctrl-D) — flush any accumulated C */
+            if (repl_c_accum != NULL) {
+                flush_c_region(self, repl_c_accum);
+                g_string_free(repl_c_accum, TRUE);
+                repl_c_accum = NULL;
+            }
             priv->running = FALSE;
             break;
         }
 
-        /* Skip empty lines */
         if (line[0] != '\0') {
-            /* Add to readline history */
-            add_history(line);
+            gchar *stripped;
 
-            /* Add to our history */
+            /* Add to history */
+            add_history(line);
             bacon_history_add(priv->history, line);
 
-            /* Execute */
-            bacon_shell_execute_line(self, line);
+            stripped = g_strstrip(g_strdup(line));
+
+            if (repl_c_accum != NULL) {
+                /*
+                 * Currently accumulating C. If inside braces,
+                 * always accumulate.  If previous line ended with
+                 * , or ( or \, it's a continuation.  Otherwise,
+                 * C lines extend the region, non-C lines flush.
+                 */
+                gboolean is_continuation = FALSE;
+
+                if (repl_c_accum->len > 1) {
+                    gsize ci = repl_c_accum->len - 1;
+
+                    while (ci > 0 && (repl_c_accum->str[ci] == '\n' ||
+                                      repl_c_accum->str[ci] == ' ' ||
+                                      repl_c_accum->str[ci] == '\t'))
+                        ci--;
+                    if (repl_c_accum->str[ci] == ',' ||
+                        repl_c_accum->str[ci] == '(' ||
+                        repl_c_accum->str[ci] == '\\')
+                        is_continuation = TRUE;
+                }
+
+                if (repl_brace_depth > 0 || is_continuation) {
+                    /* Inside braces or continuation — accumulate */
+                    g_string_append(repl_c_accum, stripped);
+                    g_string_append_c(repl_c_accum, '\n');
+                    count_braces(stripped, &repl_brace_depth);
+                } else if (looks_like_c(stripped)) {
+                    /* More C code — extend the region */
+                    g_string_append(repl_c_accum, stripped);
+                    g_string_append_c(repl_c_accum, '\n');
+                    count_braces(stripped, &repl_brace_depth);
+                } else {
+                    /* Shell line — flush C, then run shell */
+                    flush_c_region(self, repl_c_accum);
+                    g_string_free(repl_c_accum, TRUE);
+                    repl_c_accum = NULL;
+                    repl_brace_depth = 0;
+                    bacon_shell_execute_line(self, stripped);
+                }
+            } else {
+                /*
+                 * Not accumulating. Type declarations and { blocks
+                 * start accumulation.  Everything else (including
+                 * function calls like g_print) executes immediately.
+                 */
+                if (is_c_type_start(stripped) ||
+                    is_c_block_start(stripped))
+                {
+                    repl_c_accum = g_string_new(stripped);
+                    g_string_append_c(repl_c_accum, '\n');
+                    repl_brace_depth = 0;
+                    count_braces(stripped, &repl_brace_depth);
+                } else {
+                    bacon_shell_execute_line(self, stripped);
+                }
+            }
+
+            g_free(stripped);
+        } else if (repl_c_accum != NULL) {
+            /* Empty line while accumulating — flush C region */
+            flush_c_region(self, repl_c_accum);
+            g_string_free(repl_c_accum, TRUE);
+            repl_c_accum = NULL;
+            repl_brace_depth = 0;
         }
 
         free(line);
@@ -1362,7 +2187,6 @@ bacon_shell_source_file(BaconShell    *self,
 {
     gchar *contents;
     gchar **lines;
-    gchar **p;
 
     g_return_val_if_fail(BACON_IS_SHELL(self), FALSE);
     g_return_val_if_fail(path != NULL, FALSE);
@@ -1374,19 +2198,233 @@ bacon_shell_source_file(BaconShell    *self,
     lines = g_strsplit(contents, "\n", -1);
     g_free(contents);
 
-    for (p = lines; *p != NULL; p++) {
-        gchar *line;
-
-        line = g_strstrip(*p);
-        if (line[0] == '\0' || line[0] == '#')
-            continue;
-
-        bacon_shell_execute_line(self, line);
-    }
+    bacon_shell_execute_lines(self, lines);
 
     g_strfreev(lines);
 
     return TRUE;
+}
+
+/* ---- C block/region execution ---- */
+
+/**
+ * flush_c_region:
+ *
+ * Compiles and executes accumulated C code using smart partitioning
+ * (structs/functions at file scope, everything else in main).
+ */
+static void
+flush_c_region(BaconShell *self, GString *c_accum)
+{
+    gchar *binary;
+
+    if (c_accum == NULL || c_accum->len == 0)
+        return;
+
+    binary = compile_c_region(c_accum->str);
+    if (binary != NULL) {
+        bacon_shell_execute_line(self, binary);
+        g_free(binary);
+    }
+}
+
+gint
+bacon_shell_execute_c_block(BaconShell   *self,
+                            const gchar *code)
+{
+    gchar *binary;
+    gint ret;
+
+    g_return_val_if_fail(BACON_IS_SHELL(self), -1);
+    g_return_val_if_fail(code != NULL, -1);
+
+    binary = compile_c_region(code);
+    if (binary == NULL)
+        return -1;
+
+    ret = bacon_shell_execute_line(self, binary);
+    g_free(binary);
+
+    return ret;
+}
+
+/* ---- Execute lines with C region accumulation ---- */
+
+/**
+ * is_c_block_start:
+ *
+ * Returns %TRUE if the (stripped) line is a bare opening brace.
+ */
+static gboolean
+is_c_block_start(const gchar *line)
+{
+    const gchar *p;
+
+    p = line;
+    while (*p == ' ' || *p == '\t')
+        p++;
+
+    return (*p == '{' &&
+            (p[1] == '\0' || p[1] == ' ' || p[1] == '\t' ||
+             p[1] == '\n'));
+}
+
+/**
+ * bacon_shell_execute_lines:
+ *
+ * Executes an array of lines with intelligent C region accumulation.
+ * Consecutive C lines (declarations, expressions, { } blocks) are
+ * compiled together as a single C program — variables persist across
+ * lines, structs go to file scope, functions are callable.
+ * Shell lines trigger a flush: the accumulated C compiles and runs,
+ * then the shell line executes.
+ */
+void
+bacon_shell_execute_lines(BaconShell  *self,
+                          gchar     **lines)
+{
+    gchar **p;
+    GString *c_accum;
+    int brace_depth;
+
+    g_return_if_fail(BACON_IS_SHELL(self));
+    g_return_if_fail(lines != NULL);
+
+    c_accum = NULL;
+    brace_depth = 0;
+
+    for (p = lines; *p != NULL; p++) {
+        gchar *line;
+
+        line = g_strstrip(*p);
+
+        /*
+         * If we're inside braces (depth > 0), always accumulate
+         * regardless of content — it's all C.
+         */
+        if (brace_depth > 0) {
+            if (c_accum == NULL)
+                c_accum = g_string_new(NULL);
+            g_string_append(c_accum, line);
+            g_string_append_c(c_accum, '\n');
+            count_braces(line, &brace_depth);
+            continue;
+        }
+
+        /*
+         * C line continuation: if the previous accumulated line ended
+         * with , or ( or \, this line is a continuation — accumulate
+         * unconditionally.
+         */
+        if (c_accum != NULL && c_accum->len > 1) {
+            gsize i = c_accum->len - 1;
+
+            /* skip trailing newlines/spaces */
+            while (i > 0 && (c_accum->str[i] == '\n' ||
+                             c_accum->str[i] == ' ' ||
+                             c_accum->str[i] == '\t'))
+                i--;
+
+            if (c_accum->str[i] == ',' || c_accum->str[i] == '(' ||
+                c_accum->str[i] == '\\')
+            {
+                g_string_append(c_accum, line);
+                g_string_append_c(c_accum, '\n');
+                count_braces(line, &brace_depth);
+                continue;
+            }
+        }
+
+        /* Skip blank lines — don't break C accumulation */
+        if (line[0] == '\0')
+            continue;
+
+        /* Skip comments (# with space) but not preprocessor (#include) */
+        if (line[0] == '#') {
+            const gchar *after = line + 1;
+            while (*after == ' ' || *after == '\t')
+                after++;
+            /* If it starts with a preprocessor keyword, it's C */
+            if (strncmp(after, "include", 7) == 0 ||
+                strncmp(after, "define", 6) == 0 ||
+                strncmp(after, "ifdef", 5) == 0 ||
+                strncmp(after, "ifndef", 6) == 0 ||
+                strncmp(after, "if", 2) == 0 ||
+                strncmp(after, "else", 4) == 0 ||
+                strncmp(after, "elif", 4) == 0 ||
+                strncmp(after, "endif", 5) == 0 ||
+                strncmp(after, "pragma", 6) == 0 ||
+                strncmp(after, "undef", 5) == 0)
+            {
+                if (c_accum == NULL)
+                    c_accum = g_string_new(NULL);
+                g_string_append(c_accum, line);
+                g_string_append_c(c_accum, '\n');
+                continue;
+            }
+            /* Otherwise it's a shell comment — skip */
+            continue;
+        }
+
+        /*
+         * C expression with shell pipeline: identifier(...) | cmd
+         * These must go through execute_line which splits C from shell.
+         * Check before looks_like_c to avoid accumulating piped lines.
+         */
+        {
+            gchar *c_expr = NULL;
+            gchar *rest = NULL;
+
+            if (is_c_expression(line, &c_expr, &rest)) {
+                if (rest != NULL && rest[0] != '\0') {
+                    /* Has a shell tail — flush accumulated C, run standalone */
+                    g_free(c_expr);
+                    g_free(rest);
+                    if (c_accum != NULL) {
+                        flush_c_region(self, c_accum);
+                        g_string_free(c_accum, TRUE);
+                        c_accum = NULL;
+                        brace_depth = 0;
+                    }
+                    bacon_shell_execute_line(self, line);
+                    continue;
+                }
+                g_free(c_expr);
+                g_free(rest);
+            }
+        }
+
+        /* Check if this line looks like C */
+        if (looks_like_c(line)) {
+            if (c_accum == NULL)
+                c_accum = g_string_new(NULL);
+            g_string_append(c_accum, line);
+            g_string_append_c(c_accum, '\n');
+            count_braces(line, &brace_depth);
+            continue;
+        }
+
+        /*
+         * It's a shell line — flush any accumulated C first,
+         * then execute the shell command.
+         */
+        if (c_accum != NULL) {
+            flush_c_region(self, c_accum);
+            g_string_free(c_accum, TRUE);
+            c_accum = NULL;
+            brace_depth = 0;
+        }
+
+        bacon_shell_execute_line(self, line);
+    }
+
+    /* Flush any remaining accumulated C */
+    if (c_accum != NULL) {
+        if (brace_depth > 0)
+            g_warning("bacon: unterminated C block (missing '}')");
+        flush_c_region(self, c_accum);
+        g_string_free(c_accum, TRUE);
+    }
 }
 
 /* ---- Property getters/setters ---- */

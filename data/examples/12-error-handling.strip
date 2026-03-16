@@ -1,0 +1,21 @@
+#!/usr/bin/env bacon
+# 12-error-handling.strip — Exit codes and error patterns
+#
+# bacon propagates exit codes just like bash.
+
+# Successful command
+true && echo "true returned 0 (success)"
+
+# Failed command
+false || echo "false returned non-zero (failure)"
+
+# Check if a command exists before running it
+which gcc 2>/dev/null && echo "gcc is installed" || echo "gcc not found"
+which nonexistent_cmd 2>/dev/null && echo "found" || echo "nonexistent_cmd not found"
+
+# Chain of fallbacks
+false || false || false || echo "all three failed, running fallback"
+
+# Guard pattern: prerequisite check
+test -d /tmp && echo "/tmp exists, safe to proceed"
+test -f /etc/os-release && echo "os-release found" && head -1 /etc/os-release

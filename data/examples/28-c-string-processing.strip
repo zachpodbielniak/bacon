@@ -1,0 +1,55 @@
+#!/usr/bin/env bacon
+# 28-c-string-processing.strip — C string manipulation with GLib
+#
+# GString, gchar*, and GLib string utilities — all from C regions
+# that persist variables across lines.
+
+echo "=== GString builder ==="
+GString *html = g_string_new(NULL);
+g_string_append(html, "<html>\n");
+g_string_append(html, "  <body>\n");
+g_string_printf(html, "%s    <h1>%s</h1>\n", html->str, "Hello from bacon!");
+g_string_append(html, "  </body>\n");
+g_string_append(html, "</html>");
+g_print("%s\n", html->str);
+g_string_free(html, TRUE);
+
+echo ""
+echo "=== String splitting ==="
+gchar **parts = g_strsplit("one:two:three:four:five", ":", -1);
+int i;
+for (i = 0; parts[i] != NULL; i++)
+    g_print("  [%d] %s\n", i, parts[i]);
+g_print("  Count: %d\n", (int)g_strv_length(parts));
+g_strfreev(parts);
+
+echo ""
+echo "=== String joining ==="
+const gchar *words[] = { "bacon", "is", "a", "shell", NULL };
+gchar *sentence = g_strjoinv(" ", (gchar **)words);
+g_print("  Joined: %s\n", sentence);
+
+gchar *upper = g_ascii_strup(sentence, -1);
+g_print("  Upper:  %s\n", upper);
+g_free(upper);
+g_free(sentence);
+
+echo ""
+echo "=== Search and replace ==="
+GRegex *re = g_regex_new("\\b[A-Z]\\w+", 0, 0, NULL);
+gchar *text = "Hello World from Bacon Shell";
+gchar *result = g_regex_replace(re, text, -1, 0, "[\\0]", 0, NULL);
+g_print("  Original: %s\n", text);
+g_print("  Bracketed capitals: %s\n", result);
+g_free(result);
+g_regex_unref(re);
+
+echo ""
+echo "=== Format strings ==="
+gchar *formatted = g_strdup_printf("%-12s %6.2f %s", "bacon", 99.9, "points");
+g_print("  %s\n", formatted);
+g_free(formatted);
+
+gchar *path = g_build_filename(g_get_home_dir(), ".config", "bacon", "config.yaml", NULL);
+g_print("  Config: %s\n", path);
+g_free(path);

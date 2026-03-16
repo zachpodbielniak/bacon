@@ -1,0 +1,20 @@
+#!/usr/bin/env bacon
+# 11-file-operations.strip — GLib file utilities
+#
+# GLib provides portable file I/O functions.
+
+# Check if files exist
+g_print("/etc/hostname exists: %s\n", g_file_test("/etc/hostname", G_FILE_TEST_EXISTS) ? "yes" : "no")
+g_print("/etc/shadow readable: %s\n", g_file_test("/etc/shadow", G_FILE_TEST_EXISTS) ? "yes" : "no")
+g_print("/tmp is a directory: %s\n", g_file_test("/tmp", G_FILE_TEST_IS_DIR) ? "yes" : "no")
+
+# Path manipulation
+g_print("\nbasename of '/usr/bin/bacon': %s\n", g_path_get_basename("/usr/bin/bacon"))
+g_print("dirname of '/usr/bin/bacon': %s\n", g_path_get_dirname("/usr/bin/bacon"))
+g_print("build path: %s\n", g_build_filename(g_get_home_dir(), ".config", "bacon", NULL))
+
+# User info
+g_print("\nhome dir: %s\n", g_get_home_dir())
+g_print("user name: %s\n", g_get_user_name())
+g_print("real name: %s\n", g_get_real_name())
+g_print("tmp dir: %s\n", g_get_tmp_dir())

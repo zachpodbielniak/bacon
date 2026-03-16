@@ -1,0 +1,76 @@
+#!/usr/bin/env bacon
+# 33-c-callbacks.strip — Function pointers and GLib callbacks
+#
+# Demonstrates C function pointers, qsort, GList foreach,
+# and GHashTable iteration.
+
+echo "=== Function pointers ==="
+typedef int (*MathOp)(int, int);
+
+int add(int a, int b) { return a + b; }
+int sub(int a, int b) { return a - b; }
+int mul(int a, int b) { return a * b; }
+
+void apply(const gchar *label, MathOp op, int a, int b) {
+    g_print("  %s(%d, %d) = %d\n", label, a, b, op(a, b));
+}
+
+apply("add", add, 10, 3);
+apply("sub", sub, 10, 3);
+apply("mul", mul, 10, 3);
+
+echo ""
+echo "=== qsort with callback ==="
+int cmp_desc(const void *a, const void *b) {
+    return *(const int *)b - *(const int *)a;
+}
+
+int nums[] = { 5, 2, 8, 1, 9, 3, 7 };
+int count = sizeof(nums) / sizeof(nums[0]);
+
+g_print("  Before: ");
+int i;
+for (i = 0; i < count; i++)
+    g_print("%d ", nums[i]);
+g_print("\n");
+
+qsort(nums, count, sizeof(int), cmp_desc);
+
+g_print("  After:  ");
+for (i = 0; i < count; i++)
+    g_print("%d ", nums[i]);
+g_print("\n");
+
+echo ""
+echo "=== GList foreach ==="
+void print_upper(gpointer data, gpointer user_data) {
+    gchar *up = g_ascii_strup((const gchar *)data, -1);
+    g_print("  %s\n", up);
+    g_free(up);
+}
+
+GList *fruits = NULL;
+fruits = g_list_append(fruits, "apple");
+fruits = g_list_append(fruits, "banana");
+fruits = g_list_append(fruits, "cherry");
+g_list_foreach(fruits, print_upper, NULL);
+g_list_free(fruits);
+
+echo ""
+echo "=== GHashTable foreach ==="
+void print_entry(gpointer key, gpointer value, gpointer user_data) {
+    int *sum = (int *)user_data;
+    int val = GPOINTER_TO_INT(value);
+    *sum += val;
+    g_print("  %s: %d\n", (const gchar *)key, val);
+}
+
+GHashTable *scores = g_hash_table_new(g_str_hash, g_str_equal);
+g_hash_table_insert(scores, "Alice", GINT_TO_POINTER(95));
+g_hash_table_insert(scores, "Bob", GINT_TO_POINTER(87));
+g_hash_table_insert(scores, "Carol", GINT_TO_POINTER(92));
+
+int total = 0;
+g_hash_table_foreach(scores, print_entry, &total);
+g_print("  Average: %d\n", total / (int)g_hash_table_size(scores));
+g_hash_table_destroy(scores);

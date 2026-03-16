@@ -242,6 +242,45 @@ void bacon_shell_set_last_exit_code (BaconShell *self,
  */
 void bacon_shell_quit (BaconShell *self);
 
+/**
+ * bacon_shell_execute_c_block:
+ * @self: a #BaconShell
+ * @code: C source code (body of main, without outer braces)
+ *
+ * Compiles and executes a multi-line C block.  The @code is wrapped
+ * in a main() function with standard headers (GLib, stdio, etc.).
+ *
+ * Returns: the exit code of the compiled program
+ */
+gint bacon_shell_execute_c_block (BaconShell   *self,
+                                    const gchar *code);
+
+/**
+ * bacon_shell_execute_lines:
+ * @self: a #BaconShell
+ * @lines: %NULL-terminated array of lines
+ *
+ * Executes an array of lines, handling multi-line C block
+ * accumulation ({ ... }).  Use this instead of calling
+ * bacon_shell_execute_line() in a loop when the input may
+ * contain C blocks.
+ */
+void bacon_shell_execute_lines (BaconShell  *self,
+                                  gchar     **lines);
+
+/**
+ * bacon_shell_generate_c_source:
+ * @code: C source code (may contain file-scope and main-body items)
+ *
+ * Partitions @code into file-scope definitions and main-body
+ * statements and returns the complete, compilable C source that
+ * bacon would generate.  This is the `--generate-c` inspection
+ * path — it shows what gcc would receive without compiling.
+ *
+ * Returns: (transfer full): the generated C source.  Free with g_free().
+ */
+gchar *bacon_shell_generate_c_source (const gchar *code);
+
 G_END_DECLS
 
 #endif /* BACON_SHELL_H */

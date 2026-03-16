@@ -1,0 +1,31 @@
+#!/usr/bin/env bacon
+# 15-shell-builtins.strip — Built-in command showcase
+#
+# Demonstrate bacon's builtin commands.
+
+# type — identify what a command is
+echo "--- Command types ---"
+type echo
+type cd
+type ls
+type alias
+
+# export — set environment variables
+echo ""
+echo "--- Environment ---"
+export BACON_DEMO=1
+export BACON_MSG="hello from bacon"
+env | grep BACON_
+
+# set — shell options
+echo ""
+echo "--- Shell options ---"
+set -x
+echo "xtrace is on — you can see this being executed"
+set +x
+echo "xtrace is off again"
+
+# history — show recent commands
+echo ""
+echo "--- History (last 5) ---"
+history | tail -5

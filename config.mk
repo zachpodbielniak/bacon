@@ -1,5 +1,5 @@
 # config.mk - BACON Configuration
-# Bourne-Ascended C Object Native - A GLib/GObject-native login shell
+# Bourne-Ascended C Orchestration in a Nutshell - A GLib/GObject-native login shell
 #
 # Copyright (C) 2026
 # SPDX-License-Identifier: AGPL-3.0-or-later

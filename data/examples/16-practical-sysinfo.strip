@@ -1,0 +1,34 @@
+#!/usr/bin/env bacon
+# 16-practical-sysinfo.strip — System information dashboard
+#
+# A practical script mixing C and shell to display system info.
+
+echo "=============================="
+echo "  System Information (bacon)"
+echo "=============================="
+
+echo ""
+echo "--- User ---"
+g_print("User: %s (%s)\n", g_get_user_name(), g_get_real_name())
+g_print("Home: %s\n", g_get_home_dir())
+echo "Shell: $SHELL"
+
+echo ""
+echo "--- System ---"
+echo "Hostname: $(hostname)"
+echo "Kernel: $(uname -sr)"
+echo "Arch: $(uname -m)"
+g_print("GLib: %d.%d.%d\n", GLIB_MAJOR_VERSION, GLIB_MINOR_VERSION, GLIB_MICRO_VERSION)
+
+echo ""
+echo "--- Resources ---"
+echo "Uptime:$(uptime -p 2>/dev/null || uptime)"
+echo "Load: $(cat /proc/loadavg 2>/dev/null | cut -d' ' -f1-3)"
+free -h 2>/dev/null | grep Mem || echo "(free not available)"
+
+echo ""
+echo "--- Disk ---"
+df -h / 2>/dev/null | tail -1
+
+echo ""
+g_print("Pointer size: %lu-bit\n", (unsigned long)sizeof(void *) * 8)

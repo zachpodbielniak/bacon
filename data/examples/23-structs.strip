@@ -1,0 +1,51 @@
+#!/usr/bin/env bacon
+# 23-structs.strip — C structs in bacon
+#
+# Define and use structs inside C blocks.
+
+echo "--- Simple struct ---"
+{
+    typedef struct {
+        const gchar *name;
+        const gchar *lang;
+        int year;
+    } Shell;
+
+    Shell shells[] = {
+        { "sh",     "C",       1971 },
+        { "bash",   "C",       1989 },
+        { "zsh",    "C",       1990 },
+        { "fish",   "C++",     2005 },
+        { "bacon",  "C/GLib",  2026 },
+    };
+
+    int i;
+    g_print("  %-8s %-8s %s\n", "Name", "Lang", "Year");
+    g_print("  %-8s %-8s %s\n", "----", "----", "----");
+    for (i = 0; i < 5; i++)
+        g_print("  %-8s %-8s %d\n",
+                shells[i].name, shells[i].lang, shells[i].year);
+}
+
+echo ""
+echo "--- Nested struct ---"
+{
+    typedef struct {
+        double x;
+        double y;
+    } Point;
+
+    typedef struct {
+        Point center;
+        double radius;
+    } Circle;
+
+    Circle c = { { 3.0, 4.0 }, 5.0 };
+    double area = G_PI * c.radius * c.radius;
+
+    g_print("  Circle at (%.1f, %.1f) r=%.1f\n",
+            c.center.x, c.center.y, c.radius);
+    g_print("  Area: %.2f\n", area);
+    g_print("  Distance from origin: %.2f\n",
+            sqrt(c.center.x * c.center.x + c.center.y * c.center.y));
+}
