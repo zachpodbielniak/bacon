@@ -1541,6 +1541,9 @@ compile_c_region(const gchar *code)
     return result;
 }
 
+/* Forward declaration — looks_like_c is defined after this function */
+static gboolean looks_like_c(const gchar *text);
+
 /**
  * bacon_shell_generate_c_source:
  * @code: C source code (may contain file-scope and main-body items)
@@ -1551,18 +1554,152 @@ compile_c_region(const gchar *code)
  * Returns: (transfer full): the generated C source.  Free with g_free().
  */
 gchar *
-bacon_shell_generate_c_source(const gchar *code)
+bacon_shell_generate_c_source(const gchar *script)
 {
+    gchar **lines;
+    gchar **p;
+    GString *c_accum;
     GString *file_scope;
     GString *main_body;
+    int brace_depth;
     gchar *source;
 
-    g_return_val_if_fail(code != NULL, NULL);
+    g_return_val_if_fail(script != NULL, NULL);
 
+    lines = g_strsplit(script, "\n", -1);
+    c_accum = NULL;
+    brace_depth = 0;
     file_scope = g_string_new(NULL);
     main_body = g_string_new(NULL);
 
-    partition_c_code(code, file_scope, main_body);
+    for (p = lines; *p != NULL; p++) {
+        gchar *line;
+
+        line = g_strstrip(*p);
+
+        /* Inside braces — always accumulate as C */
+        if (brace_depth > 0) {
+            if (c_accum == NULL)
+                c_accum = g_string_new(NULL);
+            g_string_append(c_accum, line);
+            g_string_append_c(c_accum, '\n');
+            count_braces(line, &brace_depth);
+            continue;
+        }
+
+        /* C line continuation (prev line ended with , or () */
+        if (c_accum != NULL && c_accum->len > 1) {
+            gsize i = c_accum->len - 1;
+
+            while (i > 0 && (c_accum->str[i] == '\n' ||
+                             c_accum->str[i] == ' ' ||
+                             c_accum->str[i] == '\t'))
+                i--;
+            if (c_accum->str[i] == ',' || c_accum->str[i] == '(' ||
+                c_accum->str[i] == '\\')
+            {
+                g_string_append(c_accum, line);
+                g_string_append_c(c_accum, '\n');
+                count_braces(line, &brace_depth);
+                continue;
+            }
+        }
+
+        /* Blank lines */
+        if (line[0] == '\0')
+            continue;
+
+        /* Comments vs preprocessor */
+        if (line[0] == '#') {
+            const gchar *after = line + 1;
+
+            while (*after == ' ' || *after == '\t')
+                after++;
+            if (strncmp(after, "include", 7) == 0 ||
+                strncmp(after, "define", 6) == 0 ||
+                strncmp(after, "ifdef", 5) == 0 ||
+                strncmp(after, "ifndef", 6) == 0 ||
+                strncmp(after, "if", 2) == 0 ||
+                strncmp(after, "else", 4) == 0 ||
+                strncmp(after, "elif", 4) == 0 ||
+                strncmp(after, "endif", 5) == 0 ||
+                strncmp(after, "pragma", 6) == 0 ||
+                strncmp(after, "undef", 5) == 0)
+            {
+                if (c_accum == NULL)
+                    c_accum = g_string_new(NULL);
+                g_string_append(c_accum, line);
+                g_string_append_c(c_accum, '\n');
+            }
+            continue;
+        }
+
+        /* C expression with shell pipe: flush C, emit both parts */
+        {
+            gchar *c_expr = NULL;
+            gchar *rest = NULL;
+
+            if (is_c_expression(line, &c_expr, &rest)) {
+                if (rest != NULL && rest[0] != '\0') {
+                    /* Flush accumulated C first */
+                    if (c_accum != NULL) {
+                        partition_c_code(c_accum->str, file_scope,
+                                         main_body);
+                        g_string_free(c_accum, TRUE);
+                        c_accum = NULL;
+                        brace_depth = 0;
+                    }
+                    /* Emit C expression + shell pipe as comment */
+                    g_string_append_printf(main_body,
+                        "    %s; /* | %s */\n", c_expr, rest);
+                    g_free(c_expr);
+                    g_free(rest);
+                    continue;
+                }
+                g_free(c_expr);
+                g_free(rest);
+            }
+        }
+
+        /* C line — accumulate */
+        if (looks_like_c(line)) {
+            if (c_accum == NULL)
+                c_accum = g_string_new(NULL);
+            g_string_append(c_accum, line);
+            g_string_append_c(c_accum, '\n');
+            count_braces(line, &brace_depth);
+            continue;
+        }
+
+        /* Shell line — flush C, emit system() call */
+        if (c_accum != NULL) {
+            partition_c_code(c_accum->str, file_scope, main_body);
+            g_string_free(c_accum, TRUE);
+            c_accum = NULL;
+            brace_depth = 0;
+        }
+
+        /* Escape quotes in shell line for system() */
+        {
+            GString *escaped = g_string_new(NULL);
+            const gchar *s;
+
+            for (s = line; *s != '\0'; s++) {
+                if (*s == '"' || *s == '\\')
+                    g_string_append_c(escaped, '\\');
+                g_string_append_c(escaped, *s);
+            }
+            g_string_append_printf(main_body,
+                "    system(\"%s\");\n", escaped->str);
+            g_string_free(escaped, TRUE);
+        }
+    }
+
+    /* Flush remaining C */
+    if (c_accum != NULL) {
+        partition_c_code(c_accum->str, file_scope, main_body);
+        g_string_free(c_accum, TRUE);
+    }
 
     source = g_strdup_printf(
         BACON_C_HEADERS
@@ -1578,6 +1715,7 @@ bacon_shell_generate_c_source(const gchar *code)
 
     g_string_free(file_scope, TRUE);
     g_string_free(main_body, TRUE);
+    g_strfreev(lines);
 
     return source;
 }
