@@ -16,6 +16,7 @@
 #include "bacon-pipeline-stage.h"
 #include "bacon-io-context.h"
 #include "bacon-glob.h"
+#include "bacon-tab-complete.h"
 #include "../interfaces/bacon-executable.h"
 #include "../commands/bacon-command.h"
 #include "../executables/bacon-external-command.h"
@@ -502,6 +503,21 @@ bacon_shell_foreach_alias(BaconShell *self,
     priv = bacon_shell_get_instance_private(self);
 
     g_hash_table_foreach(priv->aliases, func, user_data);
+}
+
+void
+bacon_shell_foreach_builtin(BaconShell *self,
+                             GHFunc      func,
+                             gpointer    user_data)
+{
+    BaconShellPrivate *priv;
+
+    g_return_if_fail(BACON_IS_SHELL(self));
+    g_return_if_fail(func != NULL);
+
+    priv = bacon_shell_get_instance_private(self);
+
+    g_hash_table_foreach(priv->builtins, func, user_data);
 }
 
 /* ---- Builtin management ---- */
@@ -2123,6 +2139,7 @@ bacon_shell_run(BaconShell *self)
 
     /* Use readline for interactive input */
     rl_initialize();
+    bacon_tab_complete_init(self);
 
     while (priv->running) {
         const gchar *prompt_fmt;

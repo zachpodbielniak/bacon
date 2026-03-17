@@ -1,0 +1,772 @@
+/*
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+/* bacon-tab-complete.c - Readline tab completion engine */
+
+#define BACON_COMPILATION
+#include "bacon-tab-complete.h"
+#include "bacon-shell.h"
+#include "bacon-environment.h"
+#include "bacon-c-detect.h"
+#include "../module/bacon-module-manager.h"
+#include "../boxed/bacon-completion.h"
+
+#include <stdio.h>
+#include <readline/readline.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <dirent.h>
+
+/* ---- Static shell reference for readline callbacks ---- */
+
+static BaconShell *_complete_shell = NULL;
+
+/* ---- Shell keyword lists ---- */
+
+static const gchar *bash_keywords[] = {
+    "if", "then", "elif", "else", "fi",
+    "for", "in", "do", "done",
+    "while", "until",
+    "case", "esac",
+    "function", "select",
+    "time", "coproc",
+    NULL
+};
+
+/* ---- GLib common function prefixes (for C context) ---- */
+
+static const gchar *glib_func_prefixes[] = {
+    "g_print", "g_printerr", "g_warning", "g_error", "g_message",
+    "g_debug", "g_info", "g_critical",
+    "g_malloc", "g_malloc0", "g_realloc", "g_free",
+    "g_new", "g_new0", "g_renew",
+    "g_strdup", "g_strdup_printf", "g_strndup",
+    "g_strconcat", "g_strjoin", "g_strstrip",
+    "g_strsplit", "g_strfreev", "g_strjoinv",
+    "g_string_new", "g_string_append", "g_string_free",
+    "g_list_append", "g_list_prepend", "g_list_remove",
+    "g_list_free", "g_list_length", "g_list_nth",
+    "g_slist_append", "g_slist_prepend", "g_slist_free",
+    "g_hash_table_new", "g_hash_table_insert", "g_hash_table_lookup",
+    "g_hash_table_remove", "g_hash_table_destroy",
+    "g_ptr_array_new", "g_ptr_array_add", "g_ptr_array_free",
+    "g_array_new", "g_array_append_val", "g_array_free",
+    "g_file_get_contents", "g_file_set_contents",
+    "g_spawn_async", "g_spawn_sync",
+    "g_object_new", "g_object_unref", "g_object_ref",
+    "g_signal_connect", "g_signal_emit",
+    "g_main_loop_new", "g_main_loop_run", "g_main_loop_quit",
+    "g_idle_add", "g_timeout_add",
+    "g_return_if_fail", "g_return_val_if_fail",
+    "g_assert", "g_assert_not_reached",
+    "g_autoptr", "g_steal_pointer", "g_clear_pointer",
+    "g_variant_new", "g_variant_get", "g_variant_unref",
+    "g_key_file_new", "g_key_file_load_from_file",
+    "g_date_time_new_now_utc", "g_date_time_new_now_local",
+    "printf", "fprintf", "sprintf", "snprintf",
+    "strlen", "strcmp", "strncmp", "strcpy", "strncpy",
+    "memcpy", "memset", "memmove",
+    "malloc", "calloc", "realloc", "free",
+    "fopen", "fclose", "fread", "fwrite",
+    NULL
+};
+
+static const gchar *c_keywords[] = {
+    "if", "else", "for", "while", "do", "switch",
+    "case", "default", "break", "continue", "return",
+    "goto", "sizeof", "typeof",
+    NULL
+};
+
+/* ---- Helper: extract the current word being completed ---- */
+
+/**
+ * extract_word:
+ * @line: the full input line
+ * @cursor_pos: byte offset of cursor
+ * @word_start: (out): byte offset where the word begins
+ *
+ * Returns: (transfer full): the partial word at cursor, or empty string.
+ */
+static gchar *
+extract_word(const gchar *line,
+             guint        cursor_pos,
+             guint       *word_start)
+{
+    guint start;
+
+    if (cursor_pos == 0 || line[0] == '\0') {
+        *word_start = 0;
+        return g_strdup("");
+    }
+
+    /* Walk backward from cursor to find word start */
+    start = cursor_pos;
+    while (start > 0) {
+        guchar c;
+
+        c = (guchar)line[start - 1];
+        if (c == ' ' || c == '\t' || c == '|' ||
+            c == ';' || c == '&' || c == '(' ||
+            c == ')' || c == '<' || c == '>' ||
+            c == '`' || c == '\n')
+            break;
+        start--;
+    }
+
+    *word_start = start;
+    return g_strndup(line + start, cursor_pos - start);
+}
+
+/* ---- Context detection ---- */
+
+/**
+ * is_at_command_position:
+ * @line: input line
+ * @word_start: byte offset where current word begins
+ *
+ * Returns %TRUE if the word at @word_start is in command position
+ * (first word, or first word after |, ;, &&, ||, (, or `).
+ */
+static gboolean
+is_at_command_position(const gchar *line,
+                       guint        word_start)
+{
+    gint i;
+
+    /* Skip whitespace backward from word_start */
+    i = (gint)word_start - 1;
+    while (i >= 0 && (line[i] == ' ' || line[i] == '\t'))
+        i--;
+
+    /* At start of line -> command position */
+    if (i < 0)
+        return TRUE;
+
+    /* After operator -> command position */
+    if (line[i] == '|' || line[i] == ';' || line[i] == '(' ||
+        line[i] == '`' || line[i] == '\n')
+        return TRUE;
+
+    /* After && or || */
+    if (i >= 1 && ((line[i] == '&' && line[i - 1] == '&') ||
+                   (line[i] == '|' && line[i - 1] == '|')))
+        return TRUE;
+
+    return FALSE;
+}
+
+BaconCompleteContext
+bacon_tab_complete_detect_context(const gchar *line,
+                                  guint        cursor_pos,
+                                  guint       *word_start)
+{
+    gchar *word;
+    BaconCompleteContext ctx;
+
+    g_return_val_if_fail(line != NULL, BACON_COMPLETE_COMMAND);
+
+    word = extract_word(line, cursor_pos, word_start);
+
+    /* $VAR completion */
+    if (word[0] == '$') {
+        ctx = BACON_COMPLETE_VARIABLE;
+        g_free(word);
+        return ctx;
+    }
+
+    /* Check if the whole line so far looks like C code */
+    if (cursor_pos > 0) {
+        gchar *prefix;
+
+        prefix = g_strndup(line, *word_start);
+        if (prefix[0] != '\0') {
+            gchar *stripped;
+
+            stripped = g_strstrip(g_strdup(prefix));
+            if (stripped[0] != '\0' && bacon_c_detect_looks_like_c(stripped)) {
+                g_free(stripped);
+                g_free(prefix);
+                g_free(word);
+                return BACON_COMPLETE_C_FUNC;
+            }
+            g_free(stripped);
+        }
+        g_free(prefix);
+    }
+
+    /* Check if this word looks like a C type start */
+    if (bacon_c_detect_is_type_start(word)) {
+        ctx = BACON_COMPLETE_C_TYPE;
+        g_free(word);
+        return ctx;
+    }
+
+    /* Partial GObject type pattern (G + uppercase) — for mid-word completion
+     * bacon_c_detect_is_type_start requires a trailing delimiter, but during
+     * tab completion the user is still typing. */
+    if (word[0] == 'G' && word[1] != '\0' && g_ascii_isupper(word[1])) {
+        ctx = BACON_COMPLETE_C_TYPE;
+        g_free(word);
+        return ctx;
+    }
+
+    /* Command position? */
+    if (is_at_command_position(line, *word_start)) {
+        ctx = BACON_COMPLETE_COMMAND;
+        g_free(word);
+        return ctx;
+    }
+
+    /* Default: argument (file/directory) completion */
+    ctx = BACON_COMPLETE_ARGUMENT;
+    g_free(word);
+    return ctx;
+}
+
+/* ---- Completion generators ---- */
+
+static void
+add_if_prefix(GPtrArray   *results,
+              const gchar *candidate,
+              const gchar *prefix,
+              gsize        prefix_len)
+{
+    if (prefix_len == 0 ||
+        strncmp(candidate, prefix, prefix_len) == 0)
+    {
+        /* Deduplicate */
+        guint i;
+
+        for (i = 0; i < results->len; i++) {
+            if (g_strcmp0(g_ptr_array_index(results, i), candidate) == 0)
+                return;
+        }
+        g_ptr_array_add(results, g_strdup(candidate));
+    }
+}
+
+/* Collect alias names */
+static void
+collect_alias_cb(gpointer key,
+                 gpointer value G_GNUC_UNUSED,
+                 gpointer user_data)
+{
+    GPtrArray **args;
+    const gchar *prefix;
+    gsize prefix_len;
+
+    args = (GPtrArray **)user_data;
+    prefix = (const gchar *)args[1];
+    prefix_len = GPOINTER_TO_SIZE(args[2]);
+
+    add_if_prefix(args[0], (const gchar *)key, prefix, prefix_len);
+}
+
+/* Collect builtin names */
+static void
+collect_builtin_cb(gpointer key,
+                   gpointer value G_GNUC_UNUSED,
+                   gpointer user_data)
+{
+    GPtrArray **args;
+    const gchar *prefix;
+    gsize prefix_len;
+
+    args = (GPtrArray **)user_data;
+    prefix = (const gchar *)args[1];
+    prefix_len = GPOINTER_TO_SIZE(args[2]);
+
+    add_if_prefix(args[0], (const gchar *)key, prefix, prefix_len);
+}
+
+/**
+ * complete_commands:
+ *
+ * Generates command completions: builtins, aliases, shell keywords,
+ * and PATH executables.
+ */
+static void
+complete_commands(GPtrArray  *results,
+                  const gchar *prefix,
+                  BaconShell  *shell)
+{
+    gsize prefix_len;
+    guint i;
+
+    prefix_len = strlen(prefix);
+
+    /* Builtins */
+    {
+        GPtrArray *args[3];
+
+        args[0] = results;
+        args[1] = (GPtrArray *)prefix;
+        args[2] = GSIZE_TO_POINTER(prefix_len);
+
+        bacon_shell_foreach_builtin(shell, collect_builtin_cb, args);
+    }
+
+    /* Aliases */
+    {
+        GPtrArray *args[3];
+
+        args[0] = results;
+        args[1] = (GPtrArray *)prefix;
+        args[2] = GSIZE_TO_POINTER(prefix_len);
+
+        bacon_shell_foreach_alias(shell, collect_alias_cb, args);
+    }
+
+    /* Shell keywords */
+    for (i = 0; bash_keywords[i] != NULL; i++)
+        add_if_prefix(results, bash_keywords[i], prefix, prefix_len);
+
+    /* PATH executables */
+    {
+        BaconEnvironment *env;
+        const gchar *path_val;
+
+        env = bacon_shell_get_environment(shell);
+        path_val = bacon_environment_get(env, "PATH");
+
+        if (path_val != NULL) {
+            gchar **dirs;
+            gchar **d;
+
+            dirs = g_strsplit(path_val, ":", -1);
+
+            for (d = dirs; *d != NULL; d++) {
+                DIR *dir;
+
+                if ((*d)[0] == '\0')
+                    continue;
+
+                dir = opendir(*d);
+                if (dir != NULL) {
+                    struct dirent *ent;
+
+                    while ((ent = readdir(dir)) != NULL) {
+                        if (ent->d_name[0] == '.')
+                            continue;
+                        if (prefix_len == 0 ||
+                            strncmp(ent->d_name, prefix, prefix_len) == 0)
+                        {
+                            /* Check executable bit */
+                            gchar *full_path;
+                            struct stat st;
+
+                            full_path = g_build_filename(*d, ent->d_name, NULL);
+                            if (stat(full_path, &st) == 0 &&
+                                S_ISREG(st.st_mode) &&
+                                (st.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)))
+                            {
+                                add_if_prefix(results, ent->d_name,
+                                              prefix, prefix_len);
+                            }
+                            g_free(full_path);
+                        }
+                    }
+                    closedir(dir);
+                }
+            }
+
+            g_strfreev(dirs);
+        }
+    }
+
+    /* C type keywords — also valid as "commands" in bacon's hybrid mode */
+    for (i = 0; bacon_c_type_keywords[i] != NULL; i++)
+        add_if_prefix(results, bacon_c_type_keywords[i], prefix, prefix_len);
+}
+
+/**
+ * complete_variables:
+ *
+ * Generates variable name completions for $prefix.
+ */
+static void
+complete_variables(GPtrArray  *results,
+                   const gchar *prefix,
+                   BaconShell  *shell)
+{
+    BaconEnvironment *env;
+    gchar **all_vars;
+    gchar **v;
+    const gchar *var_prefix;
+    gsize var_prefix_len;
+
+    env = bacon_shell_get_environment(shell);
+    all_vars = bacon_environment_to_strv(env);
+
+    /* prefix is "$FOO" — skip the $ for matching */
+    var_prefix = prefix + 1;
+    var_prefix_len = strlen(var_prefix);
+
+    for (v = all_vars; v != NULL && *v != NULL; v++) {
+        gchar *eq;
+        gchar *name;
+
+        eq = strchr(*v, '=');
+        if (eq == NULL)
+            continue;
+
+        name = g_strndup(*v, (gsize)(eq - *v));
+
+        if (var_prefix_len == 0 ||
+            strncmp(name, var_prefix, var_prefix_len) == 0)
+        {
+            gchar *completion;
+
+            /* Return $NAME so it replaces the whole word */
+            completion = g_strdup_printf("$%s", name);
+            add_if_prefix(results, completion, prefix, strlen(prefix));
+            g_free(completion);
+        }
+
+        g_free(name);
+    }
+
+    g_strfreev(all_vars);
+
+    /* Special variables */
+    {
+        static const gchar *specials[] = {
+            "$?", "$!", "$$", "$#", "$@", "$*", "$0", NULL
+        };
+        guint i;
+
+        for (i = 0; specials[i] != NULL; i++)
+            add_if_prefix(results, specials[i], prefix, strlen(prefix));
+    }
+}
+
+/**
+ * complete_files:
+ *
+ * Generates file and directory completions for the given prefix.
+ * Handles tilde expansion and relative/absolute paths.
+ */
+static void
+complete_files(GPtrArray   *results,
+               const gchar *prefix)
+{
+    gchar *dir_part;
+    gchar *file_part;
+    gchar *expanded_dir;
+    const gchar *slash;
+    DIR *dir;
+    gsize file_part_len;
+
+    /* Split into directory and file parts */
+    slash = strrchr(prefix, '/');
+    if (slash != NULL) {
+        dir_part = g_strndup(prefix, (gsize)(slash - prefix) + 1);
+        file_part = g_strdup(slash + 1);
+    } else {
+        dir_part = g_strdup(".");
+        file_part = g_strdup(prefix);
+    }
+
+    /* Expand tilde in dir_part */
+    if (dir_part[0] == '~') {
+        const gchar *home;
+
+        home = g_get_home_dir();
+        if (home != NULL) {
+            if (dir_part[1] == '\0' || dir_part[1] == '/') {
+                expanded_dir = g_strconcat(home, dir_part + 1, NULL);
+            } else {
+                expanded_dir = g_strdup(dir_part);
+            }
+        } else {
+            expanded_dir = g_strdup(dir_part);
+        }
+    } else {
+        expanded_dir = g_strdup(dir_part);
+    }
+
+    file_part_len = strlen(file_part);
+
+    dir = opendir(expanded_dir);
+    if (dir != NULL) {
+        struct dirent *ent;
+
+        while ((ent = readdir(dir)) != NULL) {
+            struct stat st;
+            gchar *full;
+            gchar *completion;
+
+            /* Skip . and .. unless user typed a dot */
+            if (ent->d_name[0] == '.' && file_part[0] != '.')
+                continue;
+
+            if (file_part_len > 0 &&
+                strncmp(ent->d_name, file_part, file_part_len) != 0)
+                continue;
+
+            full = g_build_filename(expanded_dir, ent->d_name, NULL);
+
+            if (slash != NULL) {
+                completion = g_strconcat(dir_part, ent->d_name, NULL);
+            } else {
+                completion = g_strdup(ent->d_name);
+            }
+
+            /* Append / for directories */
+            if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
+                gchar *with_slash;
+
+                with_slash = g_strconcat(completion, "/", NULL);
+                g_ptr_array_add(results, with_slash);
+                g_free(completion);
+            } else {
+                g_ptr_array_add(results, completion);
+            }
+
+            g_free(full);
+        }
+
+        closedir(dir);
+    }
+
+    g_free(dir_part);
+    g_free(file_part);
+    g_free(expanded_dir);
+}
+
+/**
+ * complete_c_types:
+ *
+ * Generates C type keyword completions.
+ */
+static void
+complete_c_types(GPtrArray   *results,
+                 const gchar *prefix)
+{
+    gsize prefix_len;
+    guint i;
+
+    prefix_len = strlen(prefix);
+
+    for (i = 0; bacon_c_type_keywords[i] != NULL; i++)
+        add_if_prefix(results, bacon_c_type_keywords[i], prefix, prefix_len);
+
+    /* GObject type patterns */
+    {
+        static const gchar *gobject_types[] = {
+            "GList", "GSList", "GHashTable", "GPtrArray", "GArray",
+            "GByteArray", "GString", "GDateTime", "GError", "GVariant",
+            "GMainLoop", "GMainContext", "GSource", "GIOChannel",
+            "GObject", "GType", "GValue", "GClosure",
+            "GInputStream", "GOutputStream", "GFile", "GCancellable",
+            "GAsyncResult", "GTask", "GKeyFile", "GRegex", "GBytes",
+            NULL
+        };
+
+        for (i = 0; gobject_types[i] != NULL; i++)
+            add_if_prefix(results, gobject_types[i], prefix, prefix_len);
+    }
+}
+
+/**
+ * complete_c_funcs:
+ *
+ * Generates C function and keyword completions.
+ */
+static void
+complete_c_funcs(GPtrArray   *results,
+                 const gchar *prefix)
+{
+    gsize prefix_len;
+    guint i;
+
+    prefix_len = strlen(prefix);
+
+    for (i = 0; glib_func_prefixes[i] != NULL; i++)
+        add_if_prefix(results, glib_func_prefixes[i], prefix, prefix_len);
+
+    for (i = 0; c_keywords[i] != NULL; i++)
+        add_if_prefix(results, c_keywords[i], prefix, prefix_len);
+
+    /* Also complete C types in function context */
+    complete_c_types(results, prefix);
+}
+
+/* ---- Public API: generate completions ---- */
+
+static gint
+str_compare(gconstpointer a,
+            gconstpointer b)
+{
+    return g_strcmp0(*(const gchar **)a, *(const gchar **)b);
+}
+
+GPtrArray *
+bacon_tab_complete_generate(const gchar *line,
+                            guint        cursor_pos,
+                            BaconShell  *shell)
+{
+    GPtrArray *results;
+    BaconCompleteContext ctx;
+    guint word_start;
+    gchar *prefix;
+    BaconModuleManager *mm;
+
+    g_return_val_if_fail(line != NULL, NULL);
+    g_return_val_if_fail(BACON_IS_SHELL(shell), NULL);
+
+    results = g_ptr_array_new_with_free_func(g_free);
+
+    ctx = bacon_tab_complete_detect_context(line, cursor_pos, &word_start);
+    prefix = g_strndup(line + word_start, cursor_pos - word_start);
+
+    switch (ctx) {
+    case BACON_COMPLETE_COMMAND:
+        complete_commands(results, prefix, shell);
+        /* Also complete files if prefix contains / or ~ */
+        if (strchr(prefix, '/') != NULL || prefix[0] == '~' ||
+            prefix[0] == '.')
+        {
+            complete_files(results, prefix);
+        }
+        break;
+
+    case BACON_COMPLETE_ARGUMENT:
+        complete_files(results, prefix);
+        break;
+
+    case BACON_COMPLETE_VARIABLE:
+        complete_variables(results, prefix, shell);
+        break;
+
+    case BACON_COMPLETE_C_TYPE:
+        complete_c_types(results, prefix);
+        break;
+
+    case BACON_COMPLETE_C_FUNC:
+        complete_c_funcs(results, prefix);
+        /* Also complete files for #include etc. */
+        if (strchr(prefix, '/') != NULL || prefix[0] == '.')
+            complete_files(results, prefix);
+        break;
+    }
+
+    /* Ask modules for additional completions */
+    mm = bacon_shell_get_module_manager(shell);
+    if (mm != NULL) {
+        GPtrArray *module_completions;
+
+        module_completions = bacon_module_manager_dispatch_completion(
+                                mm, line, cursor_pos);
+        if (module_completions != NULL) {
+            guint i;
+
+            for (i = 0; i < module_completions->len; i++) {
+                const gchar *mc;
+
+                mc = g_ptr_array_index(module_completions, i);
+                add_if_prefix(results, mc, prefix, strlen(prefix));
+            }
+            g_ptr_array_unref(module_completions);
+        }
+    }
+
+    g_free(prefix);
+
+    if (results->len == 0) {
+        g_ptr_array_unref(results);
+        return NULL;
+    }
+
+    /* Sort results alphabetically */
+    g_ptr_array_sort(results, str_compare);
+
+    return results;
+}
+
+/* ---- Readline integration ---- */
+
+static gint _gen_index;
+static GPtrArray *_gen_results;
+
+/**
+ * readline_generator:
+ *
+ * Readline generator function called repeatedly with state=0 for
+ * the first call, state!=0 for subsequent calls.
+ */
+static char *
+readline_generator(const char *text,
+                   int         state)
+{
+    (void)text;
+
+    if (state == 0) {
+        /* First call — generate completions */
+        if (_gen_results != NULL) {
+            g_ptr_array_unref(_gen_results);
+            _gen_results = NULL;
+        }
+
+        _gen_index = 0;
+        _gen_results = bacon_tab_complete_generate(
+                           rl_line_buffer,
+                           (guint)rl_point,
+                           _complete_shell);
+    }
+
+    if (_gen_results == NULL ||
+        _gen_index >= (gint)_gen_results->len)
+        return NULL;
+
+    /* Readline takes ownership of the returned string (must be malloc'd) */
+    return strdup(g_ptr_array_index(_gen_results, _gen_index++));
+}
+
+/**
+ * readline_completion:
+ *
+ * rl_attempted_completion_function callback.  Returns an array of
+ * matches or NULL to fall through to default filename completion.
+ */
+static char **
+readline_completion(const char *text,
+                    int         start,
+                    int         end)
+{
+    (void)start;
+    (void)end;
+
+    /* Suppress default filename completion when our generator returns NULL */
+    rl_attempted_completion_over = 1;
+
+    return rl_completion_matches(text, readline_generator);
+}
+
+/* ---- Init ---- */
+
+void
+bacon_tab_complete_init(BaconShell *shell)
+{
+    g_return_if_fail(BACON_IS_SHELL(shell));
+
+    _complete_shell = shell;
+    _gen_results = NULL;
+    _gen_index = 0;
+
+    /* Install readline hooks */
+    rl_attempted_completion_function = readline_completion;
+
+    /*
+     * Set word break characters.  We include shell operators so
+     * readline sees words the same way we do.
+     */
+    rl_completer_word_break_characters =
+        " \t\n|&;()<>\"'`";
+
+    /* Don't append space after completing a directory (we add / ourselves) */
+    rl_completion_suppress_append = 0;
+}

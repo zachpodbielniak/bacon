@@ -78,7 +78,8 @@ LIB_SRCS := \
 	src/boxed/bacon-completion.c \
 	src/boxed/bacon-pipeline-result.c \
 	src/boxed/bacon-bash-result.c \
-	src/core/bacon-c-detect.c
+	src/core/bacon-c-detect.c \
+	src/core/bacon-tab-complete.c
 
 # ── Header files (for GIR scanner and installation) ──────────────────
 

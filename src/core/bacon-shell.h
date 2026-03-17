@@ -130,6 +130,18 @@ void bacon_shell_foreach_alias (BaconShell   *self,
                                   gpointer      user_data);
 
 /**
+ * bacon_shell_foreach_builtin:
+ * @self: a #BaconShell
+ * @func: callback invoked for each builtin (key=name, value=BaconCommand*)
+ * @user_data: data passed to @func
+ *
+ * Iterates over all registered builtin commands.
+ */
+void bacon_shell_foreach_builtin (BaconShell   *self,
+                                    GHFunc        func,
+                                    gpointer      user_data);
+
+/**
  * bacon_shell_source_file:
  * @self: a #BaconShell
  * @path: path to the file to source
