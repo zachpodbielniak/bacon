@@ -626,6 +626,8 @@ bacon_tab_complete_generate(const gchar *line,
     switch (ctx) {
     case BACON_COMPLETE_COMMAND:
         complete_commands(results, prefix, shell);
+        /* Bacon is a hybrid shell — C functions are valid at command position */
+        complete_c_funcs(results, prefix);
         /* Also complete files if prefix contains / or ~ */
         if (strchr(prefix, '/') != NULL || prefix[0] == '~' ||
             prefix[0] == '.')
