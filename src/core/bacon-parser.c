@@ -592,30 +592,117 @@ bacon_parser_expand_variables(BaconParser      *self,
 
 /* ---- Tilde expansion ---- */
 
+/**
+ * expand_tilde_word:
+ * @word: a single word that may start with '~'
+ * @home: the user's home directory
+ *
+ * If @word starts with '~' followed by end-of-string or '/',
+ * replace the '~' with @home.  Otherwise return a copy unchanged.
+ */
+static gchar *
+expand_tilde_word(const gchar *word,
+                  const gchar *home)
+{
+    if (word[0] != '~')
+        return g_strdup(word);
+
+    if (word[1] == '\0')
+        return g_strdup(home);
+
+    if (word[1] == '/')
+        return g_strconcat(home, word + 1, NULL);
+
+    /* ~user form — not implemented yet, pass through */
+    return g_strdup(word);
+}
+
 gchar *
 bacon_parser_expand_tilde(BaconParser  *self,
                           const gchar *text)
 {
     const gchar *home;
+    GString *result;
+    const gchar *p;
+    gboolean in_single_quote;
+    gboolean in_double_quote;
 
     g_return_val_if_fail(BACON_IS_PARSER(self), NULL);
     g_return_val_if_fail(text != NULL, NULL);
-
-    if (text[0] != '~')
-        return g_strdup(text);
 
     home = g_get_home_dir();
     if (home == NULL)
         return g_strdup(text);
 
-    if (text[1] == '\0') {
-        return g_strdup(home);
-    } else if (text[1] == '/') {
-        return g_strconcat(home, text + 1, NULL);
+    /* Fast path: no tilde anywhere */
+    if (strchr(text, '~') == NULL)
+        return g_strdup(text);
+
+    result = g_string_new(NULL);
+    p = text;
+    in_single_quote = FALSE;
+    in_double_quote = FALSE;
+
+    while (*p != '\0') {
+        /* Track quoting state */
+        if (*p == '\'' && !in_double_quote) {
+            in_single_quote = !in_single_quote;
+            g_string_append_c(result, *p);
+            p++;
+            continue;
+        }
+        if (*p == '"' && !in_single_quote) {
+            in_double_quote = !in_double_quote;
+            g_string_append_c(result, *p);
+            p++;
+            continue;
+        }
+
+        /* Backslash escape — copy next char literally */
+        if (*p == '\\' && !in_single_quote && p[1] != '\0') {
+            g_string_append_c(result, *p);
+            p++;
+            g_string_append_c(result, *p);
+            p++;
+            continue;
+        }
+
+        /*
+         * Expand ~ only when unquoted and at a word boundary:
+         * start of string, or preceded by whitespace.
+         */
+        if (*p == '~' && !in_single_quote && !in_double_quote) {
+            gboolean at_word_start;
+
+            at_word_start = (p == text)
+                || p[-1] == ' '
+                || p[-1] == '\t';
+
+            if (at_word_start) {
+                const gchar *end;
+                gchar *word;
+                gchar *expanded;
+
+                /* Grab the whole word up to whitespace or end */
+                end = p;
+                while (*end != '\0' && *end != ' ' && *end != '\t')
+                    end++;
+
+                word = g_strndup(p, (gsize)(end - p));
+                expanded = expand_tilde_word(word, home);
+                g_string_append(result, expanded);
+                g_free(word);
+                g_free(expanded);
+                p = end;
+                continue;
+            }
+        }
+
+        g_string_append_c(result, *p);
+        p++;
     }
 
-    /* ~user form — not implemented yet, pass through */
-    return g_strdup(text);
+    return g_string_free(result, FALSE);
 }
 
 /* ---- Glob expansion ---- */
