@@ -30,6 +30,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <errno.h>
 
@@ -2859,6 +2860,61 @@ pipeline_done:
 static gboolean is_c_block_start(const gchar *line);
 static void flush_c_region(BaconShell *self, GString *c_accum);
 
+/* ---- SIGINT handler for Ctrl+C ---- */
+
+static volatile sig_atomic_t _sigint_received = 0;
+
+static void
+sigint_handler(int sig)
+{
+    (void)sig;
+    _sigint_received = 1;
+}
+
+/**
+ * sigint_event_hook:
+ *
+ * Called by readline when a signal is pending.  Clears the line
+ * buffer and redraws the prompt, giving bash-like Ctrl+C behavior.
+ */
+static int
+sigint_event_hook(void)
+{
+    if (_sigint_received) {
+        _sigint_received = 0;
+        rl_replace_line("", 0);
+        rl_point = 0;
+        g_print("\n");
+        rl_on_new_line();
+        rl_redisplay();
+    }
+    return 0;
+}
+
+/**
+ * install_sigint_handler:
+ *
+ * Installs a SIGINT handler that sets a flag.  Readline's default
+ * SIGINT handling is disabled so we can clear the line ourselves.
+ */
+static void
+install_sigint_handler(void)
+{
+    struct sigaction sa;
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = sigint_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, NULL);
+
+    /* Tell readline not to install its own SIGINT handler */
+    rl_catch_signals = 0;
+
+    /* Hook so readline checks the signal flag during input */
+    rl_signal_event_hook = sigint_event_hook;
+}
+
 /* ---- REPL ---- */
 
 void
@@ -2881,6 +2937,7 @@ bacon_shell_run(BaconShell *self)
     /* Use readline for interactive input */
     rl_initialize();
     bacon_tab_complete_init(self);
+    install_sigint_handler();
 
     while (priv->running) {
         const gchar *prompt_fmt;
@@ -2964,6 +3021,8 @@ bacon_shell_run(BaconShell *self)
             }
         }
 
+        _sigint_received = 0;
+
         if (repl_c_accum != NULL)
             line = readline("  ... ");
         else if (repl_shell_accum != NULL)
@@ -2971,6 +3030,24 @@ bacon_shell_run(BaconShell *self)
         else
             line = readline(prompt);
         g_free(prompt);
+
+        /* Ctrl+C: discard current line and any accumulation */
+        if (_sigint_received) {
+            _sigint_received = 0;
+            g_print("\n");
+
+            if (repl_c_accum != NULL) {
+                g_string_free(repl_c_accum, TRUE);
+                repl_c_accum = NULL;
+                repl_brace_depth = 0;
+            }
+            if (repl_shell_accum != NULL) {
+                g_string_free(repl_shell_accum, TRUE);
+                repl_shell_accum = NULL;
+            }
+            free(line);
+            continue;
+        }
 
         if (line == NULL) {
             /* EOF (Ctrl-D) — flush any accumulated */
