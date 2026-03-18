@@ -2936,6 +2936,39 @@ bacon_shell_run(BaconShell *self)
 
     /* Use readline for interactive input */
     rl_initialize();
+
+    /* Read inputrc for readline settings (vi mode, key bindings, etc.) */
+    {
+        const gchar *inputrc;
+
+        inputrc = g_getenv("INPUTRC");
+        if (inputrc != NULL) {
+            rl_read_init_file(inputrc);
+        } else {
+            gchar *user_inputrc;
+
+            user_inputrc = g_build_filename(g_get_home_dir(), ".inputrc",
+                                             NULL);
+            if (g_file_test(user_inputrc, G_FILE_TEST_IS_REGULAR))
+                rl_read_init_file(user_inputrc);
+            g_free(user_inputrc);
+        }
+    }
+
+    /* Auto-detect vi mode from $EDITOR or $VISUAL like bash */
+    {
+        const gchar *editor;
+
+        editor = bacon_environment_get(priv->env, "VISUAL");
+        if (editor == NULL)
+            editor = bacon_environment_get(priv->env, "EDITOR");
+        if (editor != NULL &&
+            (strstr(editor, "vi") != NULL || strstr(editor, "nvim") != NULL))
+        {
+            rl_variable_bind("editing-mode", "vi");
+        }
+    }
+
     bacon_tab_complete_init(self);
     install_sigint_handler();
 

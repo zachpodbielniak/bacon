@@ -9,7 +9,9 @@
 #include "bacon-set-command.h"
 #include "../bacon-types.h"
 
+#include <stdio.h>
 #include <string.h>
+#include <readline/readline.h>
 
 /**
  * SECTION:bacon-set-command
@@ -79,12 +81,16 @@ bacon_set_command_run(BaconCommand  *cmd,
 
     if (argc < 2) {
         /* List all options */
+        print_option("emacs",
+                      rl_editing_mode == 1);
         print_option("errexit", (self->flags & BACON_FLAG_ERREXIT) != 0);
         print_option("nounset", (self->flags & BACON_FLAG_NOUNSET) != 0);
-        print_option("xtrace",  (self->flags & BACON_FLAG_XTRACE) != 0);
+        print_option("noexec",  (self->flags & BACON_FLAG_NOEXEC) != 0);
         print_option("pipefail", (self->flags & BACON_FLAG_PIPEFAIL) != 0);
         print_option("verbose", (self->flags & BACON_FLAG_VERBOSE) != 0);
-        print_option("noexec",  (self->flags & BACON_FLAG_NOEXEC) != 0);
+        print_option("vi",
+                      rl_editing_mode == 0);
+        print_option("xtrace",  (self->flags & BACON_FLAG_XTRACE) != 0);
         return 0;
     }
 
@@ -110,12 +116,16 @@ bacon_set_command_run(BaconCommand  *cmd,
             i++;
             if (i >= argc) {
                 /* -o with no arg: list options */
+                print_option("emacs",
+                              rl_editing_mode == 1);
                 print_option("errexit", (self->flags & BACON_FLAG_ERREXIT) != 0);
                 print_option("nounset", (self->flags & BACON_FLAG_NOUNSET) != 0);
-                print_option("xtrace",  (self->flags & BACON_FLAG_XTRACE) != 0);
+                print_option("noexec",  (self->flags & BACON_FLAG_NOEXEC) != 0);
                 print_option("pipefail", (self->flags & BACON_FLAG_PIPEFAIL) != 0);
                 print_option("verbose", (self->flags & BACON_FLAG_VERBOSE) != 0);
-                print_option("noexec",  (self->flags & BACON_FLAG_NOEXEC) != 0);
+                print_option("vi",
+                              rl_editing_mode == 0);
+                print_option("xtrace",  (self->flags & BACON_FLAG_XTRACE) != 0);
                 return 0;
             }
 
@@ -151,6 +161,16 @@ bacon_set_command_run(BaconCommand  *cmd,
                     self->flags |= BACON_FLAG_NOEXEC;
                 else
                     self->flags &= ~BACON_FLAG_NOEXEC;
+            } else if (g_strcmp0(opt, "vi") == 0) {
+                if (enable)
+                    rl_variable_bind("editing-mode", "vi");
+                else
+                    rl_variable_bind("editing-mode", "emacs");
+            } else if (g_strcmp0(opt, "emacs") == 0) {
+                if (enable)
+                    rl_variable_bind("editing-mode", "emacs");
+                else
+                    rl_variable_bind("editing-mode", "vi");
             } else {
                 g_printerr("set: %s: invalid option name\n", opt);
                 return 2;
