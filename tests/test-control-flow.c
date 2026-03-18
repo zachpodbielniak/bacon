@@ -1,0 +1,619 @@
+/*
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+/* test-control-flow.c - Tests for shell control flow:
+ *   if/elif/else/fi, for/do/done, while/until/do/done,
+ *   case/esac, shell functions
+ *
+ * Tests exercise these via bacon_shell_execute_line() which handles
+ * compound command detection and execution.
+ */
+
+#define BACON_COMPILATION
+
+#include <glib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "../src/bacon-types.h"
+#include "../src/core/bacon-shell.h"
+#include "../src/core/bacon-environment.h"
+#include "../src/commands/bacon-command.h"
+#include "../src/commands/bacon-cd-command.h"
+#include "../src/commands/bacon-echo-command.h"
+#include "../src/commands/bacon-export-command.h"
+#include "../src/commands/bacon-exit-command.h"
+#include "../src/commands/bacon-test-command.h"
+#include "../src/commands/bacon-set-command.h"
+
+/* ---- Helpers ---- */
+
+static BaconShell *
+make_shell(void)
+{
+	BaconShell *shell;
+
+	shell = bacon_shell_new(0);
+
+	/* Register builtins needed for control flow testing */
+	bacon_shell_register_builtin(shell, "cd",
+		BACON_COMMAND(bacon_cd_command_new()));
+	bacon_shell_register_builtin(shell, "echo",
+		BACON_COMMAND(bacon_echo_command_new()));
+	bacon_shell_register_builtin(shell, "export",
+		BACON_COMMAND(g_object_new(BACON_TYPE_EXPORT_COMMAND, NULL)));
+	bacon_shell_register_builtin(shell, "exit",
+		BACON_COMMAND(g_object_new(BACON_TYPE_EXIT_COMMAND, NULL)));
+	bacon_shell_register_builtin(shell, "test",
+		BACON_COMMAND(bacon_test_command_new()));
+	bacon_shell_register_builtin(shell, "[",
+		BACON_COMMAND(bacon_test_command_new()));
+	bacon_shell_register_builtin(shell, "set",
+		BACON_COMMAND(g_object_new(BACON_TYPE_SET_COMMAND, NULL)));
+
+	return shell;
+}
+
+/* ==== If/Elif/Else/Fi ==== */
+
+static void
+test_if_true_branch(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gint ret;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	ret = bacon_shell_execute_line(shell,
+		"if true; then export BACON_IF_TEST=yes; fi");
+	g_assert_cmpint(ret, ==, 0);
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_IF_TEST"),
+	                ==, "yes");
+
+	g_object_unref(shell);
+}
+
+static void
+test_if_false_branch(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gint ret;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	ret = bacon_shell_execute_line(shell,
+		"if false; then export BACON_IF2=yes; else export BACON_IF2=no; fi");
+	g_assert_cmpint(ret, ==, 0);
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_IF2"), ==, "no");
+
+	g_object_unref(shell);
+}
+
+static void
+test_if_elif(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gint ret;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	ret = bacon_shell_execute_line(shell,
+		"if false; then export BACON_ELIF=first; "
+		"elif true; then export BACON_ELIF=second; "
+		"else export BACON_ELIF=third; fi");
+	g_assert_cmpint(ret, ==, 0);
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_ELIF"),
+	                ==, "second");
+
+	g_object_unref(shell);
+}
+
+static void
+test_if_false_no_else(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gint ret;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	/* If condition is false and no else, nothing should happen */
+	ret = bacon_shell_execute_line(shell,
+		"if false; then export BACON_NOELSE=yes; fi");
+	(void)ret;
+	g_assert_null(bacon_environment_get(env, "BACON_NOELSE"));
+
+	g_object_unref(shell);
+}
+
+/* ==== For Loop ==== */
+
+static void
+test_for_basic(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gint ret;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	/* For loop should iterate and set LAST to the last value */
+	ret = bacon_shell_execute_line(shell,
+		"for i in a b c; do export BACON_FOR_LAST=$i; done");
+	g_assert_cmpint(ret, ==, 0);
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_FOR_LAST"),
+	                ==, "c");
+
+	g_object_unref(shell);
+}
+
+static void
+test_for_single_item(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gint ret;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	ret = bacon_shell_execute_line(shell,
+		"for x in only; do export BACON_FOR_SINGLE=$x; done");
+	g_assert_cmpint(ret, ==, 0);
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_FOR_SINGLE"),
+	                ==, "only");
+
+	g_object_unref(shell);
+}
+
+static void
+test_for_multiple_words(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gint ret;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	/* For loop with several words, verify all iterations ran */
+	ret = bacon_shell_execute_line(shell,
+		"for x in alpha beta gamma; do export BACON_FOR_MULTI=$x; done");
+	g_assert_cmpint(ret, ==, 0);
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_FOR_MULTI"),
+	                ==, "gamma");
+
+	g_object_unref(shell);
+}
+
+/* ==== While Loop ==== */
+
+static void
+test_while_basic(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gint ret;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	/* Use a counter via external command to limit iterations.
+	 * We test that while loops work at all by checking exit code. */
+	ret = bacon_shell_execute_line(shell,
+		"while false; do export BACON_WHILE=ran; done");
+	(void)ret;
+	/* false condition -> body never runs */
+	g_assert_null(bacon_environment_get(env, "BACON_WHILE"));
+
+	g_object_unref(shell);
+}
+
+/* ==== Until Loop ==== */
+
+static void
+test_until_basic(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gint ret;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	/* until true -> body never runs (condition is true from start) */
+	ret = bacon_shell_execute_line(shell,
+		"until true; do export BACON_UNTIL=ran; done");
+	(void)ret;
+	g_assert_null(bacon_environment_get(env, "BACON_UNTIL"));
+
+	g_object_unref(shell);
+}
+
+/* ==== Case ==== */
+
+static void
+test_case_basic(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gint ret;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	ret = bacon_shell_execute_line(shell,
+		"case hello in "
+		"hello) export BACON_CASE=matched;; "
+		"*) export BACON_CASE=default;; "
+		"esac");
+	g_assert_cmpint(ret, ==, 0);
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_CASE"),
+	                ==, "matched");
+
+	g_object_unref(shell);
+}
+
+static void
+test_case_default(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gint ret;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	ret = bacon_shell_execute_line(shell,
+		"case nomatch in "
+		"hello) export BACON_CASE2=hello;; "
+		"*) export BACON_CASE2=default;; "
+		"esac");
+	g_assert_cmpint(ret, ==, 0);
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_CASE2"),
+	                ==, "default");
+
+	g_object_unref(shell);
+}
+
+static void
+test_case_glob_pattern(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gint ret;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	ret = bacon_shell_execute_line(shell,
+		"case file.txt in "
+		"*.txt) export BACON_CASE3=txt;; "
+		"*.c) export BACON_CASE3=c;; "
+		"esac");
+	g_assert_cmpint(ret, ==, 0);
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_CASE3"),
+	                ==, "txt");
+
+	g_object_unref(shell);
+}
+
+static void
+test_case_pipe_pattern(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gint ret;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	ret = bacon_shell_execute_line(shell,
+		"case yes in "
+		"yes|y|Y) export BACON_CASE4=affirm;; "
+		"no|n|N) export BACON_CASE4=deny;; "
+		"esac");
+	g_assert_cmpint(ret, ==, 0);
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_CASE4"),
+	                ==, "affirm");
+
+	g_object_unref(shell);
+}
+
+static void
+test_case_no_match(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	/* No matching pattern and no default */
+	bacon_shell_execute_line(shell,
+		"case zzz in "
+		"aaa) export BACON_CASE5=a;; "
+		"bbb) export BACON_CASE5=b;; "
+		"esac");
+	g_assert_null(bacon_environment_get(env, "BACON_CASE5"));
+
+	g_object_unref(shell);
+}
+
+/* ==== Shell Functions ==== */
+
+static void
+test_function_define_and_call(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gint ret;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	/* Define a function */
+	ret = bacon_shell_execute_line(shell,
+		"greet() { export BACON_FUNC=hello; }");
+	g_assert_cmpint(ret, ==, 0);
+
+	/* Call the function */
+	ret = bacon_shell_execute_line(shell, "greet");
+	g_assert_cmpint(ret, ==, 0);
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_FUNC"),
+	                ==, "hello");
+
+	g_object_unref(shell);
+}
+
+static void
+test_function_with_args(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gint ret;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	/* Define a function that uses $1 */
+	ret = bacon_shell_execute_line(shell,
+		"setvar() { export BACON_FUNC_ARG=$1; }");
+	g_assert_cmpint(ret, ==, 0);
+
+	/* Call with argument */
+	ret = bacon_shell_execute_line(shell, "setvar myvalue");
+	g_assert_cmpint(ret, ==, 0);
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_FUNC_ARG"),
+	                ==, "myvalue");
+
+	g_object_unref(shell);
+}
+
+static void
+test_function_overwrite(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gint ret;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	/* Define, then redefine */
+	bacon_shell_execute_line(shell,
+		"myfunc() { export BACON_OVERWRITE=first; }");
+	bacon_shell_execute_line(shell,
+		"myfunc() { export BACON_OVERWRITE=second; }");
+
+	ret = bacon_shell_execute_line(shell, "myfunc");
+	g_assert_cmpint(ret, ==, 0);
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_OVERWRITE"),
+	                ==, "second");
+
+	g_object_unref(shell);
+}
+
+/* ==== Variable Assignment ==== */
+
+static void
+test_var_assignment(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell, "MYVAR=testvalue");
+	g_assert_cmpstr(bacon_environment_get(env, "MYVAR"),
+	                ==, "testvalue");
+
+	g_object_unref(shell);
+}
+
+static void
+test_var_assignment_with_spaces(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell, "SPACEY=\"hello world\"");
+	g_assert_cmpstr(bacon_environment_get(env, "SPACEY"),
+	                ==, "hello world");
+
+	g_object_unref(shell);
+}
+
+/* ==== Execute Line Basics ==== */
+
+static void
+test_execute_simple_command(void)
+{
+	BaconShell *shell;
+	gint ret;
+
+	shell = make_shell();
+
+	ret = bacon_shell_execute_line(shell, "true");
+	g_assert_cmpint(ret, ==, 0);
+
+	ret = bacon_shell_execute_line(shell, "false");
+	g_assert_cmpint(ret, !=, 0);
+
+	g_object_unref(shell);
+}
+
+static void
+test_execute_empty_line(void)
+{
+	BaconShell *shell;
+	gint ret;
+
+	shell = make_shell();
+
+	ret = bacon_shell_execute_line(shell, "");
+	g_assert_cmpint(ret, ==, 0);
+
+	ret = bacon_shell_execute_line(shell, "   ");
+	g_assert_cmpint(ret, ==, 0);
+
+	g_object_unref(shell);
+}
+
+static void
+test_execute_comment(void)
+{
+	BaconShell *shell;
+	gint ret;
+
+	shell = make_shell();
+
+	ret = bacon_shell_execute_line(shell, "# this is a comment");
+	g_assert_cmpint(ret, ==, 0);
+
+	g_object_unref(shell);
+}
+
+static void
+test_execute_semicolon_sequence(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell,
+		"export BACON_SEQ1=a; export BACON_SEQ2=b");
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_SEQ1"), ==, "a");
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_SEQ2"), ==, "b");
+
+	g_object_unref(shell);
+}
+
+/* ==== Shell Flags via execute_line ==== */
+
+static void
+test_execute_last_exit_code(void)
+{
+	BaconShell *shell;
+	gint ret;
+
+	shell = make_shell();
+
+	ret = bacon_shell_execute_line(shell, "true");
+	g_assert_cmpint(bacon_shell_get_last_exit_code(shell), ==, 0);
+
+	ret = bacon_shell_execute_line(shell, "false");
+	g_assert_cmpint(bacon_shell_get_last_exit_code(shell), !=, 0);
+
+	(void)ret;
+
+	g_object_unref(shell);
+}
+
+/* ---- main ---- */
+
+int
+main(int argc, char **argv)
+{
+	g_test_init(&argc, &argv, NULL);
+
+	/* If/elif/else/fi */
+	g_test_add_func("/control/if/true-branch",
+	                test_if_true_branch);
+	g_test_add_func("/control/if/false-branch",
+	                test_if_false_branch);
+	g_test_add_func("/control/if/elif",
+	                test_if_elif);
+	g_test_add_func("/control/if/false-no-else",
+	                test_if_false_no_else);
+
+	/* For loop */
+	g_test_add_func("/control/for/basic",
+	                test_for_basic);
+	g_test_add_func("/control/for/single-item",
+	                test_for_single_item);
+	g_test_add_func("/control/for/multiple-words",
+	                test_for_multiple_words);
+
+	/* While/until */
+	g_test_add_func("/control/while/basic",
+	                test_while_basic);
+	g_test_add_func("/control/until/basic",
+	                test_until_basic);
+
+	/* Case */
+	g_test_add_func("/control/case/basic",
+	                test_case_basic);
+	g_test_add_func("/control/case/default",
+	                test_case_default);
+	g_test_add_func("/control/case/glob-pattern",
+	                test_case_glob_pattern);
+	g_test_add_func("/control/case/pipe-pattern",
+	                test_case_pipe_pattern);
+	g_test_add_func("/control/case/no-match",
+	                test_case_no_match);
+
+	/* Shell functions */
+	g_test_add_func("/control/function/define-and-call",
+	                test_function_define_and_call);
+	g_test_add_func("/control/function/with-args",
+	                test_function_with_args);
+	g_test_add_func("/control/function/overwrite",
+	                test_function_overwrite);
+
+	/* Variable assignment */
+	g_test_add_func("/control/var/assignment",
+	                test_var_assignment);
+	g_test_add_func("/control/var/assignment-with-spaces",
+	                test_var_assignment_with_spaces);
+
+	/* Execute basics */
+	g_test_add_func("/control/exec/simple-command",
+	                test_execute_simple_command);
+	g_test_add_func("/control/exec/empty-line",
+	                test_execute_empty_line);
+	g_test_add_func("/control/exec/comment",
+	                test_execute_comment);
+	g_test_add_func("/control/exec/semicolon-sequence",
+	                test_execute_semicolon_sequence);
+	g_test_add_func("/control/exec/last-exit-code",
+	                test_execute_last_exit_code);
+
+	return g_test_run();
+}

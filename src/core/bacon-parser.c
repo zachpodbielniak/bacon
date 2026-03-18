@@ -997,6 +997,20 @@ bacon_parser_expand_variables(BaconParser      *self,
                 continue;
             }
 
+            /* $N — positional parameter (single digit 0-9) */
+            if (g_ascii_isdigit(*p)) {
+                gchar key[2];
+                const gchar *value;
+
+                key[0] = *p;
+                key[1] = '\0';
+                value = bacon_environment_get(env, key);
+                if (value != NULL)
+                    g_string_append(result, value);
+                p++;
+                continue;
+            }
+
             /* $VAR — plain variable reference */
             if (g_ascii_isalpha(*p) || *p == '_') {
                 const gchar *start;

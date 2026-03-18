@@ -2619,14 +2619,14 @@ bacon_shell_execute_line(BaconShell   *self,
     /* Emit line-received */
     g_signal_emit(self, signals[SIGNAL_LINE_RECEIVED], 0, text);
 
-    /* Skip empty/whitespace-only lines */
+    /* Skip empty/whitespace-only lines and comments */
     {
         const gchar *p;
 
         p = text;
         while (*p == ' ' || *p == '\t' || *p == '\n')
             p++;
-        if (*p == '\0')
+        if (*p == '\0' || *p == '#')
             return 0;
     }
 
@@ -2638,6 +2638,19 @@ bacon_shell_execute_line(BaconShell   *self,
                                                      priv->history);
         expanded = expand_alias(priv, hist_expanded);
         g_free(hist_expanded);
+    }
+
+    /* Check for compound commands BEFORE variable expansion.
+     * Loop bodies (for/while/until) contain $VAR references that must
+     * be expanded per-iteration, not before the loop runs. */
+    {
+        gint compound_exit;
+
+        if (try_compound_command(self, expanded, &compound_exit)) {
+            priv->last_exit_code = compound_exit;
+            g_free(expanded);
+            return compound_exit;
+        }
     }
 
     /* Variable expansion */
@@ -2661,17 +2674,6 @@ bacon_shell_execute_line(BaconShell   *self,
         brace_expanded = bacon_parser_expand_braces(priv->parser, var_expanded);
         g_free(var_expanded);
         var_expanded = brace_expanded;
-    }
-
-    /* Check for compound commands (if/for/while/until/case/functions) */
-    {
-        gint compound_exit;
-
-        if (try_compound_command(self, var_expanded, &compound_exit)) {
-            priv->last_exit_code = compound_exit;
-            g_free(var_expanded);
-            return compound_exit;
-        }
     }
 
     /* Check for simple variable assignment (FOO=bar) */
