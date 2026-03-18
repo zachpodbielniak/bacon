@@ -599,7 +599,9 @@ complete_c_funcs(GPtrArray   *results,
  * complete_cdpath:
  *
  * Generates directory completions from $CDPATH for the cd command.
- * Searches each directory in CDPATH for subdirectories matching prefix.
+ * Supports both top-level names and nested paths (e.g., "bacon/src").
+ * For nested paths, resolves the first component through CDPATH,
+ * then completes subdirectories from the resolved path.
  */
 static void
 complete_cdpath(GPtrArray   *results,
@@ -608,57 +610,152 @@ complete_cdpath(GPtrArray   *results,
 {
     BaconEnvironment *env;
     const gchar *cdpath;
-    gchar **dirs;
+    gchar **cdpath_dirs;
     gint i;
-    gsize prefix_len;
+    const gchar *first_slash;
+    gchar *first_component;
+    const gchar *remainder;
 
     env = bacon_shell_get_environment(shell);
     cdpath = bacon_environment_get(env, "CDPATH");
     if (cdpath == NULL || cdpath[0] == '\0')
         return;
 
-    prefix_len = strlen(prefix);
-    dirs = g_strsplit(cdpath, ":", -1);
+    cdpath_dirs = g_strsplit(cdpath, ":", -1);
 
-    for (i = 0; dirs[i] != NULL; i++) {
-        DIR *dir;
-        const gchar *search_dir;
+    first_slash = strchr(prefix, '/');
+    if (first_slash != NULL) {
+        /*
+         * Nested path: e.g. "bacon/src" or "bacon/src/co".
+         * Resolve "bacon" through CDPATH, then complete within
+         * the resolved directory.
+         */
+        const gchar *last_slash;
+        gchar *dir_prefix;
+        gchar *file_part;
+        gsize file_part_len;
 
-        search_dir = dirs[i];
-        if (search_dir[0] == '\0')
-            search_dir = ".";
+        first_component = g_strndup(prefix, (gsize)(first_slash - prefix));
+        last_slash = strrchr(prefix, '/');
+        dir_prefix = g_strndup(prefix, (gsize)(last_slash - prefix) + 1);
+        file_part = g_strdup(last_slash + 1);
+        file_part_len = strlen(file_part);
+        remainder = first_slash + 1;
 
-        dir = opendir(search_dir);
-        if (dir != NULL) {
-            struct dirent *ent;
+        for (i = 0; cdpath_dirs[i] != NULL; i++) {
+            const gchar *search_dir;
+            gchar *resolved;
+            gchar *search_path;
+            struct stat st;
+            DIR *dir;
 
-            while ((ent = readdir(dir)) != NULL) {
-                struct stat st;
-                gchar *full;
+            search_dir = cdpath_dirs[i];
+            if (search_dir[0] == '\0')
+                search_dir = ".";
 
-                /* Skip hidden entries unless prefix starts with . */
-                if (ent->d_name[0] == '.' && prefix[0] != '.')
-                    continue;
-
-                if (prefix_len > 0 &&
-                    strncmp(ent->d_name, prefix, prefix_len) != 0)
-                    continue;
-
-                full = g_build_filename(search_dir, ent->d_name, NULL);
-                if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
-                    gchar *completion;
-
-                    completion = g_strconcat(ent->d_name, "/", NULL);
-                    add_if_prefix(results, completion, prefix, prefix_len);
-                    g_free(completion);
-                }
-                g_free(full);
+            resolved = g_build_filename(search_dir, first_component, NULL);
+            if (stat(resolved, &st) != 0 || !S_ISDIR(st.st_mode)) {
+                g_free(resolved);
+                continue;
             }
-            closedir(dir);
+
+            /* Build the full search path using the dir prefix after
+             * the first component */
+            if (strchr(remainder, '/') != NULL) {
+                /* Multi-level: bacon/src/co → search bacon/src/ */
+                gchar *sub;
+                const gchar *sub_end;
+
+                sub_end = strrchr(remainder, '/');
+                sub = g_strndup(remainder, (gsize)(sub_end - remainder));
+                search_path = g_build_filename(resolved, sub, NULL);
+                g_free(sub);
+            } else {
+                search_path = g_strdup(resolved);
+            }
+
+            dir = opendir(search_path);
+            if (dir != NULL) {
+                struct dirent *ent;
+
+                while ((ent = readdir(dir)) != NULL) {
+                    struct stat est;
+                    gchar *full;
+
+                    if (ent->d_name[0] == '.' && file_part[0] != '.')
+                        continue;
+                    if (file_part_len > 0 &&
+                        strncmp(ent->d_name, file_part, file_part_len) != 0)
+                        continue;
+
+                    full = g_build_filename(search_path, ent->d_name, NULL);
+                    if (stat(full, &est) == 0 && S_ISDIR(est.st_mode)) {
+                        gchar *completion;
+
+                        completion = g_strconcat(dir_prefix, ent->d_name,
+                                                  "/", NULL);
+                        add_if_prefix(results, completion, prefix,
+                                       strlen(prefix));
+                        g_free(completion);
+                    }
+                    g_free(full);
+                }
+                closedir(dir);
+            }
+
+            g_free(search_path);
+            g_free(resolved);
+        }
+
+        g_free(first_component);
+        g_free(dir_prefix);
+        g_free(file_part);
+    } else {
+        /*
+         * Top-level: e.g. "bac" → search CDPATH dirs for "bac*"
+         */
+        gsize prefix_len;
+
+        prefix_len = strlen(prefix);
+        for (i = 0; cdpath_dirs[i] != NULL; i++) {
+            DIR *dir;
+            const gchar *search_dir;
+
+            search_dir = cdpath_dirs[i];
+            if (search_dir[0] == '\0')
+                search_dir = ".";
+
+            dir = opendir(search_dir);
+            if (dir != NULL) {
+                struct dirent *ent;
+
+                while ((ent = readdir(dir)) != NULL) {
+                    struct stat st;
+                    gchar *full;
+
+                    if (ent->d_name[0] == '.' && prefix[0] != '.')
+                        continue;
+                    if (prefix_len > 0 &&
+                        strncmp(ent->d_name, prefix, prefix_len) != 0)
+                        continue;
+
+                    full = g_build_filename(search_dir, ent->d_name, NULL);
+                    if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
+                        gchar *completion;
+
+                        completion = g_strconcat(ent->d_name, "/", NULL);
+                        add_if_prefix(results, completion, prefix,
+                                       prefix_len);
+                        g_free(completion);
+                    }
+                    g_free(full);
+                }
+                closedir(dir);
+            }
         }
     }
 
-    g_strfreev(dirs);
+    g_strfreev(cdpath_dirs);
 }
 
 /**
@@ -805,12 +902,9 @@ bacon_tab_complete_generate(const gchar *line,
             if (cmd_name != NULL && g_strcmp0(cmd_name, "cd") == 0) {
                 /* cd: only complete directories + search CDPATH */
                 complete_directories_only(results, prefix);
-                /* CDPATH only for non-path prefixes */
-                if (strchr(prefix, '/') == NULL && prefix[0] != '~' &&
-                    prefix[0] != '.')
-                {
+                /* CDPATH for any prefix that isn't absolute or ~/ */
+                if (prefix[0] != '/' && prefix[0] != '~')
                     complete_cdpath(results, prefix, shell);
-                }
             } else {
                 complete_files(results, prefix);
             }
