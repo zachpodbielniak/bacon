@@ -104,10 +104,55 @@ bacon_cd_command_run(BaconCommand  *cmd,
     }
 
     if (chdir(target) != 0) {
-        g_set_error(error, BACON_ERROR, BACON_ERROR_EXEC,
-                    "cd: %s: %s", target, g_strerror(errno));
-        g_free(cwd_before);
-        return 1;
+        /*
+         * CDPATH: if target is relative and doesn't start with . or ..,
+         * search $CDPATH directories for a match.
+         */
+        gboolean found = FALSE;
+
+        if (target[0] != '/' && target[0] != '.' &&
+            !(target[0] == '.' && target[1] == '.'))
+        {
+            const gchar *cdpath;
+
+            cdpath = (env != NULL) ? bacon_environment_get(env, "CDPATH")
+                                   : g_getenv("CDPATH");
+            if (cdpath != NULL && cdpath[0] != '\0') {
+                gchar **dirs;
+                gint i;
+
+                dirs = g_strsplit(cdpath, ":", -1);
+                for (i = 0; dirs[i] != NULL; i++) {
+                    gchar *try_path;
+
+                    if (dirs[i][0] == '\0')
+                        try_path = g_strdup(target);
+                    else
+                        try_path = g_build_filename(dirs[i], target, NULL);
+
+                    if (chdir(try_path) == 0) {
+                        /* Print the resolved path like bash does */
+                        gchar *resolved;
+
+                        resolved = g_get_current_dir();
+                        g_print("%s\n", resolved);
+                        g_free(resolved);
+                        g_free(try_path);
+                        found = TRUE;
+                        break;
+                    }
+                    g_free(try_path);
+                }
+                g_strfreev(dirs);
+            }
+        }
+
+        if (!found) {
+            g_set_error(error, BACON_ERROR, BACON_ERROR_EXEC,
+                        "cd: %s: %s", target, g_strerror(errno));
+            g_free(cwd_before);
+            return 1;
+        }
     }
 
     /* Update OLDPWD and PWD */
