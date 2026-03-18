@@ -910,6 +910,67 @@ print_license(void)
 
 /* --- Main --- */
 
+/* --- Merge $BACON_ARGS into argv --- */
+
+/**
+ * merge_bacon_args:
+ * @argc: (inout): argument count
+ * @argv: (inout): argument vector (NULL-terminated)
+ * @merged_argv: (out): newly allocated merged vector (caller frees with g_strfreev)
+ *
+ * Reads $BACON_ARGS from the environment, parses it using shell quoting
+ * rules, and appends the resulting words to the existing argv.  Updates
+ * @argc and @argv to point to the merged array.  The caller must free
+ * @merged_argv with g_strfreev() after option parsing is complete.
+ *
+ * Returns: %TRUE if a merge happened (caller must free merged_argv),
+ *          %FALSE if $BACON_ARGS was absent/empty (nothing allocated).
+ */
+static gboolean
+merge_bacon_args(int *argc, char ***argv, gchar ***merged_argv)
+{
+    const gchar *bacon_args;
+    gchar **extra_argv = NULL;
+    gint extra_argc = 0;
+    GError *err = NULL;
+    gchar **merged;
+    gint i;
+    gint total;
+
+    bacon_args = g_getenv("BACON_ARGS");
+    if (bacon_args == NULL || *bacon_args == '\0')
+        return FALSE;
+
+    if (!g_shell_parse_argv(bacon_args, &extra_argc, &extra_argv, &err)) {
+        g_warning("bacon: failed to parse $BACON_ARGS: %s", err->message);
+        g_error_free(err);
+        return FALSE;
+    }
+
+    if (extra_argc == 0) {
+        g_strfreev(extra_argv);
+        return FALSE;
+    }
+
+    /* Build merged array: original argv + extra args + NULL */
+    total = *argc + extra_argc;
+    merged = g_new0(gchar *, (gsize)(total + 1));
+
+    for (i = 0; i < *argc; i++)
+        merged[i] = g_strdup((*argv)[i]);
+
+    for (i = 0; i < extra_argc; i++)
+        merged[*argc + i] = g_strdup(extra_argv[i]);
+
+    merged[total] = NULL;
+    g_strfreev(extra_argv);
+
+    *argc = total;
+    *argv = merged;
+    *merged_argv = merged;
+    return TRUE;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -920,6 +981,12 @@ main(int argc, char **argv)
     guint flags = 0;
     BaconShell *shell;
     gint ret = 0;
+    gchar **merged_argv = NULL;
+
+    /* Merge $BACON_ARGS into argv before option parsing.
+     * This allows setting custom parameters when bacon is invoked
+     * via $SHELL (e.g. by terminal emulators, tmux, etc.) */
+    merge_bacon_args(&argc, &argv, &merged_argv);
 
     context = g_option_context_new("[SCRIPT [ARGS...]]");
     g_option_context_set_summary(context,
