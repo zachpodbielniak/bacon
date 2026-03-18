@@ -595,6 +595,167 @@ complete_c_funcs(GPtrArray   *results,
     complete_c_types(results, prefix);
 }
 
+/**
+ * complete_cdpath:
+ *
+ * Generates directory completions from $CDPATH for the cd command.
+ * Searches each directory in CDPATH for subdirectories matching prefix.
+ */
+static void
+complete_cdpath(GPtrArray   *results,
+                const gchar *prefix,
+                BaconShell  *shell)
+{
+    BaconEnvironment *env;
+    const gchar *cdpath;
+    gchar **dirs;
+    gint i;
+    gsize prefix_len;
+
+    env = bacon_shell_get_environment(shell);
+    cdpath = bacon_environment_get(env, "CDPATH");
+    if (cdpath == NULL || cdpath[0] == '\0')
+        return;
+
+    prefix_len = strlen(prefix);
+    dirs = g_strsplit(cdpath, ":", -1);
+
+    for (i = 0; dirs[i] != NULL; i++) {
+        DIR *dir;
+        const gchar *search_dir;
+
+        search_dir = dirs[i];
+        if (search_dir[0] == '\0')
+            search_dir = ".";
+
+        dir = opendir(search_dir);
+        if (dir != NULL) {
+            struct dirent *ent;
+
+            while ((ent = readdir(dir)) != NULL) {
+                struct stat st;
+                gchar *full;
+
+                /* Skip hidden entries unless prefix starts with . */
+                if (ent->d_name[0] == '.' && prefix[0] != '.')
+                    continue;
+
+                if (prefix_len > 0 &&
+                    strncmp(ent->d_name, prefix, prefix_len) != 0)
+                    continue;
+
+                full = g_build_filename(search_dir, ent->d_name, NULL);
+                if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
+                    gchar *completion;
+
+                    completion = g_strconcat(ent->d_name, "/", NULL);
+                    add_if_prefix(results, completion, prefix, prefix_len);
+                    g_free(completion);
+                }
+                g_free(full);
+            }
+            closedir(dir);
+        }
+    }
+
+    g_strfreev(dirs);
+}
+
+/**
+ * complete_directories_only:
+ *
+ * Like complete_files but only completes directories (for cd).
+ */
+static void
+complete_directories_only(GPtrArray   *results,
+                          const gchar *prefix)
+{
+    gchar *dir_part;
+    gchar *file_part;
+    gchar *expanded_dir;
+    const gchar *slash;
+    DIR *dir;
+    gsize file_part_len;
+
+    slash = strrchr(prefix, '/');
+    if (slash != NULL) {
+        dir_part = g_strndup(prefix, (gsize)(slash - prefix) + 1);
+        file_part = g_strdup(slash + 1);
+    } else {
+        dir_part = g_strdup(".");
+        file_part = g_strdup(prefix);
+    }
+
+    /* Expand tilde */
+    if (dir_part[0] == '~') {
+        const gchar *home;
+
+        home = g_get_home_dir();
+        if (home != NULL && (dir_part[1] == '\0' || dir_part[1] == '/'))
+            expanded_dir = g_strconcat(home, dir_part + 1, NULL);
+        else
+            expanded_dir = g_strdup(dir_part);
+    } else {
+        expanded_dir = g_strdup(dir_part);
+    }
+
+    file_part_len = strlen(file_part);
+
+    dir = opendir(expanded_dir);
+    if (dir != NULL) {
+        struct dirent *ent;
+
+        while ((ent = readdir(dir)) != NULL) {
+            struct stat st;
+            gchar *full;
+
+            if (ent->d_name[0] == '.' && file_part[0] != '.')
+                continue;
+            if (file_part_len > 0 &&
+                strncmp(ent->d_name, file_part, file_part_len) != 0)
+                continue;
+
+            full = g_build_filename(expanded_dir, ent->d_name, NULL);
+            if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
+                gchar *completion;
+
+                if (slash != NULL)
+                    completion = g_strconcat(dir_part, ent->d_name, "/", NULL);
+                else
+                    completion = g_strconcat(ent->d_name, "/", NULL);
+                g_ptr_array_add(results, completion);
+            }
+            g_free(full);
+        }
+        closedir(dir);
+    }
+
+    g_free(dir_part);
+    g_free(file_part);
+    g_free(expanded_dir);
+}
+
+/**
+ * get_command_name:
+ *
+ * Extracts the command name (first word) from the line.
+ * Returns a newly-allocated string, or NULL.
+ */
+static gchar *
+get_command_name(const gchar *line)
+{
+    const gchar *p;
+    const gchar *start;
+
+    p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    start = p;
+    while (*p != '\0' && *p != ' ' && *p != '\t') p++;
+    if (p == start)
+        return NULL;
+    return g_strndup(start, (gsize)(p - start));
+}
+
 /* ---- Public API: generate completions ---- */
 
 static gint
@@ -637,7 +798,24 @@ bacon_tab_complete_generate(const gchar *line,
         break;
 
     case BACON_COMPLETE_ARGUMENT:
-        complete_files(results, prefix);
+        {
+            gchar *cmd_name;
+
+            cmd_name = get_command_name(line);
+            if (cmd_name != NULL && g_strcmp0(cmd_name, "cd") == 0) {
+                /* cd: only complete directories + search CDPATH */
+                complete_directories_only(results, prefix);
+                /* CDPATH only for non-path prefixes */
+                if (strchr(prefix, '/') == NULL && prefix[0] != '~' &&
+                    prefix[0] != '.')
+                {
+                    complete_cdpath(results, prefix, shell);
+                }
+            } else {
+                complete_files(results, prefix);
+            }
+            g_free(cmd_name);
+        }
         break;
 
     case BACON_COMPLETE_VARIABLE:
