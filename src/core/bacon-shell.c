@@ -58,6 +58,7 @@ struct _BaconShellPrivate
 
     GHashTable        *aliases;       /* gchar* -> gchar* */
     GHashTable        *builtins;      /* gchar* -> BaconCommand* */
+    GHashTable        *shell_funcs;   /* gchar* -> gchar* (body) */
     GPtrArray         *function_dirs; /* (element-type gchar*) */
 
     BaconFlags          flags;
@@ -191,6 +192,7 @@ bacon_shell_finalize(GObject *object)
 
     g_hash_table_destroy(priv->aliases);
     g_hash_table_destroy(priv->builtins);
+    g_hash_table_destroy(priv->shell_funcs);
     g_ptr_array_unref(priv->function_dirs);
 
     G_OBJECT_CLASS(bacon_shell_parent_class)->finalize(object);
@@ -372,6 +374,8 @@ bacon_shell_init(BaconShell *self)
                                            g_free, g_free);
     priv->builtins = g_hash_table_new_full(g_str_hash, g_str_equal,
                                             g_free, g_object_unref);
+    priv->shell_funcs = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                               g_free, g_free);
     priv->function_dirs = g_ptr_array_new_with_free_func(g_free);
 
     priv->flags = BACON_FLAG_NONE;
@@ -488,6 +492,32 @@ bacon_shell_remove_alias(BaconShell   *self,
     priv = bacon_shell_get_instance_private(self);
 
     g_hash_table_remove(priv->aliases, name);
+}
+
+gboolean
+bacon_shell_has_alias(BaconShell   *self,
+                      const gchar *name)
+{
+    BaconShellPrivate *priv;
+
+    g_return_val_if_fail(BACON_IS_SHELL(self), FALSE);
+    g_return_val_if_fail(name != NULL, FALSE);
+
+    priv = bacon_shell_get_instance_private(self);
+
+    return g_hash_table_contains(priv->aliases, name);
+}
+
+void
+bacon_shell_clear_aliases(BaconShell *self)
+{
+    BaconShellPrivate *priv;
+
+    g_return_if_fail(BACON_IS_SHELL(self));
+
+    priv = bacon_shell_get_instance_private(self);
+
+    g_hash_table_remove_all(priv->aliases);
 }
 
 void
@@ -1918,6 +1948,656 @@ looks_like_c(const gchar *text)
     return FALSE;
 }
 
+/* ---- Control flow helpers ---- */
+
+/**
+ * find_keyword:
+ * @text: text to search within
+ * @keyword: keyword to find (e.g., "then", "fi", "do", "done")
+ *
+ * Finds a top-level keyword in @text, respecting quoting and nesting.
+ * Returns pointer to the keyword, or %NULL if not found.
+ */
+static const gchar *
+find_keyword(const gchar *text,
+             const gchar *keyword)
+{
+    const gchar *p;
+    gsize klen;
+
+    klen = strlen(keyword);
+    p = text;
+
+    while (*p != '\0') {
+        /* skip quoted strings */
+        if (*p == '\'') {
+            p++;
+            while (*p != '\0' && *p != '\'') p++;
+            if (*p == '\'') p++;
+            continue;
+        }
+        if (*p == '"') {
+            p++;
+            while (*p != '\0' && *p != '"') {
+                if (*p == '\\' && *(p + 1) != '\0') p++;
+                p++;
+            }
+            if (*p == '"') p++;
+            continue;
+        }
+
+        /* Check for keyword at word boundary */
+        if (strncmp(p, keyword, klen) == 0) {
+            gboolean at_start;
+            gboolean at_end;
+
+            at_start = (p == text || *(p - 1) == ' ' || *(p - 1) == '\t' ||
+                        *(p - 1) == ';' || *(p - 1) == '\n');
+            at_end = (*(p + klen) == '\0' || *(p + klen) == ' ' ||
+                      *(p + klen) == '\t' || *(p + klen) == ';' ||
+                      *(p + klen) == '\n');
+            if (at_start && at_end)
+                return p;
+        }
+        p++;
+    }
+
+    return NULL;
+}
+
+/**
+ * find_matching_keyword:
+ *
+ * Finds the matching closing keyword for a compound command,
+ * respecting nesting of the same construct.
+ */
+static const gchar *
+find_matching_keyword(const gchar *text,
+                      const gchar *open_kw,
+                      const gchar *close_kw)
+{
+    const gchar *p;
+    gint depth;
+    gsize open_len;
+    gsize close_len;
+
+    p = text;
+    depth = 1;
+    open_len = strlen(open_kw);
+    close_len = strlen(close_kw);
+
+    while (*p != '\0' && depth > 0) {
+        /* skip quotes */
+        if (*p == '\'') {
+            p++;
+            while (*p != '\0' && *p != '\'') p++;
+            if (*p == '\'') p++;
+            continue;
+        }
+        if (*p == '"') {
+            p++;
+            while (*p != '\0' && *p != '"') {
+                if (*p == '\\' && *(p + 1) != '\0') p++;
+                p++;
+            }
+            if (*p == '"') p++;
+            continue;
+        }
+
+        /* Check for nested open keyword */
+        if (strncmp(p, open_kw, open_len) == 0) {
+            gboolean at_start;
+            gboolean at_end;
+
+            at_start = (p == text || *(p - 1) == ' ' || *(p - 1) == '\t' ||
+                        *(p - 1) == ';' || *(p - 1) == '\n');
+            at_end = (*(p + open_len) == '\0' || *(p + open_len) == ' ' ||
+                      *(p + open_len) == '\t' || *(p + open_len) == ';' ||
+                      *(p + open_len) == '\n');
+            if (at_start && at_end)
+                depth++;
+        }
+
+        /* Check for close keyword */
+        if (strncmp(p, close_kw, close_len) == 0) {
+            gboolean at_start;
+            gboolean at_end;
+
+            at_start = (p == text || *(p - 1) == ' ' || *(p - 1) == '\t' ||
+                        *(p - 1) == ';' || *(p - 1) == '\n');
+            at_end = (*(p + close_len) == '\0' || *(p + close_len) == ' ' ||
+                      *(p + close_len) == '\t' || *(p + close_len) == ';' ||
+                      *(p + close_len) == '\n');
+            if (at_start && at_end) {
+                depth--;
+                if (depth == 0)
+                    return p;
+            }
+        }
+        p++;
+    }
+
+    return NULL;
+}
+
+/**
+ * extract_between:
+ *
+ * Extracts and trims text between two pointers.
+ */
+static gchar *
+extract_between(const gchar *start,
+                const gchar *end)
+{
+    gchar *s;
+
+    if (end <= start)
+        return g_strdup("");
+    s = g_strndup(start, (gsize)(end - start));
+    return g_strstrip(s);
+}
+
+/**
+ * skip_semicolons:
+ *
+ * Skips leading semicolons and whitespace.
+ */
+static const gchar *
+skip_semicolons(const gchar *p)
+{
+    while (*p == ';' || *p == ' ' || *p == '\t' || *p == '\n')
+        p++;
+    return p;
+}
+
+/**
+ * try_if_command:
+ *
+ * Handles:  if COND; then BODY; [elif COND; then BODY;]... [else BODY;] fi
+ * Returns TRUE if the text was an if command.
+ */
+static gboolean
+try_if_command(BaconShell  *self,
+               const gchar *text,
+               gint        *exit_code)
+{
+    const gchar *if_kw;
+    const gchar *fi_kw;
+    const gchar *then_kw;
+    const gchar *else_kw;
+    const gchar *elif_kw;
+    const gchar *cond_start;
+    gchar *cond;
+    gint ret;
+
+    /* Must start with "if" */
+    if_kw = text;
+    while (*if_kw == ' ' || *if_kw == '\t') if_kw++;
+    if (strncmp(if_kw, "if", 2) != 0)
+        return FALSE;
+    if (*(if_kw + 2) != ' ' && *(if_kw + 2) != '\t')
+        return FALSE;
+
+    fi_kw = find_matching_keyword(if_kw + 2, "if", "fi");
+    if (fi_kw == NULL)
+        return FALSE;
+
+    cond_start = if_kw + 3;
+
+    while (TRUE) {
+        /* Find "then" */
+        then_kw = find_keyword(cond_start, "then");
+        if (then_kw == NULL || then_kw > fi_kw)
+            break;
+
+        cond = extract_between(cond_start, then_kw);
+
+        /* Execute condition */
+        ret = bacon_shell_execute_line(self, cond);
+        g_free(cond);
+
+        if (ret == 0) {
+            /* Condition true — find the body end (elif, else, or fi) */
+            const gchar *body_start;
+            const gchar *body_end;
+            gchar *body;
+
+            body_start = skip_semicolons(then_kw + 4);
+            elif_kw = find_keyword(body_start, "elif");
+            else_kw = find_keyword(body_start, "else");
+
+            body_end = fi_kw;
+            if (elif_kw != NULL && elif_kw < body_end)
+                body_end = elif_kw;
+            if (else_kw != NULL && else_kw < body_end)
+                body_end = else_kw;
+
+            body = extract_between(body_start, body_end);
+            *exit_code = bacon_shell_execute_line(self, body);
+            g_free(body);
+            return TRUE;
+        }
+
+        /* Condition false — look for elif or else */
+        {
+            const gchar *after_then;
+
+            after_then = skip_semicolons(then_kw + 4);
+
+            elif_kw = find_keyword(after_then, "elif");
+            else_kw = find_keyword(after_then, "else");
+
+            /* Skip the body to find elif/else */
+            if (elif_kw != NULL && elif_kw < fi_kw &&
+                (else_kw == NULL || elif_kw < else_kw)) {
+                /* elif — continue the loop with new condition */
+                cond_start = skip_semicolons(elif_kw + 4);
+                continue;
+            }
+
+            if (else_kw != NULL && else_kw < fi_kw) {
+                /* else — execute the else body */
+                gchar *body;
+
+                body = extract_between(skip_semicolons(else_kw + 4), fi_kw);
+                *exit_code = bacon_shell_execute_line(self, body);
+                g_free(body);
+                return TRUE;
+            }
+
+            /* No elif/else — condition was false, nothing to do */
+            *exit_code = 0;
+            return TRUE;
+        }
+    }
+
+    *exit_code = 0;
+    return TRUE;
+}
+
+/**
+ * try_for_command:
+ *
+ * Handles:  for VAR in WORD...; do BODY; done
+ * Returns TRUE if the text was a for command.
+ */
+static gboolean
+try_for_command(BaconShell  *self,
+                const gchar *text,
+                gint        *exit_code)
+{
+    BaconShellPrivate *priv;
+    const gchar *for_kw;
+    const gchar *in_kw;
+    const gchar *do_kw;
+    const gchar *done_kw;
+    gchar *var_name;
+    gchar *list_str;
+    gchar **words;
+    gchar *body;
+    gint i;
+
+    for_kw = text;
+    while (*for_kw == ' ' || *for_kw == '\t') for_kw++;
+    if (strncmp(for_kw, "for", 3) != 0)
+        return FALSE;
+    if (*(for_kw + 3) != ' ' && *(for_kw + 3) != '\t')
+        return FALSE;
+
+    done_kw = find_matching_keyword(for_kw + 3, "for", "done");
+    if (done_kw == NULL)
+        return FALSE;
+
+    in_kw = find_keyword(for_kw + 4, "in");
+    do_kw = find_keyword(for_kw + 4, "do");
+    if (in_kw == NULL || do_kw == NULL)
+        return FALSE;
+    if (in_kw > do_kw || do_kw > done_kw)
+        return FALSE;
+
+    priv = bacon_shell_get_instance_private(self);
+
+    var_name = extract_between(for_kw + 4, in_kw);
+    list_str = extract_between(in_kw + 2, do_kw);
+    body = extract_between(skip_semicolons(do_kw + 2), done_kw);
+
+    words = g_strsplit(list_str, " ", -1);
+    *exit_code = 0;
+
+    for (i = 0; words[i] != NULL; i++) {
+        if (words[i][0] == '\0')
+            continue;
+        bacon_environment_set(priv->env, var_name, words[i]);
+        *exit_code = bacon_shell_execute_line(self, body);
+    }
+
+    g_free(var_name);
+    g_free(list_str);
+    g_free(body);
+    g_strfreev(words);
+    return TRUE;
+}
+
+/**
+ * try_while_command:
+ *
+ * Handles:  while COND; do BODY; done
+ *           until COND; do BODY; done
+ * Returns TRUE if the text was a while/until command.
+ */
+static gboolean
+try_while_command(BaconShell  *self,
+                  const gchar *text,
+                  gint        *exit_code)
+{
+    const gchar *kw;
+    const gchar *do_kw;
+    const gchar *done_kw;
+    gchar *cond;
+    gchar *body;
+    gboolean is_until;
+
+    kw = text;
+    while (*kw == ' ' || *kw == '\t') kw++;
+
+    if (strncmp(kw, "while", 5) == 0 &&
+        (*(kw + 5) == ' ' || *(kw + 5) == '\t')) {
+        is_until = FALSE;
+    } else if (strncmp(kw, "until", 5) == 0 &&
+               (*(kw + 5) == ' ' || *(kw + 5) == '\t')) {
+        is_until = TRUE;
+    } else {
+        return FALSE;
+    }
+
+    done_kw = find_matching_keyword(kw + 5, is_until ? "until" : "while",
+                                     "done");
+    if (done_kw == NULL)
+        return FALSE;
+
+    do_kw = find_keyword(kw + 6, "do");
+    if (do_kw == NULL || do_kw > done_kw)
+        return FALSE;
+
+    cond = extract_between(kw + 6, do_kw);
+    body = extract_between(skip_semicolons(do_kw + 2), done_kw);
+
+    *exit_code = 0;
+    while (TRUE) {
+        gint ret;
+
+        ret = bacon_shell_execute_line(self, cond);
+        if (is_until ? (ret == 0) : (ret != 0))
+            break;
+        *exit_code = bacon_shell_execute_line(self, body);
+    }
+
+    g_free(cond);
+    g_free(body);
+    return TRUE;
+}
+
+/**
+ * try_case_command:
+ *
+ * Handles:  case WORD in PATTERN) BODY;; ... esac
+ * Returns TRUE if the text was a case command.
+ */
+static gboolean
+try_case_command(BaconShell  *self,
+                 const gchar *text,
+                 gint        *exit_code)
+{
+    const gchar *case_kw;
+    const gchar *in_kw;
+    const gchar *esac_kw;
+    gchar *word;
+    const gchar *p;
+
+    case_kw = text;
+    while (*case_kw == ' ' || *case_kw == '\t') case_kw++;
+    if (strncmp(case_kw, "case", 4) != 0)
+        return FALSE;
+    if (*(case_kw + 4) != ' ' && *(case_kw + 4) != '\t')
+        return FALSE;
+
+    esac_kw = find_keyword(case_kw + 5, "esac");
+    if (esac_kw == NULL)
+        return FALSE;
+
+    in_kw = find_keyword(case_kw + 5, "in");
+    if (in_kw == NULL || in_kw > esac_kw)
+        return FALSE;
+
+    word = extract_between(case_kw + 5, in_kw);
+    p = skip_semicolons(in_kw + 2);
+
+    *exit_code = 0;
+
+    while (p < esac_kw) {
+        const gchar *paren;
+        const gchar *dsemi;
+        gchar *pattern;
+        gchar *body;
+        gboolean matched;
+
+        /* Skip whitespace/semicolons */
+        while (p < esac_kw && (*p == ' ' || *p == '\t' || *p == ';' ||
+               *p == '\n'))
+            p++;
+        if (p >= esac_kw)
+            break;
+
+        /* Find pattern) */
+        paren = strchr(p, ')');
+        if (paren == NULL || paren >= esac_kw)
+            break;
+
+        pattern = extract_between(p, paren);
+
+        /* Find ;; or esac */
+        dsemi = strstr(paren + 1, ";;");
+        if (dsemi != NULL && dsemi < esac_kw) {
+            body = extract_between(paren + 1, dsemi);
+            p = dsemi + 2;
+        } else {
+            body = extract_between(paren + 1, esac_kw);
+            p = esac_kw;
+        }
+
+        /* Match: * matches everything, exact string match otherwise */
+        matched = FALSE;
+        if (g_strcmp0(pattern, "*") == 0) {
+            matched = TRUE;
+        } else {
+            /* Support | for multiple patterns */
+            gchar **pats;
+            gint j;
+
+            pats = g_strsplit(pattern, "|", -1);
+            for (j = 0; pats[j] != NULL; j++) {
+                gchar *pat;
+
+                pat = g_strstrip(g_strdup(pats[j]));
+                if (g_pattern_match_simple(pat, word))
+                    matched = TRUE;
+                g_free(pat);
+                if (matched)
+                    break;
+            }
+            g_strfreev(pats);
+        }
+
+        if (matched) {
+            *exit_code = bacon_shell_execute_line(self, body);
+            g_free(pattern);
+            g_free(body);
+            break;
+        }
+
+        g_free(pattern);
+        g_free(body);
+    }
+
+    g_free(word);
+    return TRUE;
+}
+
+/**
+ * try_function_def:
+ *
+ * Handles:  name() { BODY; }
+ * Returns TRUE if the text was a function definition.
+ */
+static gboolean
+try_function_def(BaconShell  *self,
+                 const gchar *text,
+                 gint        *exit_code)
+{
+    BaconShellPrivate *priv;
+    const gchar *p;
+    const gchar *name_start;
+    const gchar *name_end;
+    const gchar *brace_open;
+    const gchar *brace_close;
+    gchar *func_name;
+    gchar *func_body;
+
+    p = text;
+    while (*p == ' ' || *p == '\t') p++;
+    name_start = p;
+
+    /* Skip the function name (alphanumeric + underscore) */
+    while (*p != '\0' && (g_ascii_isalnum(*p) || *p == '_'))
+        p++;
+    name_end = p;
+
+    if (name_end == name_start)
+        return FALSE;
+
+    /* Skip whitespace */
+    while (*p == ' ' || *p == '\t') p++;
+
+    /* Must have () */
+    if (*p != '(' || *(p + 1) != ')')
+        return FALSE;
+    p += 2;
+
+    /* Skip whitespace */
+    while (*p == ' ' || *p == '\t') p++;
+
+    /* Must have { */
+    if (*p != '{')
+        return FALSE;
+    brace_open = p;
+
+    /* Find matching } */
+    {
+        gint depth;
+
+        depth = 1;
+        p++;
+        while (*p != '\0' && depth > 0) {
+            if (*p == '\'') {
+                p++;
+                while (*p != '\0' && *p != '\'') p++;
+                if (*p == '\'') p++;
+                continue;
+            }
+            if (*p == '"') {
+                p++;
+                while (*p != '\0' && *p != '"') {
+                    if (*p == '\\' && *(p + 1) != '\0') p++;
+                    p++;
+                }
+                if (*p == '"') p++;
+                continue;
+            }
+            if (*p == '{') depth++;
+            else if (*p == '}') depth--;
+            if (depth > 0) p++;
+        }
+        if (depth != 0)
+            return FALSE;
+        brace_close = p;
+    }
+
+    priv = bacon_shell_get_instance_private(self);
+    func_name = g_strndup(name_start, (gsize)(name_end - name_start));
+    func_body = extract_between(brace_open + 1, brace_close);
+
+    g_hash_table_replace(priv->shell_funcs, func_name, func_body);
+    *exit_code = 0;
+    return TRUE;
+}
+
+/**
+ * needs_compound_continuation:
+ *
+ * Returns TRUE if the text starts a compound command that is not
+ * yet terminated (missing fi/done/esac/}).
+ */
+static gboolean
+needs_compound_continuation(const gchar *text)
+{
+    const gchar *p;
+
+    p = text;
+    while (*p == ' ' || *p == '\t') p++;
+
+    if (strncmp(p, "if ", 3) == 0 || strncmp(p, "if\t", 3) == 0) {
+        return (find_matching_keyword(p + 2, "if", "fi") == NULL);
+    }
+    if (strncmp(p, "for ", 4) == 0 || strncmp(p, "for\t", 4) == 0) {
+        return (find_matching_keyword(p + 3, "for", "done") == NULL);
+    }
+    if (strncmp(p, "while ", 6) == 0 || strncmp(p, "while\t", 6) == 0) {
+        return (find_matching_keyword(p + 5, "while", "done") == NULL);
+    }
+    if (strncmp(p, "until ", 6) == 0 || strncmp(p, "until\t", 6) == 0) {
+        return (find_matching_keyword(p + 5, "until", "done") == NULL);
+    }
+    if (strncmp(p, "case ", 5) == 0 || strncmp(p, "case\t", 5) == 0) {
+        return (find_keyword(p + 4, "esac") == NULL);
+    }
+
+    return FALSE;
+}
+
+/**
+ * try_compound_command:
+ *
+ * Detects and executes compound commands (if/for/while/until/case/functions).
+ * Returns TRUE if the text was handled as a compound command.
+ */
+static gboolean
+try_compound_command(BaconShell  *self,
+                     const gchar *text,
+                     gint        *exit_code)
+{
+    const gchar *p;
+
+    p = text;
+    while (*p == ' ' || *p == '\t') p++;
+
+    if (strncmp(p, "if ", 3) == 0 || strncmp(p, "if\t", 3) == 0)
+        return try_if_command(self, text, exit_code);
+    if (strncmp(p, "for ", 4) == 0 || strncmp(p, "for\t", 4) == 0)
+        return try_for_command(self, text, exit_code);
+    if (strncmp(p, "while ", 6) == 0 || strncmp(p, "while\t", 6) == 0)
+        return try_while_command(self, text, exit_code);
+    if (strncmp(p, "until ", 6) == 0 || strncmp(p, "until\t", 6) == 0)
+        return try_while_command(self, text, exit_code);
+    if (strncmp(p, "case ", 5) == 0 || strncmp(p, "case\t", 5) == 0)
+        return try_case_command(self, text, exit_code);
+
+    /* Check for function definition: name() { ... } */
+    if (g_ascii_isalpha(*p) || *p == '_')
+        return try_function_def(self, text, exit_code);
+
+    return FALSE;
+}
+
 gint
 bacon_shell_execute_line(BaconShell   *self,
                          const gchar *text)
@@ -1949,8 +2629,15 @@ bacon_shell_execute_line(BaconShell   *self,
             return 0;
     }
 
-    /* Alias expansion */
-    expanded = expand_alias(priv, text);
+    /* History expansion (before alias) */
+    {
+        gchar *hist_expanded;
+
+        hist_expanded = bacon_parser_expand_history(priv->parser, text,
+                                                     priv->history);
+        expanded = expand_alias(priv, hist_expanded);
+        g_free(hist_expanded);
+    }
 
     /* Variable expansion */
     var_expanded = bacon_parser_expand_variables(priv->parser,
@@ -1964,6 +2651,26 @@ bacon_shell_execute_line(BaconShell   *self,
         tilde_expanded = bacon_parser_expand_tilde(priv->parser, var_expanded);
         g_free(var_expanded);
         var_expanded = tilde_expanded;
+    }
+
+    /* Brace expansion */
+    {
+        gchar *brace_expanded;
+
+        brace_expanded = bacon_parser_expand_braces(priv->parser, var_expanded);
+        g_free(var_expanded);
+        var_expanded = brace_expanded;
+    }
+
+    /* Check for compound commands (if/for/while/until/case/functions) */
+    {
+        gint compound_exit;
+
+        if (try_compound_command(self, var_expanded, &compound_exit)) {
+            priv->last_exit_code = compound_exit;
+            g_free(var_expanded);
+            return compound_exit;
+        }
     }
 
     /* Check for simple variable assignment (FOO=bar) */
@@ -2067,6 +2774,37 @@ bacon_shell_execute_line(BaconShell   *self,
                     continue;
 
                 cmd_name = g_ptr_array_index(argv, 0);
+
+                /* Check shell functions first */
+                {
+                    const gchar *func_body;
+
+                    func_body = g_hash_table_lookup(priv->shell_funcs,
+                                                     cmd_name);
+                    if (func_body != NULL && stages->len == 1) {
+                        /* Execute shell function body */
+                        guint ai;
+
+                        for (ai = 1; ai < argv->len; ai++) {
+                            gchar key[16];
+
+                            g_snprintf(key, sizeof(key), "%u", ai);
+                            bacon_environment_set(priv->env, key,
+                                g_ptr_array_index(argv, ai));
+                        }
+                        last_exit = bacon_shell_execute_line(self,
+                                                              func_body);
+                        /* Clean up positional params */
+                        for (ai = 1; ai < argv->len; ai++) {
+                            gchar key[16];
+
+                            g_snprintf(key, sizeof(key), "%u", ai);
+                            bacon_environment_unset(priv->env, key);
+                        }
+                        goto pipeline_done;
+                    }
+                }
+
                 exec = bacon_shell_lookup_command(self, cmd_name);
                 if (exec != NULL) {
                     bacon_pipeline_stage_set_executable(stage, exec);
@@ -2103,6 +2841,7 @@ bacon_shell_execute_line(BaconShell   *self,
             g_signal_emit(self, signals[SIGNAL_COMMAND_EXECUTED], 0, result);
         }
 
+pipeline_done:
         op = bacon_pipeline_get_operator(pipeline);
         (void)op;
     }
@@ -2128,6 +2867,7 @@ bacon_shell_run(BaconShell *self)
     BaconShellPrivate *priv;
     char *line;
     GString *repl_c_accum;
+    GString *repl_shell_accum;
     int repl_brace_depth;
 
     g_return_if_fail(BACON_IS_SHELL(self));
@@ -2135,6 +2875,7 @@ bacon_shell_run(BaconShell *self)
     priv = bacon_shell_get_instance_private(self);
     priv->running = TRUE;
     repl_c_accum = NULL;
+    repl_shell_accum = NULL;
     repl_brace_depth = 0;
 
     /* Use readline for interactive input */
@@ -2225,12 +2966,19 @@ bacon_shell_run(BaconShell *self)
 
         if (repl_c_accum != NULL)
             line = readline("  ... ");
+        else if (repl_shell_accum != NULL)
+            line = readline("> ");
         else
             line = readline(prompt);
         g_free(prompt);
 
         if (line == NULL) {
-            /* EOF (Ctrl-D) — flush any accumulated C */
+            /* EOF (Ctrl-D) — flush any accumulated */
+            if (repl_shell_accum != NULL) {
+                bacon_shell_execute_line(self, repl_shell_accum->str);
+                g_string_free(repl_shell_accum, TRUE);
+                repl_shell_accum = NULL;
+            }
             if (repl_c_accum != NULL) {
                 flush_c_region(self, repl_c_accum);
                 g_string_free(repl_c_accum, TRUE);
@@ -2289,11 +3037,24 @@ bacon_shell_run(BaconShell *self)
                     repl_brace_depth = 0;
                     bacon_shell_execute_line(self, stripped);
                 }
+            } else if (repl_shell_accum != NULL) {
+                /*
+                 * Accumulating a compound shell command.
+                 * Append this line and check if the command is complete.
+                 */
+                g_string_append_c(repl_shell_accum, '\n');
+                g_string_append(repl_shell_accum, stripped);
+                if (!needs_compound_continuation(repl_shell_accum->str)) {
+                    bacon_shell_execute_line(self,
+                                              repl_shell_accum->str);
+                    g_string_free(repl_shell_accum, TRUE);
+                    repl_shell_accum = NULL;
+                }
             } else {
                 /*
                  * Not accumulating. Type declarations and { blocks
-                 * start accumulation.  Everything else (including
-                 * function calls like g_print) executes immediately.
+                 * start C accumulation.  Compound commands start shell
+                 * accumulation.  Everything else executes immediately.
                  */
                 if (is_c_type_start(stripped) ||
                     is_c_block_start(stripped))
@@ -2302,12 +3063,17 @@ bacon_shell_run(BaconShell *self)
                     g_string_append_c(repl_c_accum, '\n');
                     repl_brace_depth = 0;
                     count_braces(stripped, &repl_brace_depth);
+                } else if (needs_compound_continuation(stripped)) {
+                    repl_shell_accum = g_string_new(stripped);
                 } else {
                     bacon_shell_execute_line(self, stripped);
                 }
             }
 
             g_free(stripped);
+        } else if (repl_shell_accum != NULL) {
+            /* Empty line while accumulating shell compound — keep going */
+            g_string_append_c(repl_shell_accum, '\n');
         } else if (repl_c_accum != NULL) {
             /* Empty line while accumulating — flush C region */
             flush_c_region(self, repl_c_accum);

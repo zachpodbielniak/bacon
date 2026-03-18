@@ -10,6 +10,7 @@
 #include "bacon-pipeline.h"
 #include "bacon-pipeline-stage.h"
 #include "bacon-environment.h"
+#include "bacon-history.h"
 #include "bacon-glob.h"
 #include "../boxed/bacon-token.h"
 #include "../boxed/bacon-redirection.h"
@@ -138,6 +139,75 @@ read_single_quoted(const gchar *p, const gchar *end, GString *out)
     if (p < end)
         p++;  /* skip closing quote */
     return p;
+}
+
+/**
+ * read_ansi_c_quoted:
+ * @p: pointer into the input (positioned after the $' opening)
+ * @end: end of input
+ * @out: GString to append characters to
+ *
+ * Reads a $'...' ANSI-C quoted string, interpreting escape sequences:
+ *   \\ \a \b \e \f \n \r \t \v \' \" \0nnn \xHH
+ * Returns the pointer past the closing quote, or @end on error.
+ */
+static const gchar *
+read_ansi_c_quoted(const gchar *p, const gchar *end, GString *out)
+{
+	while (p < end && *p != '\'') {
+		if (*p == '\\' && (p + 1) < end) {
+			p++;
+			switch (*p) {
+			case '\\': g_string_append_c(out, '\\'); break;
+			case 'a':  g_string_append_c(out, '\a'); break;
+			case 'b':  g_string_append_c(out, '\b'); break;
+			case 'e':  g_string_append_c(out, '\033'); break;
+			case 'f':  g_string_append_c(out, '\f'); break;
+			case 'n':  g_string_append_c(out, '\n'); break;
+			case 'r':  g_string_append_c(out, '\r'); break;
+			case 't':  g_string_append_c(out, '\t'); break;
+			case 'v':  g_string_append_c(out, '\v'); break;
+			case '\'': g_string_append_c(out, '\''); break;
+			case '"':  g_string_append_c(out, '"'); break;
+			case '0': {
+				guint val = 0;
+				gint i;
+
+				for (i = 0; i < 3 && (p + 1) < end &&
+				     *(p + 1) >= '0' && *(p + 1) <= '7'; i++) {
+					p++;
+					val = val * 8 + (guint)(*p - '0');
+				}
+				g_string_append_c(out, (gchar)(val & 0xFF));
+				break;
+			}
+			case 'x': {
+				guint val = 0;
+				gint i;
+
+				for (i = 0; i < 2 && (p + 1) < end &&
+				     g_ascii_isxdigit(*(p + 1)); i++) {
+					p++;
+					val = val * 16 +
+					      (guint)g_ascii_xdigit_value(*p);
+				}
+				g_string_append_c(out, (gchar)(val & 0xFF));
+				break;
+			}
+			default:
+				g_string_append_c(out, '\\');
+				g_string_append_c(out, *p);
+				break;
+			}
+			p++;
+		} else {
+			g_string_append_c(out, *p);
+			p++;
+		}
+	}
+	if (p < end)
+		p++;  /* skip closing quote */
+	return p;
 }
 
 /**
@@ -342,6 +412,12 @@ bacon_parser_tokenize(BaconParser  *self,
                     }
                     p += 2;
                     col += 2;
+                } else if (*p == '$' && (p + 1) < end && *(p + 1) == '\'') {
+                    /* $'...' ANSI-C quoting */
+                    p += 2;
+                    col += 2;
+                    p = read_ansi_c_quoted(p, end, word);
+                    col++;  /* closing quote */
                 } else if (*p == '\'') {
                     p++;
                     col++;
@@ -419,7 +495,6 @@ bacon_parser_expand_variables(BaconParser      *self,
             if (*p == '{') {
                 const gchar *start;
                 const gchar *close_brace;
-                const gchar *colon;
                 gchar *var_name;
                 const gchar *value;
 
@@ -432,43 +507,408 @@ bacon_parser_expand_variables(BaconParser      *self,
                     continue;
                 }
 
-                /* Check for ${VAR:-default} */
-                colon = NULL;
+                /* ${#VAR} — string length */
+                if (*start == '#') {
+                    var_name = g_strndup(start + 1,
+                                         (gsize)(close_brace - start - 1));
+                    value = bacon_environment_get(env, var_name);
+                    g_string_append_printf(result, "%zu",
+                                           value ? strlen(value) : 0);
+                    g_free(var_name);
+                    p = close_brace + 1;
+                    continue;
+                }
+
+                /* Find the operator position inside ${...} */
                 {
                     const gchar *scan;
+                    const gchar *op_pos = NULL;
+                    gchar op_char = '\0';
+                    gchar op_char2 = '\0';
 
                     for (scan = start; scan < close_brace; scan++) {
-                        if (*scan == ':' && (scan + 1) < close_brace &&
-                            *(scan + 1) == '-') {
-                            colon = scan;
+                        if (*scan == ':') {
+                            if ((scan + 1) < close_brace) {
+                                gchar nc;
+
+                                nc = *(scan + 1);
+                                if (nc == '-' || nc == '+' ||
+                                    nc == '=' || nc == '?')
+                                {
+                                    op_pos = scan;
+                                    op_char = ':';
+                                    op_char2 = nc;
+                                    break;
+                                }
+                                /* ${var:offset} or ${var:offset:length} */
+                                if (g_ascii_isdigit(nc) || nc == '-') {
+                                    op_pos = scan;
+                                    op_char = 'S'; /* substring */
+                                    break;
+                                }
+                            }
+                        }
+                        if (*scan == '%' || *scan == '#') {
+                            op_pos = scan;
+                            op_char = *scan;
+                            if ((scan + 1) < close_brace &&
+                                *(scan + 1) == *scan)
+                            {
+                                op_char2 = *scan;
+                            }
+                            break;
+                        }
+                        if (*scan == '/' && scan > start) {
+                            op_pos = scan;
+                            op_char = '/';
+                            if ((scan + 1) < close_brace &&
+                                *(scan + 1) == '/')
+                            {
+                                op_char2 = '/';
+                            }
+                            break;
+                        }
+                        if (*scan == '^' && scan > start) {
+                            op_pos = scan;
+                            op_char = '^';
+                            if ((scan + 1) < close_brace &&
+                                *(scan + 1) == '^')
+                            {
+                                op_char2 = '^';
+                            }
+                            break;
+                        }
+                        if (*scan == ',' && scan > start) {
+                            op_pos = scan;
+                            op_char = ',';
+                            if ((scan + 1) < close_brace &&
+                                *(scan + 1) == ',')
+                            {
+                                op_char2 = ',';
+                            }
                             break;
                         }
                     }
-                }
 
-                if (colon != NULL) {
-                    gchar *def_value;
+                    if (op_pos == NULL) {
+                        /* Simple ${VAR} */
+                        var_name = g_strndup(start,
+                                             (gsize)(close_brace - start));
+                        value = bacon_environment_get(env, var_name);
+                        if (value != NULL)
+                            g_string_append(result, value);
+                        g_free(var_name);
+                    } else if (op_char == ':' && op_char2 == '-') {
+                        /* ${VAR:-default} */
+                        gchar *def_value;
 
-                    var_name = g_strndup(start, (gsize)(colon - start));
-                    def_value = g_strndup(colon + 2,
-                                          (gsize)(close_brace - colon - 2));
+                        var_name = g_strndup(start,
+                                             (gsize)(op_pos - start));
+                        def_value = g_strndup(op_pos + 2,
+                                              (gsize)(close_brace - op_pos - 2));
+                        value = bacon_environment_get(env, var_name);
+                        if (value != NULL && value[0] != '\0')
+                            g_string_append(result, value);
+                        else
+                            g_string_append(result, def_value);
+                        g_free(var_name);
+                        g_free(def_value);
+                    } else if (op_char == ':' && op_char2 == '+') {
+                        /* ${VAR:+value} — use value if VAR is set */
+                        gchar *alt_value;
 
-                    value = bacon_environment_get(env, var_name);
-                    if (value != NULL && value[0] != '\0') {
-                        g_string_append(result, value);
-                    } else {
-                        g_string_append(result, def_value);
+                        var_name = g_strndup(start,
+                                             (gsize)(op_pos - start));
+                        alt_value = g_strndup(op_pos + 2,
+                                              (gsize)(close_brace - op_pos - 2));
+                        value = bacon_environment_get(env, var_name);
+                        if (value != NULL && value[0] != '\0')
+                            g_string_append(result, alt_value);
+                        g_free(var_name);
+                        g_free(alt_value);
+                    } else if (op_char == ':' && op_char2 == '=') {
+                        /* ${VAR:=default} — assign default if unset */
+                        gchar *def_value;
+
+                        var_name = g_strndup(start,
+                                             (gsize)(op_pos - start));
+                        def_value = g_strndup(op_pos + 2,
+                                              (gsize)(close_brace - op_pos - 2));
+                        value = bacon_environment_get(env, var_name);
+                        if (value != NULL && value[0] != '\0') {
+                            g_string_append(result, value);
+                        } else {
+                            bacon_environment_set(env, var_name, def_value);
+                            g_string_append(result, def_value);
+                        }
+                        g_free(var_name);
+                        g_free(def_value);
+                    } else if (op_char == ':' && op_char2 == '?') {
+                        /* ${VAR:?message} — error if unset */
+                        gchar *msg;
+
+                        var_name = g_strndup(start,
+                                             (gsize)(op_pos - start));
+                        msg = g_strndup(op_pos + 2,
+                                        (gsize)(close_brace - op_pos - 2));
+                        value = bacon_environment_get(env, var_name);
+                        if (value != NULL && value[0] != '\0') {
+                            g_string_append(result, value);
+                        } else {
+                            g_printerr("%s: %s\n", var_name,
+                                       msg[0] ? msg : "parameter null or not set");
+                        }
+                        g_free(var_name);
+                        g_free(msg);
+                    } else if (op_char == 'S') {
+                        /* ${var:offset} or ${var:offset:length} */
+                        gchar *rest;
+                        glong offset;
+                        glong len;
+                        gsize val_len;
+
+                        var_name = g_strndup(start,
+                                             (gsize)(op_pos - start));
+                        rest = g_strndup(op_pos + 1,
+                                         (gsize)(close_brace - op_pos - 1));
+                        value = bacon_environment_get(env, var_name);
+
+                        if (value != NULL) {
+                            gchar *colon2;
+
+                            val_len = strlen(value);
+                            colon2 = strchr(rest, ':');
+                            if (colon2 != NULL) {
+                                *colon2 = '\0';
+                                offset = strtol(rest, NULL, 10);
+                                len = strtol(colon2 + 1, NULL, 10);
+                            } else {
+                                offset = strtol(rest, NULL, 10);
+                                len = (glong)val_len;
+                            }
+                            if (offset < 0)
+                                offset = (glong)val_len + offset;
+                            if (offset < 0) offset = 0;
+                            if (offset < (glong)val_len) {
+                                glong avail;
+
+                                avail = (glong)val_len - offset;
+                                if (len > avail) len = avail;
+                                if (len > 0)
+                                    g_string_append_len(result,
+                                                        value + offset, len);
+                            }
+                        }
+                        g_free(var_name);
+                        g_free(rest);
+                    } else if (op_char == '#') {
+                        /* ${var#pattern} or ${var##pattern} */
+                        gchar *pattern;
+                        gboolean greedy;
+
+                        var_name = g_strndup(start,
+                                             (gsize)(op_pos - start));
+                        greedy = (op_char2 == '#');
+                        pattern = g_strndup(
+                            op_pos + (greedy ? 2 : 1),
+                            (gsize)(close_brace - op_pos - (greedy ? 2 : 1)));
+                        value = bacon_environment_get(env, var_name);
+                        if (value != NULL) {
+                            gsize vlen;
+                            gsize i;
+                            gboolean matched;
+
+                            vlen = strlen(value);
+                            matched = FALSE;
+                            if (greedy) {
+                                for (i = vlen; i > 0; i--) {
+                                    gchar *sub;
+
+                                    sub = g_strndup(value, i);
+                                    if (g_pattern_match_simple(pattern, sub)) {
+                                        g_string_append(result, value + i);
+                                        matched = TRUE;
+                                        g_free(sub);
+                                        break;
+                                    }
+                                    g_free(sub);
+                                }
+                            } else {
+                                for (i = 1; i <= vlen; i++) {
+                                    gchar *sub;
+
+                                    sub = g_strndup(value, i);
+                                    if (g_pattern_match_simple(pattern, sub)) {
+                                        g_string_append(result, value + i);
+                                        matched = TRUE;
+                                        g_free(sub);
+                                        break;
+                                    }
+                                    g_free(sub);
+                                }
+                            }
+                            if (!matched)
+                                g_string_append(result, value);
+                        }
+                        g_free(var_name);
+                        g_free(pattern);
+                    } else if (op_char == '%') {
+                        /* ${var%pattern} or ${var%%pattern} */
+                        gchar *pattern;
+                        gboolean greedy;
+
+                        var_name = g_strndup(start,
+                                             (gsize)(op_pos - start));
+                        greedy = (op_char2 == '%');
+                        pattern = g_strndup(
+                            op_pos + (greedy ? 2 : 1),
+                            (gsize)(close_brace - op_pos - (greedy ? 2 : 1)));
+                        value = bacon_environment_get(env, var_name);
+                        if (value != NULL) {
+                            gsize vlen;
+                            gsize i;
+                            gboolean matched;
+
+                            vlen = strlen(value);
+                            matched = FALSE;
+                            if (greedy) {
+                                for (i = 0; i < vlen; i++) {
+                                    if (g_pattern_match_simple(pattern,
+                                                               value + i))
+                                    {
+                                        g_string_append_len(result, value,
+                                                            (gssize)i);
+                                        matched = TRUE;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                for (i = vlen; i > 0; i--) {
+                                    if (g_pattern_match_simple(pattern,
+                                                               value + i))
+                                    {
+                                        g_string_append_len(result, value,
+                                                            (gssize)i);
+                                        matched = TRUE;
+                                        break;
+                                    }
+                                }
+                                /* Try offset 0 last for shortest suffix */
+                                if (!matched &&
+                                    g_pattern_match_simple(pattern, value))
+                                {
+                                    matched = TRUE;
+                                }
+                            }
+                            if (!matched)
+                                g_string_append(result, value);
+                        }
+                        g_free(var_name);
+                        g_free(pattern);
+                    } else if (op_char == '/') {
+                        /* ${var/pattern/replacement}
+                         * ${var//pattern/replacement} */
+                        gchar *spec;
+                        gchar *slash;
+                        gchar *pattern;
+                        gchar *replacement;
+                        gboolean global;
+
+                        var_name = g_strndup(start,
+                                             (gsize)(op_pos - start));
+                        global = (op_char2 == '/');
+                        spec = g_strndup(
+                            op_pos + (global ? 2 : 1),
+                            (gsize)(close_brace - op_pos - (global ? 2 : 1)));
+
+                        slash = strchr(spec, '/');
+                        if (slash != NULL) {
+                            pattern = g_strndup(spec,
+                                                (gsize)(slash - spec));
+                            replacement = g_strdup(slash + 1);
+                        } else {
+                            pattern = g_strdup(spec);
+                            replacement = g_strdup("");
+                        }
+
+                        value = bacon_environment_get(env, var_name);
+                        if (value != NULL) {
+                            if (global) {
+                                /* Replace all occurrences */
+                                gchar **parts;
+
+                                parts = g_strsplit(value, pattern, -1);
+                                if (parts != NULL) {
+                                    gchar *joined;
+
+                                    joined = g_strjoinv(replacement, parts);
+                                    g_string_append(result, joined);
+                                    g_free(joined);
+                                    g_strfreev(parts);
+                                }
+                            } else {
+                                /* Replace first occurrence */
+                                const gchar *found;
+
+                                found = strstr(value, pattern);
+                                if (found != NULL) {
+                                    g_string_append_len(result, value,
+                                                        (gssize)(found - value));
+                                    g_string_append(result, replacement);
+                                    g_string_append(result,
+                                                    found + strlen(pattern));
+                                } else {
+                                    g_string_append(result, value);
+                                }
+                            }
+                        }
+                        g_free(var_name);
+                        g_free(spec);
+                        g_free(pattern);
+                        g_free(replacement);
+                    } else if (op_char == '^') {
+                        /* ${var^} uppercase first, ${var^^} uppercase all */
+                        var_name = g_strndup(start,
+                                             (gsize)(op_pos - start));
+                        value = bacon_environment_get(env, var_name);
+                        if (value != NULL) {
+                            if (op_char2 == '^') {
+                                gchar *upper;
+
+                                upper = g_ascii_strup(value, -1);
+                                g_string_append(result, upper);
+                                g_free(upper);
+                            } else {
+                                if (value[0] != '\0') {
+                                    g_string_append_c(result,
+                                                      g_ascii_toupper(value[0]));
+                                    g_string_append(result, value + 1);
+                                }
+                            }
+                        }
+                        g_free(var_name);
+                    } else if (op_char == ',') {
+                        /* ${var,} lowercase first, ${var,,} lowercase all */
+                        var_name = g_strndup(start,
+                                             (gsize)(op_pos - start));
+                        value = bacon_environment_get(env, var_name);
+                        if (value != NULL) {
+                            if (op_char2 == ',') {
+                                gchar *lower;
+
+                                lower = g_ascii_strdown(value, -1);
+                                g_string_append(result, lower);
+                                g_free(lower);
+                            } else {
+                                if (value[0] != '\0') {
+                                    g_string_append_c(result,
+                                                      g_ascii_tolower(value[0]));
+                                    g_string_append(result, value + 1);
+                                }
+                            }
+                        }
+                        g_free(var_name);
                     }
-
-                    g_free(var_name);
-                    g_free(def_value);
-                } else {
-                    var_name = g_strndup(start,
-                                         (gsize)(close_brace - start));
-                    value = bacon_environment_get(env, var_name);
-                    if (value != NULL)
-                        g_string_append(result, value);
-                    g_free(var_name);
                 }
 
                 p = close_brace + 1;
@@ -700,6 +1140,547 @@ bacon_parser_expand_tilde(BaconParser  *self,
 
         g_string_append_c(result, *p);
         p++;
+    }
+
+    return g_string_free(result, FALSE);
+}
+
+/* ---- Brace expansion ---- */
+
+/**
+ * expand_brace_seq:
+ * @start: sequence start value
+ * @end_val: sequence end value
+ * @incr: increment (can be negative)
+ *
+ * Generates a sequence expansion {start..end[..incr]}.
+ * Returns: (transfer full): a #GPtrArray of strings
+ */
+static GPtrArray *
+expand_brace_seq(glong start,
+                 glong end_val,
+                 glong incr)
+{
+    GPtrArray *items;
+    glong i;
+
+    items = g_ptr_array_new_with_free_func(g_free);
+
+    if (incr == 0)
+        incr = (start <= end_val) ? 1 : -1;
+
+    if (incr > 0) {
+        for (i = start; i <= end_val; i += incr)
+            g_ptr_array_add(items, g_strdup_printf("%ld", i));
+    } else {
+        for (i = start; i >= end_val; i += incr)
+            g_ptr_array_add(items, g_strdup_printf("%ld", i));
+    }
+
+    return items;
+}
+
+/**
+ * expand_brace_char_seq:
+ *
+ * Generates a character sequence expansion {a..z[..incr]}.
+ */
+static GPtrArray *
+expand_brace_char_seq(gchar start,
+                      gchar end_val,
+                      gint  incr)
+{
+    GPtrArray *items;
+    gchar c;
+
+    items = g_ptr_array_new_with_free_func(g_free);
+
+    if (incr == 0)
+        incr = (start <= end_val) ? 1 : -1;
+
+    if (incr > 0) {
+        for (c = start; c <= end_val; c = (gchar)(c + incr))
+            g_ptr_array_add(items, g_strdup_printf("%c", c));
+    } else {
+        for (c = start; c >= end_val; c = (gchar)(c + incr))
+            g_ptr_array_add(items, g_strdup_printf("%c", c));
+    }
+
+    return items;
+}
+
+/**
+ * find_matching_brace:
+ *
+ * Finds the matching closing brace, respecting nesting.
+ */
+static const gchar *
+find_matching_brace(const gchar *p,
+                    const gchar *end)
+{
+    gint depth;
+
+    depth = 1;
+    while (p < end && depth > 0) {
+        if (*p == '{')
+            depth++;
+        else if (*p == '}')
+            depth--;
+        if (depth > 0)
+            p++;
+    }
+
+    return (depth == 0) ? p : NULL;
+}
+
+/**
+ * split_brace_items:
+ *
+ * Splits a brace body on commas, respecting nested braces.
+ */
+static GPtrArray *
+split_brace_items(const gchar *start,
+                  const gchar *end)
+{
+    GPtrArray *items;
+    const gchar *p;
+    const gchar *item_start;
+    gint depth;
+
+    items = g_ptr_array_new_with_free_func(g_free);
+    p = start;
+    item_start = start;
+    depth = 0;
+
+    while (p < end) {
+        if (*p == '{') {
+            depth++;
+        } else if (*p == '}') {
+            depth--;
+        } else if (*p == ',' && depth == 0) {
+            g_ptr_array_add(items,
+                            g_strndup(item_start, (gsize)(p - item_start)));
+            item_start = p + 1;
+        }
+        p++;
+    }
+
+    g_ptr_array_add(items,
+                    g_strndup(item_start, (gsize)(end - item_start)));
+
+    return items;
+}
+
+gchar *
+bacon_parser_expand_braces(BaconParser  *self,
+                           const gchar *text)
+{
+    GString *result;
+    const gchar *p;
+    const gchar *end;
+
+    g_return_val_if_fail(BACON_IS_PARSER(self), NULL);
+    g_return_val_if_fail(text != NULL, NULL);
+
+    /* Quick check: no braces? */
+    if (strchr(text, '{') == NULL)
+        return g_strdup(text);
+
+    result = g_string_new(NULL);
+    p = text;
+    end = text + strlen(text);
+
+    while (p < end) {
+        if (*p == '{') {
+            const gchar *close;
+            const gchar *brace_start;
+            const gchar *prefix_start;
+            gchar *prefix;
+            gchar *suffix_str;
+
+            close = find_matching_brace(p + 1, end);
+            if (close == NULL) {
+                g_string_append_c(result, *p);
+                p++;
+                continue;
+            }
+
+            brace_start = p + 1;
+
+            /* Extract prefix (everything in result so far for this word) */
+            {
+                glong rs;
+
+                rs = (glong)result->len - 1;
+                while (rs >= 0 && result->str[rs] != ' ' &&
+                       result->str[rs] != '\t')
+                    rs--;
+                prefix_start = result->str + rs + 1;
+                prefix = g_strdup(prefix_start);
+                g_string_truncate(result,
+                                  (gsize)(prefix_start - result->str));
+            }
+
+            /* Extract suffix after close brace */
+            {
+                const gchar *suf;
+
+                suf = close + 1;
+                {
+                    const gchar *suf_end;
+
+                    suf_end = suf;
+                    while (suf_end < end && *suf_end != ' ' &&
+                           *suf_end != '\t')
+                        suf_end++;
+                    suffix_str = g_strndup(suf, (gsize)(suf_end - suf));
+                    p = suf_end;
+                }
+            }
+
+            /* Check for sequence: {start..end[..incr]} */
+            {
+                const gchar *dots;
+
+                dots = strstr(brace_start, "..");
+                if (dots != NULL && dots < close) {
+                    gchar *first_s;
+                    const gchar *dots2;
+
+                    first_s = g_strndup(brace_start,
+                                        (gsize)(dots - brace_start));
+                    dots2 = strstr(dots + 2, "..");
+
+                    /* Character sequence: {a..z} */
+                    if (strlen(first_s) == 1 && g_ascii_isalpha(first_s[0])) {
+                        gchar end_c;
+                        gint incr_val = 0;
+
+                        if (dots2 != NULL && dots2 < close) {
+                            gchar *ec;
+
+                            ec = g_strndup(dots + 2,
+                                           (gsize)(dots2 - dots - 2));
+                            end_c = ec[0];
+                            incr_val = atoi(dots2 + 2);
+                            g_free(ec);
+                        } else {
+                            gchar *ec;
+
+                            ec = g_strndup(dots + 2,
+                                           (gsize)(close - dots - 2));
+                            end_c = ec[0];
+                            g_free(ec);
+                        }
+
+                        if (g_ascii_isalpha(end_c)) {
+                            GPtrArray *items;
+                            guint ii;
+
+                            items = expand_brace_char_seq(first_s[0],
+                                                          end_c, incr_val);
+                            for (ii = 0; ii < items->len; ii++) {
+                                if (ii > 0)
+                                    g_string_append_c(result, ' ');
+                                g_string_append(result, prefix);
+                                g_string_append(result,
+                                    g_ptr_array_index(items, ii));
+                                g_string_append(result, suffix_str);
+                            }
+                            g_ptr_array_unref(items);
+                            g_free(prefix);
+                            g_free(suffix_str);
+                            g_free(first_s);
+                            continue;
+                        }
+                    }
+
+                    /* Numeric sequence: {1..10} */
+                    {
+                        gchar *endptr;
+                        glong start_val;
+
+                        start_val = strtol(first_s, &endptr, 10);
+                        if (*endptr == '\0') {
+                            glong end_val2;
+                            glong incr2 = 0;
+
+                            if (dots2 != NULL && dots2 < close) {
+                                gchar *ev;
+
+                                ev = g_strndup(dots + 2,
+                                               (gsize)(dots2 - dots - 2));
+                                end_val2 = strtol(ev, NULL, 10);
+                                {
+                                    gchar *iv;
+
+                                    iv = g_strndup(dots2 + 2,
+                                                   (gsize)(close - dots2 - 2));
+                                    incr2 = strtol(iv, NULL, 10);
+                                    g_free(iv);
+                                }
+                                g_free(ev);
+                            } else {
+                                gchar *ev;
+
+                                ev = g_strndup(dots + 2,
+                                               (gsize)(close - dots - 2));
+                                end_val2 = strtol(ev, NULL, 10);
+                                g_free(ev);
+                            }
+
+                            {
+                                GPtrArray *items;
+                                guint ii;
+
+                                items = expand_brace_seq(start_val, end_val2,
+                                                          incr2);
+                                for (ii = 0; ii < items->len; ii++) {
+                                    if (ii > 0)
+                                        g_string_append_c(result, ' ');
+                                    g_string_append(result, prefix);
+                                    g_string_append(result,
+                                        g_ptr_array_index(items, ii));
+                                    g_string_append(result, suffix_str);
+                                }
+                                g_ptr_array_unref(items);
+                            }
+                            g_free(prefix);
+                            g_free(suffix_str);
+                            g_free(first_s);
+                            continue;
+                        }
+                    }
+                    g_free(first_s);
+                }
+            }
+
+            /* Comma-separated: {a,b,c} */
+            {
+                GPtrArray *items;
+
+                items = split_brace_items(brace_start, close);
+                if (items->len > 1) {
+                    guint ii;
+
+                    for (ii = 0; ii < items->len; ii++) {
+                        if (ii > 0)
+                            g_string_append_c(result, ' ');
+                        g_string_append(result, prefix);
+                        g_string_append(result,
+                            g_ptr_array_index(items, ii));
+                        g_string_append(result, suffix_str);
+                    }
+                } else {
+                    /* Single item — no expansion */
+                    g_string_append(result, prefix);
+                    g_string_append_c(result, '{');
+                    g_string_append(result, g_ptr_array_index(items, 0));
+                    g_string_append_c(result, '}');
+                    g_string_append(result, suffix_str);
+                }
+                g_ptr_array_unref(items);
+            }
+
+            g_free(prefix);
+            g_free(suffix_str);
+            continue;
+        }
+
+        g_string_append_c(result, *p);
+        p++;
+    }
+
+    return g_string_free(result, FALSE);
+}
+
+/* ---- History expansion ---- */
+
+gchar *
+bacon_parser_expand_history(BaconParser  *self,
+                            const gchar *text,
+                            BaconHistory *history)
+{
+    GString *result;
+    const gchar *p;
+    const gchar *end;
+
+    g_return_val_if_fail(BACON_IS_PARSER(self), NULL);
+    g_return_val_if_fail(text != NULL, NULL);
+
+    if (text[0] == '\0' || strchr(text, '!') == NULL)
+        return g_strdup(text);
+
+    result = g_string_new(NULL);
+    p = text;
+    end = text + strlen(text);
+
+    while (p < end) {
+        /* Skip escaped ! */
+        if (*p == '\\' && (p + 1) < end && *(p + 1) == '!') {
+            g_string_append_c(result, '!');
+            p += 2;
+            continue;
+        }
+
+        /* Skip ! inside single quotes */
+        if (*p == '\'') {
+            g_string_append_c(result, *p);
+            p++;
+            while (p < end && *p != '\'') {
+                g_string_append_c(result, *p);
+                p++;
+            }
+            if (p < end) {
+                g_string_append_c(result, *p);
+                p++;
+            }
+            continue;
+        }
+
+        if (*p != '!') {
+            g_string_append_c(result, *p);
+            p++;
+            continue;
+        }
+
+        /* ! at this point */
+        p++;
+        if (p >= end) {
+            g_string_append_c(result, '!');
+            break;
+        }
+
+        if (*p == '!') {
+            /* !! — last command */
+            guint hlen;
+
+            hlen = bacon_history_get_length(history);
+            if (hlen > 0) {
+                const gchar *last;
+
+                last = bacon_history_get(history, hlen - 1);
+                if (last != NULL)
+                    g_string_append(result, last);
+            }
+            p++;
+        } else if (*p == '$') {
+            /* !$ — last argument of last command */
+            guint hlen;
+
+            hlen = bacon_history_get_length(history);
+            if (hlen > 0) {
+                const gchar *last;
+
+                last = bacon_history_get(history, hlen - 1);
+                if (last != NULL) {
+                    const gchar *sp;
+
+                    sp = strrchr(last, ' ');
+                    if (sp != NULL)
+                        g_string_append(result, sp + 1);
+                    else
+                        g_string_append(result, last);
+                }
+            }
+            p++;
+        } else if (*p == '^') {
+            /* !^ — first argument of last command */
+            guint hlen;
+
+            hlen = bacon_history_get_length(history);
+            if (hlen > 0) {
+                const gchar *last;
+
+                last = bacon_history_get(history, hlen - 1);
+                if (last != NULL) {
+                    const gchar *sp;
+
+                    sp = strchr(last, ' ');
+                    if (sp != NULL) {
+                        const gchar *arg_start;
+                        const gchar *arg_end;
+
+                        arg_start = sp + 1;
+                        while (*arg_start == ' ') arg_start++;
+                        arg_end = strchr(arg_start, ' ');
+                        if (arg_end != NULL)
+                            g_string_append_len(result, arg_start,
+                                                (gssize)(arg_end - arg_start));
+                        else
+                            g_string_append(result, arg_start);
+                    }
+                }
+            }
+            p++;
+        } else if (*p == '*') {
+            /* !* — all arguments of last command */
+            guint hlen;
+
+            hlen = bacon_history_get_length(history);
+            if (hlen > 0) {
+                const gchar *last;
+
+                last = bacon_history_get(history, hlen - 1);
+                if (last != NULL) {
+                    const gchar *sp;
+
+                    sp = strchr(last, ' ');
+                    if (sp != NULL) {
+                        while (*sp == ' ') sp++;
+                        g_string_append(result, sp);
+                    }
+                }
+            }
+            p++;
+        } else if (*p == '-' || g_ascii_isdigit(*p)) {
+            /* !N or !-N — history by number */
+            gchar *endptr;
+            glong n;
+
+            n = strtol(p, &endptr, 10);
+            if (endptr > p) {
+                guint hlen;
+
+                hlen = bacon_history_get_length(history);
+                if (hlen > 0) {
+                    guint idx;
+                    const gchar *entry;
+
+                    if (n >= 0)
+                        idx = (guint)n;
+                    else
+                        idx = (guint)((glong)hlen + n);
+                    entry = bacon_history_get(history, idx);
+                    if (entry != NULL)
+                        g_string_append(result, entry);
+                }
+                p = endptr;
+            } else {
+                g_string_append_c(result, '!');
+            }
+        } else if (g_ascii_isalpha(*p)) {
+            /* !string — most recent command starting with string */
+            const gchar *start_s;
+            gchar *pfx;
+            GPtrArray *matches;
+
+            start_s = p;
+            while (p < end && g_ascii_isalnum(*p))
+                p++;
+            pfx = g_strndup(start_s, (gsize)(p - start_s));
+            matches = bacon_history_search_prefix(history, pfx);
+            if (matches != NULL) {
+                if (matches->len > 0)
+                    g_string_append(result,
+                                    g_ptr_array_index(matches, 0));
+                g_ptr_array_unref(matches);
+            }
+            g_free(pfx);
+        } else {
+            /* Not a history expansion */
+            g_string_append_c(result, '!');
+        }
     }
 
     return g_string_free(result, FALSE);

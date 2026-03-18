@@ -64,13 +64,18 @@ static gchar *
 run_git_command(const gchar *cmd)
 {
     gchar  *out = NULL;
+    gchar  *err = NULL;
     gint    status;
 
-    if (!g_spawn_command_line_sync(cmd, &out, NULL, &status, NULL))
+    /* Capture stderr to prevent git errors from leaking to the terminal
+     * (e.g. "fatal: not a git repository" on first tab press) */
+    if (!g_spawn_command_line_sync(cmd, &out, &err, &status, NULL))
     {
         g_free(out);
+        g_free(err);
         return NULL;
     }
+    g_free(err);
 
     if (!g_spawn_check_wait_status(status, NULL))
     {

@@ -745,6 +745,11 @@ readline_completion(const char *text,
     /* Suppress default filename completion when our generator returns NULL */
     rl_attempted_completion_over = 1;
 
+    /* Don't let readline append a space after completions — it breaks
+     * path continuation (e.g. tabbing through ~/.config/nvim/).
+     * Users add their own space when done. */
+    rl_completion_suppress_append = 1;
+
     return rl_completion_matches(text, readline_generator);
 }
 
@@ -769,6 +774,5 @@ bacon_tab_complete_init(BaconShell *shell)
     rl_completer_word_break_characters =
         " \t\n|&;()<>\"'`";
 
-    /* Don't append space after completing a directory (we add / ourselves) */
-    rl_completion_suppress_append = 0;
+    /* rl_completion_suppress_append is set dynamically in readline_completion() */
 }

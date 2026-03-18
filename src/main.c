@@ -35,6 +35,15 @@
 #include "commands/bacon-type-command.h"
 #include "commands/bacon-set-command.h"
 #include "commands/bacon-exit-command.h"
+#include "commands/bacon-echo-command.h"
+#include "commands/bacon-printf-command.h"
+#include "commands/bacon-read-command.h"
+#include "commands/bacon-test-command.h"
+#include "commands/bacon-eval-command.h"
+#include "commands/bacon-trap-command.h"
+#include "commands/bacon-wait-command.h"
+#include "commands/bacon-unalias-command.h"
+#include "commands/bacon-umask-command.h"
 #include "module/bacon-module-manager.h"
 #include "boxed/bacon-token.h"
 
@@ -242,6 +251,46 @@ register_builtins(BaconShell *shell)
 
     cmd = BACON_COMMAND(bacon_exit_command_new());
     bacon_shell_register_builtin(shell, "exit", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_echo_command_new());
+    bacon_shell_register_builtin(shell, "echo", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_printf_command_new());
+    bacon_shell_register_builtin(shell, "printf", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_read_command_new());
+    bacon_shell_register_builtin(shell, "read", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_test_command_new());
+    bacon_shell_register_builtin(shell, "test", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_test_command_new());
+    bacon_shell_register_builtin(shell, "[", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_eval_command_new());
+    bacon_shell_register_builtin(shell, "eval", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_trap_command_new());
+    bacon_shell_register_builtin(shell, "trap", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_wait_command_new());
+    bacon_shell_register_builtin(shell, "wait", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_unalias_command_new());
+    bacon_shell_register_builtin(shell, "unalias", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_umask_command_new());
+    bacon_shell_register_builtin(shell, "umask", cmd);
     g_object_unref(cmd);
 }
 

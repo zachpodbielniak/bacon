@@ -69,6 +69,15 @@ LIB_SRCS := \
 	src/commands/bacon-type-command.c \
 	src/commands/bacon-set-command.c \
 	src/commands/bacon-exit-command.c \
+	src/commands/bacon-echo-command.c \
+	src/commands/bacon-printf-command.c \
+	src/commands/bacon-read-command.c \
+	src/commands/bacon-test-command.c \
+	src/commands/bacon-eval-command.c \
+	src/commands/bacon-trap-command.c \
+	src/commands/bacon-wait-command.c \
+	src/commands/bacon-unalias-command.c \
+	src/commands/bacon-umask-command.c \
 	src/executables/bacon-external-command.c \
 	src/executables/bacon-crispy-command.c \
 	src/executables/bacon-bash-eval.c \

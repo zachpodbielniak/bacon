@@ -104,6 +104,35 @@ GPtrArray *bacon_parser_expand_glob (BaconParser  *self,
 gchar *bacon_parser_expand_tilde (BaconParser  *self,
                                    const gchar *text);
 
+/**
+ * bacon_parser_expand_braces:
+ * @self: a #BaconParser
+ * @text: the text containing brace expressions
+ *
+ * Expands brace expressions ({a,b,c}, {1..10}, {a..z}) in @text.
+ *
+ * Returns: (transfer full): a newly-allocated string with braces
+ *     expanded.  Free with g_free().
+ */
+gchar *bacon_parser_expand_braces (BaconParser  *self,
+                                    const gchar *text);
+
+/**
+ * bacon_parser_expand_history:
+ * @self: a #BaconParser
+ * @text: the text containing history references
+ * @history: the #BaconHistory to look up entries in
+ *
+ * Expands history references (!!, !$, !^, !*, !N, !-N, !string)
+ * in @text.
+ *
+ * Returns: (transfer full): a newly-allocated string with history
+ *     expanded.  Free with g_free().
+ */
+gchar *bacon_parser_expand_history (BaconParser  *self,
+                                     const gchar *text,
+                                     BaconHistory *history);
+
 G_END_DECLS
 
 #endif /* BACON_PARSER_H */

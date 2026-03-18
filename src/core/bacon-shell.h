@@ -118,6 +118,24 @@ void bacon_shell_remove_alias (BaconShell   *self,
                                 const gchar *name);
 
 /**
+ * bacon_shell_has_alias:
+ * @self: a #BaconShell
+ * @name: the alias name to check
+ *
+ * Returns: %TRUE if @name is a defined alias
+ */
+gboolean bacon_shell_has_alias (BaconShell   *self,
+                                 const gchar *name);
+
+/**
+ * bacon_shell_clear_aliases:
+ * @self: a #BaconShell
+ *
+ * Removes all defined aliases.
+ */
+void bacon_shell_clear_aliases (BaconShell *self);
+
+/**
  * bacon_shell_foreach_alias:
  * @self: a #BaconShell
  * @func: callback invoked for each alias (key=name, value=expansion)
