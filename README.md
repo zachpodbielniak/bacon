@@ -23,10 +23,16 @@ Write a shell function in C, run it immediately, pipe it into `grep`, chain it w
 - **Plugin modules** — GInterface-based hook system with auto-discovery and priority dispatch (13 hook interfaces, 20+ hook points)
 - **Crispy integration** — on-the-fly C compilation with SHA256 caching, instant warm runs
 - **Job control** — background jobs, fg/bg, signal handling
+- **Shell builtins** — full set: `cd`, `export`, `alias`, `echo`, `printf`, `read`, `test`/`[`, `eval`, `trap`, `wait`, `unalias`, `umask`, `set`, `source`/`.`, `history`, `jobs`, `type`, `exit`
+- **Control flow** — `if/elif/else/fi`, `for/do/done`, `while/until/do/done`, `case/esac`, shell functions
+- **Expansions** — brace expansion `{a,b,c}` / `{1..10}` / `{a..z}`, history expansion `!!`/`!$`/`!N`, variable string manipulation `${VAR:-default}` / `${VAR#pat}` / `${VAR^^}` etc., ANSI-C quoting `$'...'`
+- **CDPATH** — colon-separated directory search list for `cd`, with tab completion support
+- **Editing modes** — readline vi mode (`set -o vi`) and emacs mode (`set -o emacs`)
 - **Debugging** — `-x` trace mode, `--gdb` for stepping through C functions, `--generate-c` to inspect generated code, `--dump-tokens`/`--dump-ast` for parser debugging
 - **POSIX-ish** — variable expansion, globbing, redirections, pipes, quoting, heredocs
 - **XDG compliant** — config in `~/.config/bacon/`, data in `~/.local/share/bacon/`, cache in `~/.cache/bacon/`
 - **Login shell ready** — can be set as `/etc/shells` login shell
+- **`$BACON_ARGS`** — extra launch flags via environment, for `$SHELL` invocations
 
 ## Quick Start
 
@@ -53,16 +59,21 @@ make
 
 ### Dependencies
 
-**Required:** GLib/GObject/GIO/GModule, readline
+**Required:** GLib/GObject/GIO/GModule, readline, json-glib, libyaml
 
 **Fedora:**
 ```bash
-sudo dnf install gcc make glib2-devel readline-devel
+sudo dnf install gcc make glib2-devel readline-devel json-glib-devel libyaml-devel
+```
+
+Or use the built-in target:
+```bash
+make install-deps
 ```
 
 **Ubuntu/Debian:**
 ```bash
-sudo apt install build-essential libglib2.0-dev libreadline-dev
+sudo apt install build-essential libglib2.0-dev libreadline-dev libjson-glib-dev libyaml-dev
 ```
 
 **Arch:**
@@ -74,7 +85,21 @@ Bundled submodules (pulled automatically with `--recurse-submodules`):
 - **crispy** — the C compilation engine
 - **yaml-glib** — YAML parsing for config files
 
-## Scripts
+## Usage
+
+### Interactive REPL
+
+```
+bacon> echo hello world
+hello world
+bacon> set -o vi
+bacon> for i in a b c; do echo $i; done
+a
+b
+c
+```
+
+### Scripts
 
 bacon scripts use the `.strip` extension (a strip of bacon). Scripts can be executed directly with a shebang:
 
@@ -95,7 +120,42 @@ Or pass it directly:
 bacon deploy.strip
 ```
 
-A `.strip` is a mix of anything — C function calls, bash one-liners, external commands, pipes — all in one file.
+### One-liners
+
+```bash
+bacon -c "echo hello from bacon"
+```
+
+### Command-Line Options
+
+| Flag | Description |
+|------|-------------|
+| `-c COMMAND` | Execute COMMAND and exit |
+| `-i` | Force interactive mode |
+| `-l` | Login shell mode |
+| `-x` | Trace mode (print commands before execution) |
+| `-e` | Exit on error |
+| `-u` | Error on undefined variables |
+| `-o OPTION` | Set a shell option (`pipefail`, `vi`, `emacs`, etc.) |
+| `--norc` | Don't read RC files |
+| `--gdb SCRIPT` | Compile C script and launch under gdb |
+| `--generate-c NAME` | Print the generated C source for a function |
+| `--dump-tokens LINE` | Tokenize LINE and dump the token stream |
+| `--dump-ast LINE` | Parse LINE and dump the AST |
+| `-M PATH` | Add a module search path |
+| `-v` / `--version` | Print version and exit |
+| `--license` | Print license and exit |
+
+### `$BACON_ARGS`
+
+Set extra launch flags via the environment — useful when bacon is invoked as `$SHELL` by tools (terminal emulators, tmux, screen, etc.) that don't pass custom arguments:
+
+```bash
+# Always start as a login shell with no RC files, regardless of how bacon is invoked
+export BACON_ARGS="--login --norc"
+```
+
+The contents of `$BACON_ARGS` are parsed with shell quoting rules and **appended to** any CLI args already present. Both sets are processed identically.
 
 ## Writing C Shell Functions
 
@@ -123,6 +183,153 @@ Hello, Zach!
 ```
 
 Functions are compiled on first use and cached by content hash — subsequent calls are instant.
+
+## Shell Language Features
+
+### Variable Expansion
+
+| Syntax | Effect |
+|--------|--------|
+| `$VAR` / `${VAR}` | Simple expansion |
+| `${#VAR}` | String length |
+| `${VAR:-default}` | Use default if unset/empty |
+| `${VAR:=default}` | Assign default if unset/empty |
+| `${VAR:+value}` | Use value if set |
+| `${VAR:?message}` | Error if unset/empty |
+| `${VAR:offset}` | Substring from offset |
+| `${VAR:offset:length}` | Substring with length |
+| `${VAR#pattern}` | Strip shortest prefix match |
+| `${VAR##pattern}` | Strip longest prefix match |
+| `${VAR%pattern}` | Strip shortest suffix match |
+| `${VAR%%pattern}` | Strip longest suffix match |
+| `${VAR/pat/rep}` | Replace first occurrence |
+| `${VAR//pat/rep}` | Replace all occurrences |
+| `${VAR^}` | Uppercase first character |
+| `${VAR^^}` | Uppercase all |
+| `${VAR,}` | Lowercase first character |
+| `${VAR,,}` | Lowercase all |
+| `$1`, `$2`, ... | Positional parameters (in functions) |
+
+### Brace Expansion
+
+```bash
+echo {a,b,c}          # a b c
+echo file.{c,h}       # file.c file.h
+echo {1..5}           # 1 2 3 4 5
+echo {1..10..2}       # 1 3 5 7 9
+echo {a..f}           # a b c d e f
+```
+
+### History Expansion
+
+| Syntax | Effect |
+|--------|--------|
+| `!!` | Last command |
+| `!$` | Last argument of previous command |
+| `!^` | First argument of previous command |
+| `!*` | All arguments of previous command |
+| `!N` | Command number N |
+| `!-N` | N commands back |
+| `!string` | Most recent command starting with string |
+
+### ANSI-C Quoting
+
+```bash
+echo $'hello\nworld'   # newline
+echo $'\t'             # tab
+echo $'\x41'           # hex: A
+echo $'\101'           # octal: A
+```
+
+### Control Flow
+
+```bash
+# If / elif / else
+if test -f file.txt; then
+    echo "exists"
+elif test -d file.txt; then
+    echo "is a dir"
+else
+    echo "not found"
+fi
+
+# For loop
+for i in one two three; do
+    echo $i
+done
+
+# While loop
+while test -f /tmp/lockfile; do
+    sleep 1
+done
+
+# Until loop
+until test -f /tmp/ready; do
+    sleep 1
+done
+
+# Case statement
+case $1 in
+    start|begin)  echo "starting" ;;
+    stop|end)     echo "stopping" ;;
+    *)            echo "unknown"  ;;
+esac
+
+# Shell functions
+greet() {
+    echo "Hello, $1!"
+}
+greet world
+```
+
+### Shell Builtins
+
+| Builtin | Description |
+|---------|-------------|
+| `cd [DIR]` | Change directory. Searches `$CDPATH` for relative paths. |
+| `export [NAME[=VALUE]]` | Set/mark variables for export |
+| `alias [NAME[=VALUE]]` | Define or list aliases |
+| `unalias NAME` | Remove an alias |
+| `echo [-n] [-e] [TEXT]` | Print text. `-n` no newline, `-e` escape sequences. |
+| `printf FORMAT [ARGS]` | Formatted output |
+| `read [-r] [-p PROMPT] VAR` | Read input into variable |
+| `test EXPR` / `[ EXPR ]` | Evaluate conditional expressions |
+| `eval [CMD]` | Evaluate string as shell command |
+| `set [-/+oxeunv] [-o OPTION]` | Set/unset shell options and flags |
+| `source FILE` / `. FILE` | Source a script file |
+| `history [N]` | Show command history |
+| `jobs` | List background jobs |
+| `type NAME` | Show type of command |
+| `trap CMD SIGNAL` | Set signal handler |
+| `wait [PID]` | Wait for background jobs |
+| `umask [MODE]` | Get/set file creation mask |
+| `exit [N]` | Exit the shell with status N |
+
+### The `set` Builtin
+
+| Option | Short | Description |
+|--------|-------|-------------|
+| `-o errexit` | `-e` | Exit on non-zero exit status |
+| `-o nounset` | `-u` | Error on undefined variables |
+| `-o xtrace` | `-x` | Print commands before execution |
+| `-o verbose` | `-v` | Print input lines as read |
+| `-o noexec` | `-n` | Parse but don't execute |
+| `-o pipefail` | | Pipeline fails if any stage fails |
+| `-o vi` | | readline vi editing mode |
+| `-o emacs` | | readline emacs editing mode (default) |
+
+Use `set +o OPTION` or `set +FLAG` to unset.
+
+### CDPATH
+
+`cd` searches `$CDPATH` (colon-separated directory list) when the target is a relative path not starting with `/` or `.`:
+
+```bash
+export CDPATH="$HOME/projects:/srv/www"
+cd myproject     # finds $HOME/projects/myproject
+```
+
+Tab completion is CDPATH-aware — `cd <TAB>` completes from both the current directory and all `$CDPATH` entries, including subdirectories.
 
 ## Bash Integration
 
@@ -231,21 +438,31 @@ bacon --dump-tokens "greet Zach | !tr a-z A-Z"
 bacon --dump-ast "greet Zach | !tr a-z A-Z"
 ```
 
+## RC Files
+
+| File | When sourced |
+|------|-------------|
+| `~/.bacon_profile` | Login shells (falls back to `~/.profile` if absent) |
+| `~/.baconrc` | Interactive and login shells |
+| `$BACON_ENV` | Non-interactive shells (if set) |
+
+Skip RC files with `--norc`.
+
 ## Project Structure
 
 ```
 bacon/
 ├── src/
-│   ├── main.c                  # Entry point
+│   ├── main.c                  # Entry point, CLI parsing, $BACON_ARGS
 │   ├── bacon.h                  # Public umbrella header
 │   ├── core/                   # Shell, parser, pipeline, config, jobs, history
-│   ├── commands/               # Built-in commands (cd, alias, export, jobs, ...)
+│   ├── commands/               # Built-in commands (cd, alias, export, echo, ...)
 │   ├── executables/            # Executable types (external, crispy, bash-eval, alias)
 │   ├── interfaces/             # 13 GInterfaces for the hook system
 │   ├── module/                 # Module base class and manager
 │   └── boxed/                  # GBoxed types (tokens, completions, redirections, ...)
 ├── modules/                    # First-party plugin modules
-├── tests/                      # GLib GTest suite
+├── tests/                      # GLib GTest suite (282 tests across 15 suites)
 ├── deps/                       # Bundled submodules (crispy, yaml-glib)
 ├── examples/                   # Example functions and configs
 ├── data/                       # Desktop files, shell registration
@@ -261,11 +478,24 @@ bacon/
 bacon is built on the GObject type system. Everything is an object with a well-defined type hierarchy:
 
 - **BaconShell** — the top-level shell object, owns the GLib main loop, readline integration, and dispatches input through the pipeline
-- **BaconParser** — tokenizer and AST builder, handles quoting, variable expansion, globbing, heredocs, and pipe syntax
+- **BaconParser** — tokenizer and AST builder, handles quoting, variable expansion (including all `${VAR...}` forms), brace expansion, history expansion, ANSI-C quoting, globbing, redirections, and pipe syntax
 - **BaconPipeline** — a chain of pipeline stages, each wrapping a BaconExecutable, with I/O redirection and job control
 - **BaconExecutable** — a GInterface implemented by everything that can run: BaconExternalCommand, BaconCrispyCommand, BaconBashEval, BaconAliasExec
 - **BaconModule** — abstract base class for plugins; concrete modules implement hook GInterfaces
 - **BaconModuleManager** — discovers, loads, and manages modules; dispatches hook calls by priority
+
+### Expansion Pipeline Order
+
+Input passes through these stages in order before reaching the parser:
+
+1. History expansion (`!!`, `!$`, `!N`, etc.)
+2. Alias expansion
+3. Compound command detection (if/for/while/until/case/functions — before variable expansion so loop variables work correctly)
+4. Variable expansion (`$VAR`, `${VAR:-default}`, `$1`..`$9`, etc.)
+5. Tilde expansion (`~`, `~user`)
+6. Brace expansion (`{a,b,c}`, `{1..10}`)
+7. C code detection (crispy function calls and declarations)
+8. Tokenization and AST parsing
 
 Signals and properties are used throughout for loose coupling — modules observe shell events without the core knowing about any specific module.
 
