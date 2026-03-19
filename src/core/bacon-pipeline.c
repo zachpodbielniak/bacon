@@ -539,13 +539,25 @@ bacon_pipeline_execute(BaconPipeline  *self,
             pids[i] = pid;
             {
                 pid_t pgid;
+                int spg_ret;
+                int tcs_ret;
 
                 pgid = (i == 0) ? pid : pids[0];
-                setpgid(pid, pgid);
+                spg_ret = setpgid(pid, pgid);
+                g_printerr("[bacon-debug] fork: child=%d pgid=%d "
+                            "setpgid=%d (errno=%d) isatty=%d\n",
+                            (int)pid, (int)pgid,
+                            spg_ret, spg_ret < 0 ? errno : 0,
+                            isatty(STDIN_FILENO));
 
                 /* Give terminal to job on first stage only */
-                if (i == 0 && isatty(STDIN_FILENO))
-                    tcsetpgrp(STDIN_FILENO, pgid);
+                if (i == 0 && isatty(STDIN_FILENO)) {
+                    tcs_ret = tcsetpgrp(STDIN_FILENO, pgid);
+                    g_printerr("[bacon-debug] tcsetpgrp(%d, %d) = %d "
+                                "(errno=%d)\n",
+                                STDIN_FILENO, (int)pgid,
+                                tcs_ret, tcs_ret < 0 ? errno : 0);
+                }
             }
         }
     }
@@ -570,9 +582,14 @@ bacon_pipeline_execute(BaconPipeline  *self,
             pid_t result;
             gint code;
 
+            g_printerr("[bacon-debug] waitpid(%d) ...\n",
+                        (int)pids[i]);
             do {
                 result = waitpid(pids[i], &status, 0);
             } while (result == -1 && errno == EINTR);
+            g_printerr("[bacon-debug] waitpid returned %d "
+                        "status=0x%04x\n",
+                        (int)result, status);
 
             if (result > 0 && WIFEXITED(status)) {
                 code = WEXITSTATUS(status);
