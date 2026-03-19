@@ -67,6 +67,7 @@
 #include "commands/bacon-return-command.h"
 #include "commands/bacon-break-command.h"
 #include "commands/bacon-continue-command.h"
+#include "commands/bacon-bind-command.h"
 #include "module/bacon-module-manager.h"
 #include "boxed/bacon-token.h"
 
@@ -409,6 +410,11 @@ register_builtins(BaconShell *shell)
 
     cmd = BACON_COMMAND(bacon_continue_command_new());
     bacon_shell_register_builtin(shell, "continue", cmd);
+    g_object_unref(cmd);
+
+    /* Readline bindings */
+    cmd = BACON_COMMAND(bacon_bind_command_new());
+    bacon_shell_register_builtin(shell, "bind", cmd);
     g_object_unref(cmd);
 
     /* Misc */

@@ -20,6 +20,7 @@
 #define BACON_COMPILATION
 #include "bacon-fzf-module.h"
 #include <interfaces/bacon-command-interceptor.h>
+#include <interfaces/bacon-startup-shutdown.h>
 #include <core/bacon-shell.h>
 #include <core/bacon-history.h>
 #include <core/bacon-pipeline.h>
@@ -27,6 +28,8 @@
 #include <bacon-types.h>
 
 #include <gmodule.h>
+#include <stdio.h>
+#include <readline/readline.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/wait.h>
@@ -42,15 +45,22 @@ struct _BaconFzfModule
 	BaconShell  *shell;        /* weak ref */
 };
 
+/* ── static global for readline callbacks ──────────────────────────── */
+
+static BaconFzfModule *_fzf_instance = NULL;
+
 /* ── forward declarations for interface methods ────────────────────── */
 
 static void bacon_fzf_module_command_interceptor_init(BaconCommandInterceptorInterface *iface);
+static void bacon_fzf_module_startup_shutdown_init(BaconStartupShutdownInterface *iface);
 
 /* ── type registration ─────────────────────────────────────────────── */
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(BaconFzfModule, bacon_fzf_module, BACON_TYPE_MODULE,
 	G_IMPLEMENT_INTERFACE(BACON_TYPE_COMMAND_INTERCEPTOR,
-	                      bacon_fzf_module_command_interceptor_init))
+	                      bacon_fzf_module_command_interceptor_init)
+	G_IMPLEMENT_INTERFACE(BACON_TYPE_STARTUP_SHUTDOWN,
+	                      bacon_fzf_module_startup_shutdown_init))
 
 /* ── helpers ───────────────────────────────────────────────────────── */
 
@@ -176,6 +186,155 @@ build_history_input(BaconShell *shell)
 	}
 
 	return g_string_free(buf, FALSE);
+}
+
+/* ── readline keybinding callbacks ─────────────────────────────────── */
+
+/*
+ * fzf_ctrl_r_handler:
+ *
+ * Readline callback for Ctrl+R: fuzzy history search via fzf.
+ * The selected command is placed into the readline buffer for editing.
+ */
+static int
+fzf_ctrl_r_handler(int count, int key)
+{
+	BaconFzfModule *self;
+	gchar *hist_input;
+	gchar *selection;
+
+	(void)count;
+	(void)key;
+
+	self = _fzf_instance;
+	if (self == NULL || !self->available || self->shell == NULL)
+		return 0;
+
+	hist_input = build_history_input(self->shell);
+
+	/* Save readline state */
+	rl_save_prompt();
+	rl_replace_line("", 0);
+	rl_redisplay();
+
+	selection = run_fzf_with_input(self, hist_input, "--height=40% --reverse --scheme=history");
+	g_free(hist_input);
+
+	rl_restore_prompt();
+
+	if (selection != NULL)
+	{
+		/* Put selected command into readline buffer for editing */
+		rl_replace_line(selection, 0);
+		rl_point = (int)strlen(selection);
+		g_free(selection);
+	}
+
+	rl_redisplay();
+	return 0;
+}
+
+/*
+ * fzf_ctrl_t_handler:
+ *
+ * Readline callback for Ctrl+T: file picker via fzf.
+ * The selected file path is inserted at the current cursor position.
+ */
+static int
+fzf_ctrl_t_handler(int count, int key)
+{
+	BaconFzfModule *self;
+	gchar *find_output = NULL;
+	gint find_status;
+	gchar *selection;
+
+	(void)count;
+	(void)key;
+
+	self = _fzf_instance;
+	if (self == NULL || !self->available)
+		return 0;
+
+	/* Save readline state */
+	rl_save_prompt();
+
+	if (!g_spawn_command_line_sync(
+		"find . -maxdepth 5 -not -path '*/.git/*' 2>/dev/null",
+		&find_output, NULL, &find_status, NULL))
+	{
+		rl_restore_prompt();
+		rl_redisplay();
+		return 0;
+	}
+
+	selection = run_fzf_with_input(self, find_output, "--height=40% --reverse");
+	g_free(find_output);
+
+	rl_restore_prompt();
+
+	if (selection != NULL)
+	{
+		/* Insert selected path at current cursor position */
+		rl_insert_text(selection);
+		g_free(selection);
+	}
+
+	rl_redisplay();
+	return 0;
+}
+
+/*
+ * fzf_alt_c_handler:
+ *
+ * Readline callback for Alt+C: directory jump via fzf.
+ * The selected directory replaces the line with "cd <selection>".
+ */
+static int
+fzf_alt_c_handler(int count, int key)
+{
+	BaconFzfModule *self;
+	gchar *find_output = NULL;
+	gint find_status;
+	gchar *selection;
+
+	(void)count;
+	(void)key;
+
+	self = _fzf_instance;
+	if (self == NULL || !self->available)
+		return 0;
+
+	/* Save readline state */
+	rl_save_prompt();
+	rl_replace_line("", 0);
+	rl_redisplay();
+
+	if (!g_spawn_command_line_sync(
+		"find . -maxdepth 5 -type d -not -path '*/.git/*' 2>/dev/null",
+		&find_output, NULL, &find_status, NULL))
+	{
+		rl_restore_prompt();
+		rl_redisplay();
+		return 0;
+	}
+
+	selection = run_fzf_with_input(self, find_output, "--height=40% --reverse");
+	g_free(find_output);
+
+	rl_restore_prompt();
+
+	if (selection != NULL)
+	{
+		/* Replace line with cd command */
+		gchar *cd_cmd = g_strdup_printf("cd %s", selection);
+		rl_replace_line(cd_cmd, 0);
+		rl_point = (int)strlen(cd_cmd);
+		g_free(cd_cmd);
+		g_free(selection);
+	}
+
+	rl_redisplay();
+	return 0;
 }
 
 /* ── BaconModule virtual methods ────────────────────────────────────── */
@@ -355,6 +514,48 @@ static void
 bacon_fzf_module_command_interceptor_init(BaconCommandInterceptorInterface *iface)
 {
 	iface->intercept_command = bacon_fzf_module_intercept_command;
+}
+
+/* ── BaconStartupShutdown ─────────────────────────────────────────── */
+
+static void
+bacon_fzf_module_on_startup(BaconStartupShutdown *iface,
+                            gpointer              shell)
+{
+	BaconFzfModule *self = BACON_FZF_MODULE(iface);
+
+	self->shell = BACON_SHELL(shell);
+	_fzf_instance = self;
+
+	/* Bind fzf keybindings only if fzf is available */
+	if (self->available)
+	{
+		rl_bind_keyseq("\\C-r", fzf_ctrl_r_handler);
+		rl_bind_keyseq("\\C-t", fzf_ctrl_t_handler);
+		rl_bind_keyseq("\\ec", fzf_alt_c_handler);
+	}
+}
+
+static void
+bacon_fzf_module_on_shutdown(BaconStartupShutdown *iface,
+                             gpointer              shell)
+{
+	(void)shell;
+	(void)iface;
+
+	_fzf_instance = NULL;
+
+	/* Restore default Ctrl+R (reverse history search) */
+	rl_bind_keyseq("\\C-r", rl_named_function("reverse-search-history"));
+	rl_bind_keyseq("\\C-t", (rl_command_func_t *)NULL);
+	rl_bind_keyseq("\\ec", (rl_command_func_t *)NULL);
+}
+
+static void
+bacon_fzf_module_startup_shutdown_init(BaconStartupShutdownInterface *iface)
+{
+	iface->on_startup  = bacon_fzf_module_on_startup;
+	iface->on_shutdown = bacon_fzf_module_on_shutdown;
 }
 
 /* ── GObject lifecycle ─────────────────────────────────────────────── */

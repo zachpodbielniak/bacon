@@ -4565,6 +4565,14 @@ sigint_event_hook(void)
 {
     if (_sigint_received) {
         _sigint_received = 0;
+
+        /*
+         * rl_free_line_state() cleans up any active isearch,
+         * macro execution, or numeric argument state so Ctrl+C
+         * properly aborts reverse-i-search mode.
+         */
+        rl_free_line_state();
+        rl_cleanup_after_signal();
         rl_replace_line("", 0);
         rl_point = 0;
         g_print("\n");

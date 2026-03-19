@@ -17,6 +17,7 @@
 #include "../interfaces/bacon-directory-hook.h"
 #include "../interfaces/bacon-variable-hook.h"
 #include "../interfaces/bacon-job-hook.h"
+#include "../interfaces/bacon-startup-shutdown.h"
 
 #include <gmodule.h>
 #include <string.h>
@@ -103,6 +104,8 @@ static const InterfaceHookMapping interface_hook_map[] =
     { bacon_job_hook_get_type,            BACON_HOOK_JOB_STARTED         },
     { bacon_job_hook_get_type,            BACON_HOOK_JOB_FINISHED        },
     { bacon_job_hook_get_type,            BACON_HOOK_JOB_STOPPED         },
+    { bacon_startup_shutdown_get_type,    BACON_HOOK_STARTUP             },
+    { bacon_startup_shutdown_get_type,    BACON_HOOK_SHUTDOWN            },
     { NULL,                              BACON_HOOK_LAST                }
 };
 
@@ -1204,11 +1207,8 @@ bacon_module_manager_dispatch_startup(
         if (!bacon_module_is_active(entry->module))
             continue;
 
-        /*
-         * The lifecycle interface is not yet defined.  When it is,
-         * this will call the on_startup vfunc.
-         */
-        (void)shell;
+        bacon_startup_shutdown_on_startup(
+            BACON_STARTUP_SHUTDOWN(entry->module), shell);
     }
 }
 
@@ -1231,10 +1231,7 @@ bacon_module_manager_dispatch_shutdown(
         if (!bacon_module_is_active(entry->module))
             continue;
 
-        /*
-         * The lifecycle interface is not yet defined.  When it is,
-         * this will call the on_shutdown vfunc.
-         */
-        (void)shell;
+        bacon_startup_shutdown_on_shutdown(
+            BACON_STARTUP_SHUTDOWN(entry->module), shell);
     }
 }
