@@ -1266,10 +1266,8 @@ compile_c_expression(const gchar *expr)
          "_BIS(x,unsigned long)||_BIS(x,gulong)||" \
          "_BIS(x,guint64)||_BIS(x,gsize), \\\n" \
     "        _bp_uint((unsigned long long)(x)), \\\n" \
-    "    _BCE(_BIS(x,gboolean), \\\n" \
-    "        _bp_str((x)?\"true\":\"false\"), \\\n" \
     "        _bp_int((long long)(x)) \\\n" \
-    "    ))))\n"
+    "    )))\n"
 
 static gchar *
 compile_c_promotion(const gchar *expr)
