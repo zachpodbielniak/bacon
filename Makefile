@@ -89,6 +89,18 @@ LIB_SRCS := \
 	src/commands/bacon-hash-command.c \
 	src/commands/bacon-let-command.c \
 	src/commands/bacon-help-command.c \
+	src/commands/bacon-bg-command.c \
+	src/commands/bacon-fg-command.c \
+	src/commands/bacon-kill-command.c \
+	src/commands/bacon-disown-command.c \
+	src/commands/bacon-builtin-command.c \
+	src/commands/bacon-getopts-command.c \
+	src/commands/bacon-declare-command.c \
+	src/commands/bacon-readonly-command.c \
+	src/commands/bacon-local-command.c \
+	src/commands/bacon-return-command.c \
+	src/commands/bacon-break-command.c \
+	src/commands/bacon-continue-command.c \
 	src/executables/bacon-external-command.c \
 	src/executables/bacon-crispy-command.c \
 	src/executables/bacon-bash-eval.c \

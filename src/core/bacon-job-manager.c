@@ -341,6 +341,30 @@ bacon_job_manager_background(BaconJobManager *self,
     }
 }
 
+gboolean
+bacon_job_manager_remove_job(BaconJobManager *self,
+                              guint           id)
+{
+    BaconJobManagerPrivate *priv;
+    guint i;
+
+    g_return_val_if_fail(BACON_IS_JOB_MANAGER(self), FALSE);
+
+    priv = bacon_job_manager_get_instance_private(self);
+
+    for (i = 0; i < priv->jobs->len; i++) {
+        BaconJob *job;
+
+        job = g_ptr_array_index(priv->jobs, i);
+        if (job->id == id) {
+            g_ptr_array_remove_index(priv->jobs, i);
+            return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
 void
 bacon_job_manager_reap(BaconJobManager *self)
 {

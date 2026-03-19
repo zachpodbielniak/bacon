@@ -22,6 +22,9 @@
 #include "../executables/bacon-external-command.h"
 #include "../module/bacon-module-manager.h"
 #include "../boxed/bacon-pipeline-result.h"
+#include "../commands/bacon-break-command.h"
+#include "../commands/bacon-continue-command.h"
+#include "../commands/bacon-return-command.h"
 #include "../bacon-types.h"
 
 #include <stdio.h>
@@ -1007,6 +1010,20 @@ is_c_expression(const gchar *text, gchar **c_expr, gchar **rest)
 
     if (is_keyword)
         return FALSE;
+
+    /*
+     * Reject shell function definitions: name() { ... }
+     * Empty parens followed by { is a function def, not a C call.
+     */
+    if (*(p + 1) == ')') {
+        const gchar *after;
+
+        after = p + 2;
+        while (*after == ' ' || *after == '\t')
+            after++;
+        if (*after == '{')
+            return FALSE;
+    }
 
     /* Verify there is a matching close paren somewhere */
     {
@@ -2515,6 +2532,18 @@ try_for_command(BaconShell  *self,
             continue;
         bacon_environment_set(priv->env, var_name, words[i]);
         *exit_code = bacon_shell_execute_line(self, body);
+
+        /* Check for break/continue/return */
+        if (bacon_return_is_requested())
+            break;
+        if (bacon_break_get_level() > 0) {
+            bacon_break_decrement();
+            break;
+        }
+        if (bacon_continue_get_level() > 0) {
+            bacon_continue_decrement();
+            /* continue to next iteration */
+        }
     }
 
     g_free(var_name);
@@ -2576,6 +2605,18 @@ try_while_command(BaconShell  *self,
         if (is_until ? (ret == 0) : (ret != 0))
             break;
         *exit_code = bacon_shell_execute_line(self, body);
+
+        /* Check for break/continue/return */
+        if (bacon_return_is_requested())
+            break;
+        if (bacon_break_get_level() > 0) {
+            bacon_break_decrement();
+            break;
+        }
+        if (bacon_continue_get_level() > 0) {
+            bacon_continue_decrement();
+            /* continue to next iteration */
+        }
     }
 
     g_free(cond);
@@ -3053,6 +3094,11 @@ bacon_shell_execute_line(BaconShell   *self,
                         }
                         last_exit = bacon_shell_execute_line(self,
                                                               func_body);
+                        /* Handle return builtin */
+                        if (bacon_return_is_requested()) {
+                            last_exit = bacon_return_get_value();
+                            bacon_return_clear();
+                        }
                         /* Clean up positional params */
                         for (ai = 1; ai < argv->len; ai++) {
                             gchar key[16];
@@ -3653,6 +3699,37 @@ bacon_shell_execute_lines(BaconShell  *self,
             }
             /* Otherwise it's a shell comment — skip */
             continue;
+        }
+
+        /*
+         * Shell compound commands (if/for/while/case/function defs)
+         * must NOT be accumulated as C.  Detect them early and
+         * send through execute_line.
+         */
+        if (needs_compound_continuation(line) ||
+            (g_ascii_isalpha(line[0]) || line[0] == '_'))
+        {
+            /* Check for function definition: name() { ... } */
+            const gchar *fp = line;
+            while (g_ascii_isalnum(*fp) || *fp == '_')
+                fp++;
+            while (*fp == ' ' || *fp == '\t')
+                fp++;
+            if (*fp == '(' && *(fp + 1) == ')') {
+                const gchar *after = fp + 2;
+                while (*after == ' ' || *after == '\t')
+                    after++;
+                if (*after == '{') {
+                    if (c_accum != NULL) {
+                        flush_c_region(self, c_accum);
+                        g_string_free(c_accum, TRUE);
+                        c_accum = NULL;
+                        brace_depth = 0;
+                    }
+                    bacon_shell_execute_line(self, line);
+                    continue;
+                }
+            }
         }
 
         /*

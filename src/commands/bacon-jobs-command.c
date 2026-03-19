@@ -8,6 +8,8 @@
 #define BACON_COMPILATION
 #include "bacon-jobs-command.h"
 #include "../bacon-types.h"
+#include "../core/bacon-shell.h"
+#include "../core/bacon-job-manager.h"
 
 /**
  * SECTION:bacon-jobs-command
@@ -55,27 +57,42 @@ bacon_jobs_command_run(BaconCommand  *cmd,
                       gpointer      shell,
                       GError      **error)
 {
+    BaconJobManager *mgr;
+    GList *jobs;
+    GList *l;
+
     (void)cmd;
     (void)argc;
     (void)argv;
     (void)error;
 
-    /*
-     * In a full implementation this would iterate the job table
-     * from BaconJobManager on the shell and print each job's
-     * status.  For now we just note that no jobs are running.
-     */
-    if (shell == NULL) {
-        /* No shell context - no jobs to show */
+    if (shell == NULL)
         return 0;
-    }
 
-    /*
-     * TODO: When BaconShell and BaconJobManager are connected:
-     *   job_mgr = bacon_shell_get_job_manager(shell);
-     *   jobs = bacon_job_manager_get_jobs(job_mgr);
-     *   for each job: print "[N] status command"
-     */
+    mgr = bacon_shell_get_job_manager(BACON_SHELL(shell));
+    if (mgr == NULL)
+        return 0;
+
+    /* Reap finished children first */
+    bacon_job_manager_reap(mgr);
+
+    jobs = bacon_job_manager_list_jobs(mgr);
+    for (l = jobs; l != NULL; l = l->next) {
+        BaconJob *job;
+        const gchar *status;
+
+        job = l->data;
+        if (job->running)
+            status = "Running";
+        else if (job->stopped)
+            status = "Stopped";
+        else
+            status = "Done";
+
+        g_print("[%u]  %s\t\t%s\n", job->id, status, job->command);
+        bacon_job_free(job);
+    }
+    g_list_free(jobs);
 
     return 0;
 }

@@ -55,6 +55,18 @@
 #include "commands/bacon-hash-command.h"
 #include "commands/bacon-let-command.h"
 #include "commands/bacon-help-command.h"
+#include "commands/bacon-bg-command.h"
+#include "commands/bacon-fg-command.h"
+#include "commands/bacon-kill-command.h"
+#include "commands/bacon-disown-command.h"
+#include "commands/bacon-builtin-command.h"
+#include "commands/bacon-getopts-command.h"
+#include "commands/bacon-declare-command.h"
+#include "commands/bacon-readonly-command.h"
+#include "commands/bacon-local-command.h"
+#include "commands/bacon-return-command.h"
+#include "commands/bacon-break-command.h"
+#include "commands/bacon-continue-command.h"
 #include "module/bacon-module-manager.h"
 #include "boxed/bacon-token.h"
 
@@ -353,6 +365,59 @@ register_builtins(BaconShell *shell)
 
     cmd = BACON_COMMAND(bacon_help_command_new());
     bacon_shell_register_builtin(shell, "help", cmd);
+    g_object_unref(cmd);
+
+    /* Job control */
+    cmd = BACON_COMMAND(bacon_bg_command_new());
+    bacon_shell_register_builtin(shell, "bg", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_fg_command_new());
+    bacon_shell_register_builtin(shell, "fg", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_kill_command_new());
+    bacon_shell_register_builtin(shell, "kill", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_disown_command_new());
+    bacon_shell_register_builtin(shell, "disown", cmd);
+    g_object_unref(cmd);
+
+    /* Variable management */
+    cmd = BACON_COMMAND(bacon_declare_command_new());
+    bacon_shell_register_builtin(shell, "declare", cmd);
+    bacon_shell_register_builtin(shell, "typeset", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_readonly_command_new());
+    bacon_shell_register_builtin(shell, "readonly", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_local_command_new());
+    bacon_shell_register_builtin(shell, "local", cmd);
+    g_object_unref(cmd);
+
+    /* Flow control */
+    cmd = BACON_COMMAND(bacon_return_command_new());
+    bacon_shell_register_builtin(shell, "return", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_break_command_new());
+    bacon_shell_register_builtin(shell, "break", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_continue_command_new());
+    bacon_shell_register_builtin(shell, "continue", cmd);
+    g_object_unref(cmd);
+
+    /* Misc */
+    cmd = BACON_COMMAND(bacon_builtin_command_new());
+    bacon_shell_register_builtin(shell, "builtin", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_getopts_command_new());
+    bacon_shell_register_builtin(shell, "getopts", cmd);
     g_object_unref(cmd);
 }
 

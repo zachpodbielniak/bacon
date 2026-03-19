@@ -135,6 +135,19 @@ void bacon_job_manager_background (BaconJobManager *self,
                                     guint           id);
 
 /**
+ * bacon_job_manager_remove_job:
+ * @self: a #BaconJobManager
+ * @id: the job ID to remove
+ *
+ * Removes a job from the job table without signaling or waiting.
+ * Used by the disown builtin.
+ *
+ * Returns: %TRUE if the job was found and removed
+ */
+gboolean bacon_job_manager_remove_job (BaconJobManager *self,
+                                        guint           id);
+
+/**
  * bacon_job_manager_reap:
  * @self: a #BaconJobManager
  *
