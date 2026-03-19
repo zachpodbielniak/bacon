@@ -27,6 +27,7 @@
 #include <signal.h>
 #include <errno.h>
 #include <string.h>
+#include <termios.h>
 
 /**
  * SECTION:bacon-pipeline
@@ -481,6 +482,25 @@ bacon_pipeline_execute(BaconPipeline  *self,
                 /* Child process */
                 gchar **argv_strv;
 
+                /*
+                 * Create own process group and take terminal
+                 * control.  This is required for proper terminal
+                 * I/O — without it, external commands can hang
+                 * because they lack foreground group membership.
+                 */
+                setpgid(0, 0);
+                if (isatty(STDIN_FILENO))
+                    tcsetpgrp(STDIN_FILENO, getpid());
+
+                /* Reset signal handlers to default */
+                signal(SIGINT, SIG_DFL);
+                signal(SIGQUIT, SIG_DFL);
+                signal(SIGTSTP, SIG_DFL);
+                signal(SIGTTIN, SIG_DFL);
+                signal(SIGTTOU, SIG_DFL);
+                signal(SIGCHLD, SIG_DFL);
+                signal(SIGPIPE, SIG_DFL);
+
                 /* Wire up pipe input from previous stage */
                 if (i > 0) {
                     dup2(pipes[i - 1][0], STDIN_FILENO);
@@ -512,8 +532,9 @@ bacon_pipeline_execute(BaconPipeline  *self,
                 _exit(BACON_EXIT_NOT_FOUND);
             }
 
-            /* Parent */
+            /* Parent — mirror setpgid to avoid race */
             pids[i] = pid;
+            setpgid(pid, pid);
         }
     }
 
@@ -570,6 +591,10 @@ bacon_pipeline_execute(BaconPipeline  *self,
     }
 
     g_free(pids);
+
+    /* Take terminal control back from the child's process group */
+    if (isatty(STDIN_FILENO))
+        tcsetpgrp(STDIN_FILENO, getpgrp());
 
     end_time = g_get_monotonic_time();
 

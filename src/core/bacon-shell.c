@@ -4482,6 +4482,17 @@ bacon_shell_execute_line(BaconShell   *self,
         /* Emit pre-execute */
         g_signal_emit(self, signals[SIGNAL_PRE_EXECUTE], 0, pipeline);
 
+        /* Dispatch command interceptors (module-provided commands) */
+        if (priv->module_manager != NULL) {
+            gint intercept_exit;
+
+            if (bacon_module_manager_dispatch_command_interceptor(
+                    priv->module_manager, pipeline, &intercept_exit)) {
+                last_exit = intercept_exit;
+                goto pipeline_done;
+            }
+        }
+
         /* Handle background */
         if (bacon_pipeline_get_background(pipeline)) {
             /* TODO: fork to background, register with job manager */
