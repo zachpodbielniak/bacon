@@ -483,14 +483,13 @@ bacon_pipeline_execute(BaconPipeline  *self,
                 gchar **argv_strv;
 
                 /*
-                 * Create own process group and take terminal
-                 * control.  This is required for proper terminal
-                 * I/O — without it, external commands can hang
-                 * because they lack foreground group membership.
+                 * Join the job's process group.  The first stage's
+                 * PID becomes the group leader; later stages join it.
+                 * Do NOT call tcsetpgrp here — the child is in a
+                 * background group at this point and would get
+                 * SIGTTOU (stopped).  The parent handles tcsetpgrp.
                  */
-                setpgid(0, 0);
-                if (isatty(STDIN_FILENO))
-                    tcsetpgrp(STDIN_FILENO, getpid());
+                setpgid(0, pids[0] ? pids[0] : getpid());
 
                 /* Reset signal handlers to default */
                 signal(SIGINT, SIG_DFL);
@@ -532,9 +531,22 @@ bacon_pipeline_execute(BaconPipeline  *self,
                 _exit(BACON_EXIT_NOT_FOUND);
             }
 
-            /* Parent — mirror setpgid to avoid race */
+            /* Parent — put child into the job's process group.
+             * First stage (i==0): child is the group leader.
+             * Later stages: join the first stage's group.
+             * Then give the terminal to the job's group.
+             * The shell ignores SIGTTOU so this is safe. */
             pids[i] = pid;
-            setpgid(pid, pid);
+            {
+                pid_t pgid;
+
+                pgid = (i == 0) ? pid : pids[0];
+                setpgid(pid, pgid);
+
+                /* Give terminal to job on first stage only */
+                if (i == 0 && isatty(STDIN_FILENO))
+                    tcsetpgrp(STDIN_FILENO, pgid);
+            }
         }
     }
 

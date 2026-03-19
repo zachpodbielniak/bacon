@@ -4663,6 +4663,15 @@ bacon_shell_run(BaconShell *self)
     bacon_tab_complete_init(self);
     install_sigint_handler();
 
+    /*
+     * Dispatch startup hooks AFTER readline is fully initialized.
+     * This is where modules bind their keys (e.g. fzf Ctrl+R).
+     * Must happen after rl_initialize() / inputrc / vi-mode setup,
+     * otherwise rl_initialize() wipes the bindings.
+     */
+    if (priv->module_manager != NULL)
+        bacon_module_manager_dispatch_startup(priv->module_manager, self);
+
     while (priv->running) {
         const gchar *prompt_fmt;
         gchar *prompt;
@@ -4958,6 +4967,10 @@ bacon_shell_run(BaconShell *self)
         /* Reap background jobs between prompts */
         bacon_job_manager_reap(priv->job_manager);
     }
+
+    /* Dispatch shutdown hooks */
+    if (priv->module_manager != NULL)
+        bacon_module_manager_dispatch_shutdown(priv->module_manager, self);
 
     /* Save history on exit */
     {

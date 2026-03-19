@@ -1285,31 +1285,9 @@ main(int argc, char **argv)
         return ret;
     }
 
-    /* Dispatch startup hooks to modules (fzf keybindings, dbus, etc.)
-     * This MUST happen after rc files are sourced so that module bindings
-     * (e.g. fzf Ctrl+R) take priority over any bash-style bind -x from
-     * .bashrc that can't work natively (READLINE_LINE, fc, etc.)
-     */
-    {
-        BaconModuleManager *mm;
-
-        mm = bacon_shell_get_module_manager(shell);
-        if (mm != NULL)
-            bacon_module_manager_dispatch_startup(mm, shell);
-    }
-
     /* Interactive REPL */
     g_print("bacon %s -- Bourne-Ascended C Orchestration in a Nutshell\n", BACON_VERSION);
     bacon_shell_run(shell);
-
-    /* Dispatch shutdown hooks */
-    {
-        BaconModuleManager *mm;
-
-        mm = bacon_shell_get_module_manager(shell);
-        if (mm != NULL)
-            bacon_module_manager_dispatch_shutdown(mm, shell);
-    }
 
     ret = bacon_shell_get_last_exit_code(shell);
     g_object_unref(shell);
