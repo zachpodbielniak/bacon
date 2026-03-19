@@ -625,7 +625,6 @@ import_bashrc_aliases(BaconShell *shell)
         const gchar *eq;
         gchar *name;
         gchar *value;
-        gsize vlen;
 
         if (!g_str_has_prefix(line, "alias "))
             continue;
@@ -637,16 +636,20 @@ import_bashrc_aliases(BaconShell *shell)
 
         name = g_strndup(line, (gsize)(eq - line));
 
-        /* Strip surrounding quotes from value */
-        value = g_strdup(eq + 1);
-        vlen = strlen(value);
-        if (vlen >= 2 &&
-            ((value[0] == '\'' && value[vlen - 1] == '\'') ||
-             (value[0] == '"' && value[vlen - 1] == '"')))
+        /* Unquote the value using shell rules.
+         * bash's "alias -p" escapes embedded single quotes as '\''
+         * (close-quote, backslash-literal, open-quote), so simple
+         * outer-quote stripping is insufficient.  g_shell_unquote
+         * handles all concatenated single/double/escape segments. */
         {
-            gchar *unquoted = g_strndup(value + 1, vlen - 2);
-            g_free(value);
-            value = unquoted;
+            GError *qerr = NULL;
+
+            value = g_shell_unquote(eq + 1, &qerr);
+            if (value == NULL) {
+                /* Fallback: use raw value if unquoting fails */
+                g_clear_error(&qerr);
+                value = g_strdup(eq + 1);
+            }
         }
 
         bacon_shell_set_alias(shell, name, value);
