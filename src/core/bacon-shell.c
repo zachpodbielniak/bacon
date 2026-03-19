@@ -1121,7 +1121,7 @@ is_c_expression(const gchar *text, gchar **c_expr, gchar **rest)
  *     or %NULL on compilation failure.
  */
 static gchar *
-compile_c_source(const gchar *source_code)
+compile_c_source_full(const gchar *source_code, gboolean quiet)
 {
     gchar *cache_dir;
     GChecksum *checksum;
@@ -1157,7 +1157,8 @@ compile_c_source(const gchar *source_code)
     }
 
     if (!g_file_set_contents(source_path, source_code, -1, &err)) {
-        g_warning("bacon: failed to write C source: %s", err->message);
+        if (!quiet)
+            g_warning("bacon: failed to write C source: %s", err->message);
         g_error_free(err);
         g_free(source_path);
         g_free(binary_path);
@@ -1187,7 +1188,7 @@ compile_c_source(const gchar *source_code)
                        &exit_status, &err);
 
     if (!ok || !g_spawn_check_wait_status(exit_status, NULL)) {
-        if (std_err != NULL && std_err[0] != '\0')
+        if (!quiet && std_err != NULL && std_err[0] != '\0')
             g_printerr("%s", std_err);
         g_free(std_err);
         g_free(compile_cmd);
@@ -1206,6 +1207,18 @@ compile_c_source(const gchar *source_code)
     g_checksum_free(checksum);
 
     return binary_path;
+}
+
+static gchar *
+compile_c_source(const gchar *source_code)
+{
+    return compile_c_source_full(source_code, FALSE);
+}
+
+static gchar *
+compile_c_source_quiet(const gchar *source_code)
+{
+    return compile_c_source_full(source_code, TRUE);
 }
 
 /**
@@ -1236,53 +1249,62 @@ compile_c_expression(const gchar *expr)
 
 /* ---- C promotion operator (<-) ---- */
 
-#define BACON_C_PROMOTE_MACROS \
-    "static void _bp_str(const char *s) {\n" \
-    "    if (s) fputs(s, stdout);\n" \
-    "    fputc('\\n', stdout);\n" \
-    "}\n" \
-    "static void _bp_int(long long v) {\n" \
-    "    printf(\"%%lld\\n\", v);\n" \
-    "}\n" \
-    "static void _bp_uint(unsigned long long v) {\n" \
-    "    printf(\"%%llu\\n\", v);\n" \
-    "}\n" \
-    "static void _bp_dbl(double v) {\n" \
-    "    printf(\"%%g\\n\", v);\n" \
-    "}\n" \
-    "static void _bp_ptr(const void *v) {\n" \
-    "    printf(\"%%p\\n\", v);\n" \
-    "}\n" \
-    "#define _BIS(x,T) __builtin_types_compatible_p(__typeof__(x),T)\n" \
-    "#define _BCE(c,a,b) __builtin_choose_expr(c,a,b)\n" \
-    "#define BACON_PROMOTE(x) \\\n" \
-    "    _BCE(_BIS(x,char*)||_BIS(x,const char*)||" \
-         "_BIS(x,gchar*)||_BIS(x,const gchar*), \\\n" \
-    "        _bp_str((const char*)(x)), \\\n" \
-    "    _BCE(_BIS(x,double)||_BIS(x,float)||" \
-         "_BIS(x,gdouble)||_BIS(x,gfloat), \\\n" \
-    "        _bp_dbl((double)(x)), \\\n" \
-    "    _BCE(_BIS(x,unsigned int)||_BIS(x,guint)||" \
-         "_BIS(x,unsigned long)||_BIS(x,gulong)||" \
-         "_BIS(x,guint64)||_BIS(x,gsize), \\\n" \
-    "        _bp_uint((unsigned long long)(x)), \\\n" \
-    "        _bp_int((long long)(x)) \\\n" \
-    "    )))\n"
-
+/*
+ * compile_c_promotion:
+ *
+ * Multi-attempt compilation for the <- operator.  We try arithmetic
+ * types first (using a runtime truncation test to distinguish integer
+ * from floating-point), then fall back to string/pointer output.
+ *
+ * This avoids __builtin_choose_expr cross-type constraint violations
+ * (e.g. float-to-pointer casts in non-selected branches).
+ */
 static gchar *
 compile_c_promotion(const gchar *expr)
 {
     gchar *source;
     gchar *result;
 
+    /*
+     * Attempt 1: arithmetic types (int, float, double, unsigned, etc.)
+     *
+     * The (double)_v cast is a constraint violation for pointer types,
+     * so this attempt correctly fails for pointers.  At runtime we use
+     * a truncation test to pick integer vs floating-point formatting.
+     */
     source = g_strdup_printf(
         BACON_C_HEADERS
         "\n"
-        BACON_C_PROMOTE_MACROS
+        "int main(int argc, char **argv) {\n"
+        "    __typeof__(%s) _v;\n"
+        "    (void)argc; (void)argv;\n"
+        "    _v = (%s);\n"
+        "    if ((__typeof__(_v))1.5 == (__typeof__(_v))1) {\n"
+        "        if ((__typeof__(_v))-1 > (__typeof__(_v))0)\n"
+        "            printf(\"%%llu\\n\", (unsigned long long)_v);\n"
+        "        else\n"
+        "            printf(\"%%lld\\n\", (long long)_v);\n"
+        "    } else {\n"
+        "        printf(\"%%g\\n\", (double)_v);\n"
+        "    }\n"
+        "    return 0;\n"
+        "}\n", expr, expr);
+
+    result = compile_c_source_quiet(source);
+    g_free(source);
+    if (result != NULL)
+        return result;
+
+    /* Attempt 2: string / pointer fallback */
+    source = g_strdup_printf(
+        BACON_C_HEADERS
         "\n"
         "int main(int argc, char **argv) {\n"
+        "    const char *_s;\n"
         "    (void)argc; (void)argv;\n"
-        "    BACON_PROMOTE(%s);\n"
+        "    _s = (const char *)(%s);\n"
+        "    if (_s) fputs(_s, stdout);\n"
+        "    fputc('\\n', stdout);\n"
         "    return 0;\n"
         "}\n", expr);
 
