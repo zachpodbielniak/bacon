@@ -177,9 +177,12 @@ bacon_declare_command_run(BaconCommand  *cmd,
 		i++;
 	}
 
-	/* Suppress unused-variable warnings for future flags */
-	(void)flag_array;
-	(void)flag_assoc;
+	/* -a and -A are mutually exclusive */
+	if (flag_array && flag_assoc) {
+		g_set_error(error, BACON_ERROR, BACON_ERROR_EXEC,
+		            "declare: cannot use -a and -A simultaneously");
+		return 2;
+	}
 
 	/* No operands: print variables */
 	if (i >= argc || flag_print) {
@@ -236,6 +239,75 @@ bacon_declare_command_run(BaconCommand  *cmd,
 		if (bacon_declare_is_readonly(name)) {
 			g_printerr("declare: %s: readonly variable\n", name);
 			ret = 1;
+			g_free(name);
+			continue;
+		}
+
+		/* -A: create / populate associative array */
+		if (flag_assoc && env != NULL) {
+			if (bacon_environment_get_assoc(env, name) == NULL) {
+				GHashTable *empty;
+
+				empty = g_hash_table_new_full(
+				    g_str_hash, g_str_equal,
+				    g_free, g_free);
+				bacon_environment_set_assoc(env, name, empty);
+				g_hash_table_destroy(empty);
+			}
+			g_free(name);
+			continue;
+		}
+
+		/* -a: create / populate indexed array */
+		if (flag_array && env != NULL) {
+			if (value != NULL && *value == '(') {
+				/* declare -a arr=(val1 val2 ...) */
+				const gchar *vp;
+				const gchar *vend;
+				GPtrArray *elems;
+
+				vp = value + 1;
+				vend = value + strlen(value);
+				elems = g_ptr_array_new_with_free_func(g_free);
+
+				while (vp < vend) {
+					GString *elem;
+
+					while (vp < vend &&
+					       (*vp == ' ' || *vp == '\t'))
+						vp++;
+					if (vp >= vend || *vp == ')')
+						break;
+
+					elem = g_string_new(NULL);
+					while (vp < vend &&
+					       *vp != ')' &&
+					       *vp != ' ' &&
+					       *vp != '\t')
+					{
+						g_string_append_c(elem, *vp);
+						vp++;
+					}
+					g_ptr_array_add(elems,
+					    g_string_free(elem, FALSE));
+				}
+
+				bacon_environment_set_array(env, name, elems);
+				g_ptr_array_unref(elems);
+			} else {
+				/* declare -a arr — just ensure empty array */
+				if (bacon_environment_get_array(env,
+				                                name) == NULL)
+				{
+					GPtrArray *empty;
+
+					empty = g_ptr_array_new_with_free_func(
+					    g_free);
+					bacon_environment_set_array(env, name,
+					                             empty);
+					g_ptr_array_unref(empty);
+				}
+			}
 			g_free(name);
 			continue;
 		}

@@ -127,6 +127,125 @@ gchar **bacon_environment_get_environ (BaconEnvironment *self);
  */
 gchar **bacon_environment_to_strv (BaconEnvironment *self);
 
+/* ---- Indexed array API ---- */
+
+/**
+ * bacon_environment_set_array:
+ * @self: a #BaconEnvironment
+ * @name: the array name
+ * @values: (transfer none): a #GPtrArray of strings to copy
+ *
+ * Replaces the indexed array @name with a copy of @values.
+ */
+void bacon_environment_set_array (BaconEnvironment *self,
+                                   const gchar     *name,
+                                   GPtrArray       *values);
+
+/**
+ * bacon_environment_get_array:
+ * @self: a #BaconEnvironment
+ * @name: the array name
+ *
+ * Returns: (transfer none) (nullable): the #GPtrArray for @name,
+ *     or %NULL if no such array exists
+ */
+GPtrArray *bacon_environment_get_array (BaconEnvironment *self,
+                                        const gchar     *name);
+
+/**
+ * bacon_environment_set_array_element:
+ * @self: a #BaconEnvironment
+ * @name: the array name
+ * @index: the element index
+ * @value: the value to set
+ *
+ * Sets element @index of array @name to @value.  The array is
+ * created if it does not exist and extended with empty strings
+ * if @index is beyond its current length.
+ */
+void bacon_environment_set_array_element (BaconEnvironment *self,
+                                           const gchar     *name,
+                                           guint            index,
+                                           const gchar     *value);
+
+/**
+ * bacon_environment_get_array_element:
+ * @self: a #BaconEnvironment
+ * @name: the array name
+ * @index: the element index
+ *
+ * Returns: (transfer none) (nullable): the element at @index,
+ *     or %NULL if the array does not exist or @index is out of range
+ */
+const gchar *bacon_environment_get_array_element (BaconEnvironment *self,
+                                                    const gchar     *name,
+                                                    guint            index);
+
+/**
+ * bacon_environment_get_array_length:
+ * @self: a #BaconEnvironment
+ * @name: the array name
+ *
+ * Returns: the number of elements in the array, or 0 if it
+ *     does not exist
+ */
+guint bacon_environment_get_array_length (BaconEnvironment *self,
+                                           const gchar     *name);
+
+/* ---- Associative array API ---- */
+
+/**
+ * bacon_environment_set_assoc:
+ * @self: a #BaconEnvironment
+ * @name: the associative array name
+ * @values: (transfer none): a #GHashTable of string->string to copy
+ *
+ * Replaces the associative array @name with a copy of @values.
+ */
+void bacon_environment_set_assoc (BaconEnvironment *self,
+                                   const gchar     *name,
+                                   GHashTable      *values);
+
+/**
+ * bacon_environment_get_assoc:
+ * @self: a #BaconEnvironment
+ * @name: the associative array name
+ *
+ * Returns: (transfer none) (nullable): the #GHashTable for @name,
+ *     or %NULL if no such associative array exists
+ */
+GHashTable *bacon_environment_get_assoc (BaconEnvironment *self,
+                                          const gchar     *name);
+
+/**
+ * bacon_environment_set_assoc_element:
+ * @self: a #BaconEnvironment
+ * @name: the associative array name
+ * @key: the key
+ * @value: the value to set
+ *
+ * Sets the entry @key in associative array @name to @value.
+ * The associative array is created if it does not exist.
+ */
+void bacon_environment_set_assoc_element (BaconEnvironment *self,
+                                           const gchar     *name,
+                                           const gchar     *key,
+                                           const gchar     *value);
+
+/**
+ * bacon_environment_get_assoc_element:
+ * @self: a #BaconEnvironment
+ * @name: the associative array name
+ * @key: the key
+ *
+ * Returns: (transfer none) (nullable): the value for @key,
+ *     or %NULL if the associative array does not exist or
+ *     @key is not set
+ */
+const gchar *bacon_environment_get_assoc_element (BaconEnvironment *self,
+                                                    const gchar     *name,
+                                                    const gchar     *key);
+
 G_END_DECLS
 
 #endif /* BACON_ENVIRONMENT_H */

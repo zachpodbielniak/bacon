@@ -20,6 +20,9 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
 
 /**
  * SECTION:bacon-parser
@@ -290,6 +293,12 @@ bacon_parser_tokenize(BaconParser  *self,
                                                 line, col, 2));
                 p += 2;
                 col += 2;
+            } else if ((p + 1) < end && *(p + 1) == '&') {
+                g_ptr_array_add(tokens,
+                                 bacon_token_new(BACON_TOKEN_PIPE_STDERR,
+                                                "|&", line, col, 2));
+                p += 2;
+                col += 2;
             } else {
                 g_ptr_array_add(tokens,
                                  bacon_token_new(BACON_TOKEN_PIPE, "|",
@@ -362,7 +371,13 @@ bacon_parser_tokenize(BaconParser  *self,
         }
 
         if (*p == '<') {
-            if ((p + 1) < end && *(p + 1) == '<') {
+            if ((p + 2) < end && *(p + 1) == '<' && *(p + 2) == '<') {
+                g_ptr_array_add(tokens,
+                                 bacon_token_new(BACON_TOKEN_HERESTRING,
+                                                "<<<", line, col, 3));
+                p += 3;
+                col += 3;
+            } else if ((p + 1) < end && *(p + 1) == '<') {
                 g_ptr_array_add(tokens,
                                  bacon_token_new(BACON_TOKEN_HEREDOC,
                                                 "<<", line, col, 2));
@@ -1002,8 +1017,61 @@ bacon_parser_expand_variables(BaconParser      *self,
                     continue;
                 }
 
-                /* ${#VAR} — string length */
+                /* ${#arr[@]} — array length */
                 if (*start == '#') {
+                    const gchar *bracket;
+
+                    bracket = memchr(start + 1, '[',
+                                     (gsize)(close_brace - start - 1));
+                    if (bracket != NULL &&
+                        close_brace > bracket + 1 &&
+                        *(close_brace - 1) == ']')
+                    {
+                        gchar *aname;
+                        gchar *subscript;
+                        GPtrArray *arr;
+                        GHashTable *assoc;
+
+                        aname = g_strndup(start + 1,
+                                          (gsize)(bracket - start - 1));
+                        subscript = g_strndup(
+                            bracket + 1,
+                            (gsize)(close_brace - 1 - bracket - 1));
+
+                        if (g_strcmp0(subscript, "@") == 0 ||
+                            g_strcmp0(subscript, "*") == 0)
+                        {
+                            arr = bacon_environment_get_array(env, aname);
+                            assoc = bacon_environment_get_assoc(env, aname);
+                            if (arr != NULL) {
+                                g_string_append_printf(result, "%u",
+                                                       arr->len);
+                            } else if (assoc != NULL) {
+                                g_string_append_printf(
+                                    result, "%u",
+                                    g_hash_table_size(assoc));
+                            } else {
+                                g_string_append_c(result, '0');
+                            }
+                        } else {
+                            /* ${#VAR} — scalar string length */
+                            var_name = g_strndup(start + 1,
+                                                 (gsize)(close_brace
+                                                         - start - 1));
+                            value = bacon_environment_get(env, var_name);
+                            g_string_append_printf(result, "%zu",
+                                                   value
+                                                   ? strlen(value) : 0);
+                            g_free(var_name);
+                        }
+
+                        g_free(aname);
+                        g_free(subscript);
+                        p = close_brace + 1;
+                        continue;
+                    }
+
+                    /* ${#VAR} — plain string length */
                     var_name = g_strndup(start + 1,
                                          (gsize)(close_brace - start - 1));
                     value = bacon_environment_get(env, var_name);
@@ -1012,6 +1080,152 @@ bacon_parser_expand_variables(BaconParser      *self,
                     g_free(var_name);
                     p = close_brace + 1;
                     continue;
+                }
+
+                /* ${!arr[@]} — array indices / associative keys */
+                if (*start == '!') {
+                    const gchar *bracket;
+
+                    bracket = memchr(start + 1, '[',
+                                     (gsize)(close_brace - start - 1));
+                    if (bracket != NULL &&
+                        close_brace > bracket + 1 &&
+                        *(close_brace - 1) == ']')
+                    {
+                        gchar *aname;
+                        gchar *subscript;
+                        GPtrArray *arr;
+                        GHashTable *assoc;
+
+                        aname = g_strndup(start + 1,
+                                          (gsize)(bracket - start - 1));
+                        subscript = g_strndup(
+                            bracket + 1,
+                            (gsize)(close_brace - 1 - bracket - 1));
+
+                        if (g_strcmp0(subscript, "@") == 0 ||
+                            g_strcmp0(subscript, "*") == 0)
+                        {
+                            arr = bacon_environment_get_array(env, aname);
+                            assoc = bacon_environment_get_assoc(env, aname);
+                            if (arr != NULL) {
+                                guint ai;
+
+                                for (ai = 0; ai < arr->len; ai++) {
+                                    if (ai > 0)
+                                        g_string_append_c(result, ' ');
+                                    g_string_append_printf(result, "%u",
+                                                           ai);
+                                }
+                            } else if (assoc != NULL) {
+                                GHashTableIter hi;
+                                gpointer hk;
+                                gboolean first;
+
+                                first = TRUE;
+                                g_hash_table_iter_init(&hi, assoc);
+                                while (g_hash_table_iter_next(&hi,
+                                                              &hk, NULL))
+                                {
+                                    if (!first)
+                                        g_string_append_c(result, ' ');
+                                    g_string_append(result,
+                                                    (const gchar *)hk);
+                                    first = FALSE;
+                                }
+                            }
+                        }
+
+                        g_free(aname);
+                        g_free(subscript);
+                        p = close_brace + 1;
+                        continue;
+                    }
+                }
+
+                /* ${arr[N]}, ${arr[@]}, ${arr[*]}, ${map[key]} */
+                {
+                    const gchar *bracket;
+
+                    bracket = memchr(start, '[',
+                                     (gsize)(close_brace - start));
+                    if (bracket != NULL &&
+                        close_brace > bracket + 1 &&
+                        *(close_brace - 1) == ']')
+                    {
+                        gchar *aname;
+                        gchar *subscript;
+                        GPtrArray *arr;
+                        GHashTable *assoc;
+
+                        aname = g_strndup(start,
+                                          (gsize)(bracket - start));
+                        subscript = g_strndup(
+                            bracket + 1,
+                            (gsize)(close_brace - 1 - bracket - 1));
+
+                        arr = bacon_environment_get_array(env, aname);
+                        assoc = bacon_environment_get_assoc(env, aname);
+
+                        if (g_strcmp0(subscript, "@") == 0 ||
+                            g_strcmp0(subscript, "*") == 0)
+                        {
+                            /* All elements */
+                            if (arr != NULL) {
+                                guint ai;
+
+                                for (ai = 0; ai < arr->len; ai++) {
+                                    const gchar *elem;
+
+                                    elem = g_ptr_array_index(arr, ai);
+                                    if (ai > 0)
+                                        g_string_append_c(result, ' ');
+                                    if (elem != NULL)
+                                        g_string_append(result, elem);
+                                }
+                            } else if (assoc != NULL) {
+                                GHashTableIter hi;
+                                gpointer hv;
+                                gboolean first;
+
+                                first = TRUE;
+                                g_hash_table_iter_init(&hi, assoc);
+                                while (g_hash_table_iter_next(&hi,
+                                                              NULL, &hv))
+                                {
+                                    if (!first)
+                                        g_string_append_c(result, ' ');
+                                    g_string_append(result,
+                                                    (const gchar *)hv);
+                                    first = FALSE;
+                                }
+                            }
+                        } else if (arr != NULL) {
+                            /* Indexed element access */
+                            guint idx;
+
+                            idx = (guint)strtoul(subscript, NULL, 10);
+                            if (idx < arr->len) {
+                                const gchar *elem;
+
+                                elem = g_ptr_array_index(arr, idx);
+                                if (elem != NULL)
+                                    g_string_append(result, elem);
+                            }
+                        } else if (assoc != NULL) {
+                            /* Associative key access */
+                            const gchar *val;
+
+                            val = g_hash_table_lookup(assoc, subscript);
+                            if (val != NULL)
+                                g_string_append(result, val);
+                        }
+
+                        g_free(aname);
+                        g_free(subscript);
+                        p = close_brace + 1;
+                        continue;
+                    }
                 }
 
                 /* Find the operator position inside ${...} */
@@ -1578,6 +1792,144 @@ bacon_parser_expand_variables(BaconParser      *self,
 
             /* Unrecognised $ — pass through */
             g_string_append_c(result, '$');
+            continue;
+        }
+
+        /* `command` — backtick command substitution */
+        if (*p == '`') {
+            const gchar *start;
+            gchar *cmd;
+            gchar *std_out = NULL;
+            gint exit_status;
+            gchar *argv_bt[4];
+            GError *err = NULL;
+
+            p++;
+            start = p;
+            while (p < end_ptr && *p != '`') {
+                if (*p == '\\' && (p + 1) < end_ptr &&
+                    (*(p + 1) == '`' || *(p + 1) == '$' ||
+                     *(p + 1) == '\\'))
+                {
+                    p++;
+                }
+                p++;
+            }
+            cmd = g_strndup(start, (gsize)(p - start));
+            if (p < end_ptr)
+                p++;  /* skip closing ` */
+
+            argv_bt[0] = "/bin/sh";
+            argv_bt[1] = "-c";
+            argv_bt[2] = cmd;
+            argv_bt[3] = NULL;
+
+            if (g_spawn_sync(NULL, argv_bt, NULL,
+                             G_SPAWN_STDERR_TO_DEV_NULL,
+                             NULL, NULL,
+                             &std_out, NULL,
+                             &exit_status, &err))
+            {
+                if (std_out != NULL) {
+                    gsize len;
+
+                    len = strlen(std_out);
+                    while (len > 0 && std_out[len - 1] == '\n') {
+                        std_out[len - 1] = '\0';
+                        len--;
+                    }
+                    g_string_append(result, std_out);
+                    g_free(std_out);
+                }
+            } else {
+                g_clear_error(&err);
+            }
+            g_free(cmd);
+            continue;
+        }
+
+        /* <(command) or >(command) — process substitution */
+        if ((*p == '<' || *p == '>') && (p + 1) < end_ptr &&
+            *(p + 1) == '(')
+        {
+            gboolean is_input;
+            const gchar *start;
+            gint depth;
+            gchar *cmd;
+            int pipefd[2];
+            pid_t pid;
+
+            is_input = (*p == '<');
+            p += 2;  /* skip <( or >( */
+            start = p;
+            depth = 1;
+
+            /* Find matching close paren, handling nesting */
+            while (p < end_ptr && depth > 0) {
+                if (*p == '(')
+                    depth++;
+                else if (*p == ')')
+                    depth--;
+                if (depth > 0)
+                    p++;
+            }
+
+            cmd = g_strndup(start, (gsize)(p - start));
+            if (p < end_ptr)
+                p++;  /* skip closing ) */
+
+            if (pipe(pipefd) < 0) {
+                g_printerr("bacon: pipe() failed: %s\n",
+                           g_strerror(errno));
+                g_free(cmd);
+                continue;
+            }
+
+            pid = fork();
+            if (pid < 0) {
+                g_printerr("bacon: fork() failed: %s\n",
+                           g_strerror(errno));
+                close(pipefd[0]);
+                close(pipefd[1]);
+                g_free(cmd);
+                continue;
+            }
+
+            if (pid == 0) {
+                /* Child process */
+                if (is_input) {
+                    /* <(cmd): child writes to pipe, parent reads */
+                    close(pipefd[0]);
+                    dup2(pipefd[1], STDOUT_FILENO);
+                    close(pipefd[1]);
+                } else {
+                    /* >(cmd): child reads from pipe, parent writes */
+                    close(pipefd[1]);
+                    dup2(pipefd[0], STDIN_FILENO);
+                    close(pipefd[0]);
+                }
+
+                /* Reset signal dispositions */
+                signal(SIGPIPE, SIG_DFL);
+
+                execlp("/bin/sh", "/bin/sh", "-c", cmd, NULL);
+                _exit(127);
+            }
+
+            /* Parent process */
+            if (is_input) {
+                /* <(cmd): parent reads from pipefd[0] */
+                close(pipefd[1]);
+                g_string_append_printf(result, "/dev/fd/%d",
+                                       pipefd[0]);
+            } else {
+                /* >(cmd): parent writes to pipefd[1] */
+                close(pipefd[0]);
+                g_string_append_printf(result, "/dev/fd/%d",
+                                       pipefd[1]);
+            }
+
+            g_free(cmd);
             continue;
         }
 
@@ -2272,7 +2624,8 @@ is_redirect_token(BaconTokenType type)
             type == BACON_TOKEN_REDIRECT_OUT ||
             type == BACON_TOKEN_REDIRECT_APPEND ||
             type == BACON_TOKEN_REDIRECT_ERR ||
-            type == BACON_TOKEN_HEREDOC);
+            type == BACON_TOKEN_HEREDOC ||
+            type == BACON_TOKEN_HERESTRING);
 }
 
 /**
@@ -2296,6 +2649,8 @@ redirect_mode_from_token(const BaconToken *token)
         return BACON_REDIR_APPEND;
     if (token->type == BACON_TOKEN_HEREDOC)
         return BACON_REDIR_HEREDOC;
+    if (token->type == BACON_TOKEN_HERESTRING)
+        return BACON_REDIR_HERESTRING;
     if (token->type == BACON_TOKEN_REDIRECT_ERR) {
         if (g_str_has_suffix(text, ">>"))
             return BACON_REDIR_ERR_APPEND;
@@ -2315,7 +2670,8 @@ static gint
 redirect_fd_from_token(const BaconToken *token)
 {
     if (token->type == BACON_TOKEN_REDIRECT_IN ||
-        token->type == BACON_TOKEN_HEREDOC)
+        token->type == BACON_TOKEN_HEREDOC ||
+        token->type == BACON_TOKEN_HERESTRING)
         return 0;
     if (token->type == BACON_TOKEN_REDIRECT_ERR)
         return 2;
@@ -2385,7 +2741,8 @@ bacon_parser_parse(BaconParser   *self,
         }
 
         /* Pipe: finish current stage, start a new one */
-        if (tok->type == BACON_TOKEN_PIPE) {
+        if (tok->type == BACON_TOKEN_PIPE ||
+            tok->type == BACON_TOKEN_PIPE_STDERR) {
             if (current_argv->len > 0) {
                 BaconPipelineStage *stage;
                 guint j;
@@ -2395,6 +2752,14 @@ bacon_parser_parse(BaconParser   *self,
                     BaconRedirection *r;
 
                     r = g_ptr_array_index(current_redirs, j);
+                    bacon_pipeline_stage_add_redirection(stage, r);
+                }
+                /* |& means redirect stderr to stdout before piping */
+                if (tok->type == BACON_TOKEN_PIPE_STDERR) {
+                    BaconRedirection *r;
+
+                    r = bacon_redirection_new(BACON_REDIR_ERR_OUTPUT,
+                                              2, "&1", TRUE);
                     bacon_pipeline_stage_add_redirection(stage, r);
                 }
                 bacon_pipeline_add_stage(current_pipeline, stage);

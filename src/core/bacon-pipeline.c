@@ -251,14 +251,23 @@ apply_redirections_child(BaconPipelineStage *stage)
             break;
 
         case BACON_REDIR_ERR_OUTPUT:
-            fd = open(redir->target, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-            if (fd < 0)
-                return FALSE;
-            if (dup2(fd, redir->source_fd) < 0) {
+            /* Handle fd-to-fd redirect: 2>&1 */
+            if (redir->target[0] == '&' && g_ascii_isdigit(redir->target[1])) {
+                int dest_fd;
+
+                dest_fd = (int)strtol(redir->target + 1, NULL, 10);
+                if (dup2(dest_fd, redir->source_fd) < 0)
+                    return FALSE;
+            } else {
+                fd = open(redir->target, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                if (fd < 0)
+                    return FALSE;
+                if (dup2(fd, redir->source_fd) < 0) {
+                    close(fd);
+                    return FALSE;
+                }
                 close(fd);
-                return FALSE;
             }
-            close(fd);
             break;
 
         case BACON_REDIR_ERR_APPEND:
@@ -280,13 +289,16 @@ apply_redirections_child(BaconPipelineStage *stage)
                 if (pipe(pipefd) < 0)
                     return FALSE;
 
-                /* Write the heredoc content into the pipe */
+                /* Write the content into the pipe */
                 {
                     gsize target_len;
                     gssize written;
 
                     target_len = strlen(redir->target);
                     written = write(pipefd[1], redir->target, target_len);
+                    /* Here-strings get a trailing newline */
+                    if (redir->mode == BACON_REDIR_HERESTRING)
+                        written = write(pipefd[1], "\n", 1);
                     (void)written;
                 }
                 close(pipefd[1]);

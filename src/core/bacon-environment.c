@@ -23,6 +23,10 @@
 
 typedef struct _BaconEnvironmentPrivate BaconEnvironmentPrivate;
 
+/* Forward declarations for destroy helpers */
+static void destroy_array_value(gpointer data);
+static void destroy_assoc_value(gpointer data);
+
 struct _BaconEnvironmentPrivate
 {
     /* All variables: name -> value (both gchar*, owned) */
@@ -30,6 +34,12 @@ struct _BaconEnvironmentPrivate
 
     /* Exported names: name -> GINT_TO_POINTER(1) */
     GHashTable *exports;
+
+    /* Indexed arrays: name -> GPtrArray of gchar* */
+    GHashTable *arrays;
+
+    /* Associative arrays: name -> GHashTable of gchar*->gchar* */
+    GHashTable *assoc_arrays;
 };
 
 struct _BaconEnvironment
@@ -48,6 +58,22 @@ static guint signals[N_SIGNALS];
 G_DEFINE_FINAL_TYPE_WITH_PRIVATE(BaconEnvironment, bacon_environment, G_TYPE_OBJECT)
 
 static void
+destroy_array_value(gpointer data)
+{
+    GPtrArray *arr = data;
+
+    g_ptr_array_unref(arr);
+}
+
+static void
+destroy_assoc_value(gpointer data)
+{
+    GHashTable *ht = data;
+
+    g_hash_table_destroy(ht);
+}
+
+static void
 bacon_environment_finalize(GObject *object)
 {
     BaconEnvironmentPrivate *priv;
@@ -56,6 +82,8 @@ bacon_environment_finalize(GObject *object)
 
     g_hash_table_destroy(priv->vars);
     g_hash_table_destroy(priv->exports);
+    g_hash_table_destroy(priv->arrays);
+    g_hash_table_destroy(priv->assoc_arrays);
 
     G_OBJECT_CLASS(bacon_environment_parent_class)->finalize(object);
 }
@@ -98,6 +126,10 @@ bacon_environment_init(BaconEnvironment *self)
                                         g_free, g_free);
     priv->exports = g_hash_table_new_full(g_str_hash, g_str_equal,
                                            g_free, NULL);
+    priv->arrays = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                          g_free, destroy_array_value);
+    priv->assoc_arrays = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                                g_free, destroy_assoc_value);
 
     /* Import the current process environment */
     envp = g_get_environ();
@@ -283,4 +315,201 @@ bacon_environment_to_strv(BaconEnvironment *self)
     g_ptr_array_add(result, NULL);
 
     return (gchar **)g_ptr_array_free(result, FALSE);
+}
+
+/* ---- Indexed array API ---- */
+
+void
+bacon_environment_set_array(BaconEnvironment *self,
+                             const gchar     *name,
+                             GPtrArray       *values)
+{
+    BaconEnvironmentPrivate *priv;
+    GPtrArray *copy;
+    guint i;
+
+    g_return_if_fail(BACON_IS_ENVIRONMENT(self));
+    g_return_if_fail(name != NULL);
+    g_return_if_fail(values != NULL);
+
+    priv = bacon_environment_get_instance_private(self);
+
+    copy = g_ptr_array_new_with_free_func(g_free);
+    for (i = 0; i < values->len; i++) {
+        g_ptr_array_add(copy,
+                         g_strdup(g_ptr_array_index(values, i)));
+    }
+
+    g_hash_table_replace(priv->arrays, g_strdup(name), copy);
+}
+
+GPtrArray *
+bacon_environment_get_array(BaconEnvironment *self,
+                             const gchar     *name)
+{
+    BaconEnvironmentPrivate *priv;
+
+    g_return_val_if_fail(BACON_IS_ENVIRONMENT(self), NULL);
+    g_return_val_if_fail(name != NULL, NULL);
+
+    priv = bacon_environment_get_instance_private(self);
+
+    return g_hash_table_lookup(priv->arrays, name);
+}
+
+void
+bacon_environment_set_array_element(BaconEnvironment *self,
+                                     const gchar     *name,
+                                     guint            index,
+                                     const gchar     *value)
+{
+    BaconEnvironmentPrivate *priv;
+    GPtrArray *arr;
+
+    g_return_if_fail(BACON_IS_ENVIRONMENT(self));
+    g_return_if_fail(name != NULL);
+    g_return_if_fail(value != NULL);
+
+    priv = bacon_environment_get_instance_private(self);
+
+    arr = g_hash_table_lookup(priv->arrays, name);
+    if (arr == NULL) {
+        arr = g_ptr_array_new_with_free_func(g_free);
+        g_hash_table_replace(priv->arrays, g_strdup(name), arr);
+    }
+
+    /* Extend with empty strings if needed */
+    while (arr->len <= index)
+        g_ptr_array_add(arr, g_strdup(""));
+
+    /* Replace the element */
+    g_free(g_ptr_array_index(arr, index));
+    arr->pdata[index] = g_strdup(value);
+}
+
+const gchar *
+bacon_environment_get_array_element(BaconEnvironment *self,
+                                     const gchar     *name,
+                                     guint            index)
+{
+    BaconEnvironmentPrivate *priv;
+    GPtrArray *arr;
+
+    g_return_val_if_fail(BACON_IS_ENVIRONMENT(self), NULL);
+    g_return_val_if_fail(name != NULL, NULL);
+
+    priv = bacon_environment_get_instance_private(self);
+
+    arr = g_hash_table_lookup(priv->arrays, name);
+    if (arr == NULL || index >= arr->len)
+        return NULL;
+
+    return g_ptr_array_index(arr, index);
+}
+
+guint
+bacon_environment_get_array_length(BaconEnvironment *self,
+                                    const gchar     *name)
+{
+    BaconEnvironmentPrivate *priv;
+    GPtrArray *arr;
+
+    g_return_val_if_fail(BACON_IS_ENVIRONMENT(self), 0);
+    g_return_val_if_fail(name != NULL, 0);
+
+    priv = bacon_environment_get_instance_private(self);
+
+    arr = g_hash_table_lookup(priv->arrays, name);
+    if (arr == NULL)
+        return 0;
+
+    return arr->len;
+}
+
+/* ---- Associative array API ---- */
+
+void
+bacon_environment_set_assoc(BaconEnvironment *self,
+                             const gchar     *name,
+                             GHashTable      *values)
+{
+    BaconEnvironmentPrivate *priv;
+    GHashTable *copy;
+    GHashTableIter iter;
+    gpointer k, v;
+
+    g_return_if_fail(BACON_IS_ENVIRONMENT(self));
+    g_return_if_fail(name != NULL);
+    g_return_if_fail(values != NULL);
+
+    priv = bacon_environment_get_instance_private(self);
+
+    copy = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                  g_free, g_free);
+    g_hash_table_iter_init(&iter, values);
+    while (g_hash_table_iter_next(&iter, &k, &v))
+        g_hash_table_replace(copy, g_strdup(k), g_strdup(v));
+
+    g_hash_table_replace(priv->assoc_arrays, g_strdup(name), copy);
+}
+
+GHashTable *
+bacon_environment_get_assoc(BaconEnvironment *self,
+                             const gchar     *name)
+{
+    BaconEnvironmentPrivate *priv;
+
+    g_return_val_if_fail(BACON_IS_ENVIRONMENT(self), NULL);
+    g_return_val_if_fail(name != NULL, NULL);
+
+    priv = bacon_environment_get_instance_private(self);
+
+    return g_hash_table_lookup(priv->assoc_arrays, name);
+}
+
+void
+bacon_environment_set_assoc_element(BaconEnvironment *self,
+                                     const gchar     *name,
+                                     const gchar     *key,
+                                     const gchar     *value)
+{
+    BaconEnvironmentPrivate *priv;
+    GHashTable *ht;
+
+    g_return_if_fail(BACON_IS_ENVIRONMENT(self));
+    g_return_if_fail(name != NULL);
+    g_return_if_fail(key != NULL);
+    g_return_if_fail(value != NULL);
+
+    priv = bacon_environment_get_instance_private(self);
+
+    ht = g_hash_table_lookup(priv->assoc_arrays, name);
+    if (ht == NULL) {
+        ht = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                    g_free, g_free);
+        g_hash_table_replace(priv->assoc_arrays, g_strdup(name), ht);
+    }
+
+    g_hash_table_replace(ht, g_strdup(key), g_strdup(value));
+}
+
+const gchar *
+bacon_environment_get_assoc_element(BaconEnvironment *self,
+                                     const gchar     *name,
+                                     const gchar     *key)
+{
+    BaconEnvironmentPrivate *priv;
+    GHashTable *ht;
+
+    g_return_val_if_fail(BACON_IS_ENVIRONMENT(self), NULL);
+    g_return_val_if_fail(name != NULL, NULL);
+    g_return_val_if_fail(key != NULL, NULL);
+
+    priv = bacon_environment_get_instance_private(self);
+
+    ht = g_hash_table_lookup(priv->assoc_arrays, name);
+    if (ht == NULL)
+        return NULL;
+
+    return g_hash_table_lookup(ht, key);
 }

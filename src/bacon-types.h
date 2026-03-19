@@ -230,6 +230,8 @@ typedef enum
  * @BACON_TOKEN_REDIRECT_APPEND: Append redirection (>>).
  * @BACON_TOKEN_REDIRECT_ERR: Stderr redirection (2>).
  * @BACON_TOKEN_HEREDOC: Here-document (<<).
+ * @BACON_TOKEN_HERESTRING: Here-string (<<<).
+ * @BACON_TOKEN_PIPE_STDERR: Pipe stdout+stderr (|&).
  * @BACON_TOKEN_LPAREN: Left parenthesis (().
  * @BACON_TOKEN_RPAREN: Right parenthesis ()).
  * @BACON_TOKEN_NEWLINE: Newline separator.
@@ -250,6 +252,8 @@ typedef enum
     BACON_TOKEN_REDIRECT_APPEND,
     BACON_TOKEN_REDIRECT_ERR,
     BACON_TOKEN_HEREDOC,
+    BACON_TOKEN_HERESTRING,
+    BACON_TOKEN_PIPE_STDERR,
     BACON_TOKEN_LPAREN,
     BACON_TOKEN_RPAREN,
     BACON_TOKEN_NEWLINE,
