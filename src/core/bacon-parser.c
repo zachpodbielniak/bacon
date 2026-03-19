@@ -7,6 +7,7 @@
 
 #define BACON_COMPILATION
 #include "bacon-parser.h"
+#include "bacon-shell.h"
 #include "bacon-pipeline.h"
 #include "bacon-pipeline-stage.h"
 #include "bacon-environment.h"
@@ -2722,9 +2723,23 @@ bacon_parser_parse(BaconParser   *self,
             BaconRedirectionMode mode;
             gint fd;
             BaconRedirection *redir;
+            gboolean clobber;
+            BaconParserPrivate *pp;
 
             mode = redirect_mode_from_token(tok);
             fd = redirect_fd_from_token(tok);
+
+            /* noclobber: set clobber=FALSE for output redirections
+             * when the shell has BACON_FLAG_NOCLOBBER set */
+            clobber = TRUE;
+            pp = bacon_parser_get_instance_private(self);
+            if (pp->shell != NULL && mode == BACON_REDIR_OUTPUT) {
+                BaconFlags sflags;
+
+                sflags = bacon_shell_get_flags(pp->shell);
+                if (sflags & BACON_FLAG_NOCLOBBER)
+                    clobber = FALSE;
+            }
 
             if ((i + 1) < tokens->len) {
                 BaconToken *next_tok;
@@ -2732,7 +2747,7 @@ bacon_parser_parse(BaconParser   *self,
                 next_tok = g_ptr_array_index(tokens, i + 1);
                 if (next_tok->type == BACON_TOKEN_WORD) {
                     redir = bacon_redirection_new(mode, fd,
-                                                  next_tok->text, TRUE);
+                                                  next_tok->text, clobber);
                     g_ptr_array_add(current_redirs, redir);
                     i++;  /* consume the target token */
                 }

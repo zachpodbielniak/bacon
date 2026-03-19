@@ -940,6 +940,11 @@ try_variable_assignment(BaconShellPrivate *priv, const gchar *text)
     value = strip_shell_value(&p, end);
 
     bacon_environment_set(priv->env, name, value);
+
+    /* allexport (set -a): auto-export every variable assignment */
+    if (priv->flags & BACON_FLAG_ALLEXPORT)
+        bacon_environment_export(priv->env, name);
+
     g_free(name);
     g_free(value);
 
@@ -3491,6 +3496,412 @@ try_double_bracket_test(BaconShell  *self,
 }
 
 /**
+ * find_matching_brace:
+ * @text: text to search starting after the opening brace
+ *
+ * Finds the matching closing brace '}' respecting nesting,
+ * quoting, and semicolons.  Returns pointer to the '}', or
+ * %NULL if not found.
+ */
+static const gchar *
+find_matching_brace(const gchar *text)
+{
+	const gchar *p;
+	gint depth;
+
+	p = text;
+	depth = 1;
+
+	while (*p != '\0' && depth > 0) {
+		if (*p == '\'') {
+			p++;
+			while (*p != '\0' && *p != '\'') p++;
+			if (*p == '\'') p++;
+			continue;
+		}
+		if (*p == '"') {
+			p++;
+			while (*p != '\0' && *p != '"') {
+				if (*p == '\\' && *(p + 1) != '\0') p++;
+				p++;
+			}
+			if (*p == '"') p++;
+			continue;
+		}
+		if (*p == '{') {
+			depth++;
+		} else if (*p == '}') {
+			depth--;
+			if (depth == 0)
+				return p;
+		}
+		p++;
+	}
+
+	return NULL;
+}
+
+/**
+ * find_matching_paren:
+ * @text: text to search starting after the opening '('
+ *
+ * Finds the matching closing ')' respecting nesting and quoting.
+ * Returns pointer to the ')', or %NULL if not found.
+ */
+static const gchar *
+find_matching_paren(const gchar *text)
+{
+	const gchar *p;
+	gint depth;
+
+	p = text;
+	depth = 1;
+
+	while (*p != '\0' && depth > 0) {
+		if (*p == '\'') {
+			p++;
+			while (*p != '\0' && *p != '\'') p++;
+			if (*p == '\'') p++;
+			continue;
+		}
+		if (*p == '"') {
+			p++;
+			while (*p != '\0' && *p != '"') {
+				if (*p == '\\' && *(p + 1) != '\0') p++;
+				p++;
+			}
+			if (*p == '"') p++;
+			continue;
+		}
+		if (*p == '(') {
+			depth++;
+		} else if (*p == ')') {
+			depth--;
+			if (depth == 0)
+				return p;
+		}
+		p++;
+	}
+
+	return NULL;
+}
+
+/**
+ * try_brace_group:
+ *
+ * Handles:  { cmd1; cmd2; cmd3; }
+ * Brace group: runs commands sequentially in current shell.
+ * Last exit code is the group's exit code.
+ * Returns TRUE if the text was a brace group.
+ */
+static gboolean
+try_brace_group(BaconShell  *self,
+                const gchar *text,
+                gint        *exit_code)
+{
+	const gchar *p;
+	const gchar *close;
+	gchar *body;
+	gchar **cmds;
+	gint i;
+
+	p = text;
+	while (*p == ' ' || *p == '\t') p++;
+
+	/* Must start with '{' followed by whitespace */
+	if (*p != '{')
+		return FALSE;
+	if (*(p + 1) != ' ' && *(p + 1) != '\t' && *(p + 1) != '\n' &&
+	    *(p + 1) != ';')
+		return FALSE;
+
+	/* Find the matching '}' */
+	close = find_matching_brace(p + 1);
+	if (close == NULL)
+		return FALSE;
+
+	/* Extract the body between { and } */
+	body = g_strndup(p + 1, (gsize)(close - (p + 1)));
+
+	/* Split on ';' and newlines, execute each */
+	cmds = g_strsplit(body, ";", -1);
+	g_free(body);
+
+	*exit_code = 0;
+	for (i = 0; cmds[i] != NULL; i++) {
+		gchar *cmd;
+
+		cmd = g_strstrip(g_strdup(cmds[i]));
+		if (cmd[0] != '\0' && cmd[0] != '#')
+			*exit_code = bacon_shell_execute_line(self, cmd);
+		g_free(cmd);
+
+		/* Respect break/continue/return */
+		if (bacon_return_is_requested())
+			break;
+		if (bacon_break_get_level() > 0)
+			break;
+		if (bacon_continue_get_level() > 0)
+			break;
+	}
+
+	g_strfreev(cmds);
+	return TRUE;
+}
+
+/**
+ * try_subshell_group:
+ *
+ * Handles:  ( cmd1; cmd2; cmd3 )
+ * Subshell group: forks, runs commands in child, returns child's
+ * exit status.
+ * Returns TRUE if the text was a subshell group.
+ */
+static gboolean
+try_subshell_group(BaconShell  *self,
+                   const gchar *text,
+                   gint        *exit_code)
+{
+	const gchar *p;
+	const gchar *close;
+	gchar *body;
+	gchar **cmds;
+	pid_t pid;
+	int status;
+
+	p = text;
+	while (*p == ' ' || *p == '\t') p++;
+
+	/* Must start with '(' */
+	if (*p != '(')
+		return FALSE;
+
+	/* Find the matching ')' */
+	close = find_matching_paren(p + 1);
+	if (close == NULL)
+		return FALSE;
+
+	/* Extract the body between ( and ) */
+	body = g_strndup(p + 1, (gsize)(close - (p + 1)));
+
+	pid = fork();
+	if (pid < 0) {
+		g_warning("bacon: fork() failed: %s", g_strerror(errno));
+		g_free(body);
+		*exit_code = 1;
+		return TRUE;
+	}
+
+	if (pid == 0) {
+		/* Child: execute commands and exit */
+		gint child_exit;
+		gint i;
+
+		cmds = g_strsplit(body, ";", -1);
+		g_free(body);
+
+		child_exit = 0;
+		for (i = 0; cmds[i] != NULL; i++) {
+			gchar *cmd;
+
+			cmd = g_strstrip(g_strdup(cmds[i]));
+			if (cmd[0] != '\0' && cmd[0] != '#')
+				child_exit = bacon_shell_execute_line(self, cmd);
+			g_free(cmd);
+		}
+
+		g_strfreev(cmds);
+		_exit(child_exit);
+	}
+
+	/* Parent: wait for child */
+	g_free(body);
+	{
+		pid_t result;
+
+		do {
+			result = waitpid(pid, &status, 0);
+		} while (result == -1 && errno == EINTR);
+
+		if (result > 0 && WIFEXITED(status))
+			*exit_code = WEXITSTATUS(status);
+		else if (result > 0 && WIFSIGNALED(status))
+			*exit_code = 128 + WTERMSIG(status);
+		else
+			*exit_code = 1;
+	}
+
+	return TRUE;
+}
+
+/**
+ * try_coproc_command:
+ *
+ * Handles:  coproc NAME COMMAND
+ *           coproc COMMAND  (default name: COPROC)
+ *
+ * Creates a bidirectional pipe pair, forks and execs the command.
+ * Stores read/write fd numbers in array ${NAME[0]} (read from
+ * coproc stdout) and ${NAME[1]} (write to coproc stdin).
+ * Stores the PID in ${NAME_PID}.
+ *
+ * Returns TRUE if the text was a coproc command.
+ */
+static gboolean
+try_coproc_command(BaconShell  *self,
+                   const gchar *text,
+                   gint        *exit_code)
+{
+	BaconShellPrivate *priv;
+	const gchar *p;
+	const gchar *cmd_start;
+	gchar *name;
+	gchar *command;
+	int to_child[2];   /* parent writes, child reads (child stdin) */
+	int from_child[2]; /* child writes, parent reads (child stdout) */
+	pid_t pid;
+
+	priv = bacon_shell_get_instance_private(self);
+
+	p = text;
+	while (*p == ' ' || *p == '\t') p++;
+
+	if (strncmp(p, "coproc", 6) != 0)
+		return FALSE;
+	if (*(p + 6) != ' ' && *(p + 6) != '\t')
+		return FALSE;
+
+	p += 6;
+	while (*p == ' ' || *p == '\t') p++;
+
+	if (*p == '\0') {
+		g_warning("bacon: coproc: missing command");
+		*exit_code = 1;
+		return TRUE;
+	}
+
+	/*
+	 * Determine if the next word is a NAME or the start of a command.
+	 * A NAME is an identifier (alpha/underscore followed by alnum/underscore)
+	 * followed by whitespace and then a command.
+	 */
+	{
+		const gchar *q;
+
+		q = p;
+		if (g_ascii_isalpha(*q) || *q == '_') {
+			q++;
+			while (g_ascii_isalnum(*q) || *q == '_')
+				q++;
+			/* If followed by whitespace and more text, it's NAME COMMAND */
+			if ((*q == ' ' || *q == '\t') && *(q + 1) != '\0') {
+				const gchar *after;
+
+				after = q;
+				while (*after == ' ' || *after == '\t')
+					after++;
+				if (*after != '\0') {
+					name = g_strndup(p, (gsize)(q - p));
+					cmd_start = after;
+				} else {
+					/* Just one word — it's a command, default name */
+					name = g_strdup("COPROC");
+					cmd_start = p;
+				}
+			} else {
+				/* Single word command */
+				name = g_strdup("COPROC");
+				cmd_start = p;
+			}
+		} else {
+			name = g_strdup("COPROC");
+			cmd_start = p;
+		}
+	}
+
+	command = g_strdup(cmd_start);
+
+	/* Create pipe pairs */
+	if (pipe(to_child) < 0) {
+		g_warning("bacon: coproc: pipe() failed: %s", g_strerror(errno));
+		g_free(name);
+		g_free(command);
+		*exit_code = 1;
+		return TRUE;
+	}
+	if (pipe(from_child) < 0) {
+		g_warning("bacon: coproc: pipe() failed: %s", g_strerror(errno));
+		close(to_child[0]);
+		close(to_child[1]);
+		g_free(name);
+		g_free(command);
+		*exit_code = 1;
+		return TRUE;
+	}
+
+	pid = fork();
+	if (pid < 0) {
+		g_warning("bacon: coproc: fork() failed: %s", g_strerror(errno));
+		close(to_child[0]);
+		close(to_child[1]);
+		close(from_child[0]);
+		close(from_child[1]);
+		g_free(name);
+		g_free(command);
+		*exit_code = 1;
+		return TRUE;
+	}
+
+	if (pid == 0) {
+		/* Child: wire up stdin/stdout and exec */
+		close(to_child[1]);    /* close write end of to_child */
+		close(from_child[0]);  /* close read end of from_child */
+
+		dup2(to_child[0], STDIN_FILENO);
+		dup2(from_child[1], STDOUT_FILENO);
+
+		close(to_child[0]);
+		close(from_child[1]);
+
+		/* Execute via /bin/sh for complex commands */
+		execlp("/bin/sh", "sh", "-c", command, (char *)NULL);
+		_exit(BACON_EXIT_NOT_FOUND);
+	}
+
+	/* Parent: close child's ends */
+	close(to_child[0]);
+	close(from_child[1]);
+
+	/* Store fd array: NAME[0] = read fd, NAME[1] = write fd */
+	{
+		GPtrArray *fds;
+		gchar *pid_var;
+		gchar read_fd_str[16];
+		gchar write_fd_str[16];
+		gchar pid_str[32];
+
+		g_snprintf(read_fd_str, sizeof(read_fd_str), "%d", from_child[0]);
+		g_snprintf(write_fd_str, sizeof(write_fd_str), "%d", to_child[1]);
+		g_snprintf(pid_str, sizeof(pid_str), "%d", (int)pid);
+
+		fds = g_ptr_array_new_with_free_func(g_free);
+		g_ptr_array_add(fds, g_strdup(read_fd_str));
+		g_ptr_array_add(fds, g_strdup(write_fd_str));
+		bacon_environment_set_array(priv->env, name, fds);
+		g_ptr_array_unref(fds);
+
+		pid_var = g_strdup_printf("%s_PID", name);
+		bacon_environment_set(priv->env, pid_var, pid_str);
+		g_free(pid_var);
+	}
+
+	g_free(name);
+	g_free(command);
+	*exit_code = 0;
+	return TRUE;
+}
+
+/**
  * needs_compound_continuation:
  *
  * Returns TRUE if the text starts a compound command that is not
@@ -3520,13 +3931,25 @@ needs_compound_continuation(const gchar *text)
         return (find_keyword(p + 4, "esac") == NULL);
     }
 
+    /* Brace group: { ... } */
+    if (*p == '{' && (*(p + 1) == ' ' || *(p + 1) == '\t' ||
+        *(p + 1) == '\n' || *(p + 1) == ';')) {
+        return (find_matching_brace(p + 1) == NULL);
+    }
+
+    /* Subshell group: ( ... ) */
+    if (*p == '(') {
+        return (find_matching_paren(p + 1) == NULL);
+    }
+
     return FALSE;
 }
 
 /**
  * try_compound_command:
  *
- * Detects and executes compound commands (if/for/while/until/case/[[ ]]/functions).
+ * Detects and executes compound commands (if/for/while/until/case/[[ ]]/
+ * brace groups/subshell groups/coproc/functions).
  * Returns TRUE if the text was handled as a compound command.
  */
 static gboolean
@@ -3554,11 +3977,240 @@ try_compound_command(BaconShell  *self,
     if (p[0] == '[' && p[1] == '[' && (p[2] == ' ' || p[2] == '\t'))
         return try_double_bracket_test(self, text, exit_code);
 
+    /* Coproc — must be checked before function_def */
+    if (strncmp(p, "coproc ", 7) == 0 || strncmp(p, "coproc\t", 7) == 0)
+        return try_coproc_command(self, text, exit_code);
+
+    /* Brace group: { cmd1; cmd2; } */
+    if (*p == '{' && (*(p + 1) == ' ' || *(p + 1) == '\t' ||
+        *(p + 1) == '\n' || *(p + 1) == ';'))
+        return try_brace_group(self, text, exit_code);
+
+    /* Subshell group: ( cmd1; cmd2 ) */
+    if (*p == '(')
+        return try_subshell_group(self, text, exit_code);
+
     /* Check for function definition: name() { ... } */
     if (g_ascii_isalpha(*p) || *p == '_')
         return try_function_def(self, text, exit_code);
 
     return FALSE;
+}
+
+/**
+ * find_heredoc_in_line:
+ * @text: the command line text
+ * @heredoc_pos: (out): set to position of '<<' in the text
+ * @delim_out: (out) (transfer full): the delimiter word (stripped of quotes)
+ * @strip_tabs: (out): TRUE if <<- (tab-stripping mode)
+ * @literal: (out): TRUE if delimiter was quoted (suppress expansion)
+ *
+ * Scans @text for a heredoc operator (<<) outside of quotes.
+ * Returns TRUE if found.
+ */
+static gboolean
+find_heredoc_in_line(const gchar  *text,
+                     const gchar **heredoc_pos,
+                     gchar       **delim_out,
+                     gboolean     *strip_tabs,
+                     gboolean     *literal)
+{
+	const gchar *p;
+
+	p = text;
+	*strip_tabs = FALSE;
+	*literal = FALSE;
+
+	while (*p != '\0') {
+		/* Skip single-quoted strings */
+		if (*p == '\'') {
+			p++;
+			while (*p != '\0' && *p != '\'') p++;
+			if (*p == '\'') p++;
+			continue;
+		}
+		/* Skip double-quoted strings */
+		if (*p == '"') {
+			p++;
+			while (*p != '\0' && *p != '"') {
+				if (*p == '\\' && *(p + 1) != '\0') p++;
+				p++;
+			}
+			if (*p == '"') p++;
+			continue;
+		}
+		/* Check for <<< (herestring) — skip it */
+		if (*p == '<' && *(p + 1) == '<' && *(p + 2) == '<') {
+			p += 3;
+			continue;
+		}
+		/* Check for << (heredoc) */
+		if (*p == '<' && *(p + 1) == '<') {
+			const gchar *op_start;
+			GString *delim;
+
+			op_start = p;
+			p += 2;
+
+			/* Check for <<- (tab-stripping) */
+			if (*p == '-') {
+				*strip_tabs = TRUE;
+				p++;
+			}
+
+			/* Skip whitespace between << and delimiter */
+			while (*p == ' ' || *p == '\t') p++;
+
+			if (*p == '\0')
+				return FALSE;
+
+			delim = g_string_new(NULL);
+
+			/* Quoted delimiter */
+			if (*p == '"') {
+				*literal = TRUE;
+				p++;
+				while (*p != '\0' && *p != '"') {
+					g_string_append_c(delim, *p);
+					p++;
+				}
+				if (*p == '"') p++;
+			} else if (*p == '\'') {
+				*literal = TRUE;
+				p++;
+				while (*p != '\0' && *p != '\'') {
+					g_string_append_c(delim, *p);
+					p++;
+				}
+				if (*p == '\'') p++;
+			} else {
+				/* Unquoted delimiter */
+				while (*p != '\0' && *p != ' ' && *p != '\t' &&
+				       *p != '\n' && *p != ';') {
+					g_string_append_c(delim, *p);
+					p++;
+				}
+			}
+
+			if (delim->len == 0) {
+				g_string_free(delim, TRUE);
+				return FALSE;
+			}
+
+			*heredoc_pos = op_start;
+			*delim_out = g_string_free(delim, FALSE);
+			return TRUE;
+		}
+		p++;
+	}
+
+	return FALSE;
+}
+
+/**
+ * rewrite_with_heredoc_content:
+ * @text: the original command line containing <<DELIM
+ * @heredoc_pos: position of '<<' in @text
+ * @content: the collected heredoc body
+ * @literal: TRUE to suppress variable expansion (use single quotes)
+ *
+ * Rewrites the command line, replacing the <<DELIM with a herestring
+ * (<<<) containing the collected content.  Uses single quotes for
+ * literal mode, double quotes for expansion mode.
+ *
+ * Returns: (transfer full): the rewritten command line
+ */
+static gchar *
+rewrite_with_heredoc_content(const gchar *text,
+                             const gchar *heredoc_pos,
+                             const gchar *content,
+                             gboolean     literal)
+{
+	GString *result;
+	const gchar *after_delim;
+	GString *escaped;
+
+	result = g_string_new(NULL);
+
+	/* Copy everything before the << */
+	g_string_append_len(result, text, (gssize)(heredoc_pos - text));
+
+	/* Build the herestring replacement: <<<'content' or <<<"content" */
+	g_string_append(result, "<<<");
+
+	escaped = g_string_new(NULL);
+	{
+		const gchar *c;
+
+		for (c = content; *c != '\0'; c++) {
+			if (literal) {
+				/*
+				 * Literal mode: escape $ and ` to prevent
+				 * variable and command substitution.  Also
+				 * escape \ so backslashes pass through.
+				 */
+				if (*c == '$' || *c == '`' || *c == '\\') {
+					g_string_append_c(escaped, '\\');
+				}
+				if (*c == '\'') {
+					g_string_append(escaped, "'\\''");
+				} else {
+					g_string_append_c(escaped, *c);
+				}
+			} else {
+				/* Double-quote escaping: escape ", \, ` */
+				if (*c == '"' || *c == '\\' || *c == '`') {
+					g_string_append_c(escaped, '\\');
+				}
+				/* Don't escape $ — we want expansion */
+				g_string_append_c(escaped, *c);
+			}
+		}
+	}
+
+	/* Remove trailing newline from content since herestring adds one */
+	if (escaped->len > 0 && escaped->str[escaped->len - 1] == '\n')
+		g_string_truncate(escaped, escaped->len - 1);
+
+	if (literal)
+		g_string_append_c(result, '\'');
+	else
+		g_string_append_c(result, '"');
+
+	g_string_append(result, escaped->str);
+
+	if (literal)
+		g_string_append_c(result, '\'');
+	else
+		g_string_append_c(result, '"');
+
+	g_string_free(escaped, TRUE);
+
+	/* Find end of the <<[-][QUOTE]DELIM[QUOTE] portion and append the rest */
+	after_delim = heredoc_pos + 2;
+	if (*after_delim == '-') after_delim++;
+	while (*after_delim == ' ' || *after_delim == '\t') after_delim++;
+	/* Skip the delimiter word (possibly quoted) */
+	if (*after_delim == '"') {
+		after_delim++;
+		while (*after_delim != '\0' && *after_delim != '"') after_delim++;
+		if (*after_delim == '"') after_delim++;
+	} else if (*after_delim == '\'') {
+		after_delim++;
+		while (*after_delim != '\0' && *after_delim != '\'') after_delim++;
+		if (*after_delim == '\'') after_delim++;
+	} else {
+		while (*after_delim != '\0' && *after_delim != ' ' &&
+		       *after_delim != '\t' && *after_delim != '\n' &&
+		       *after_delim != ';')
+			after_delim++;
+	}
+
+	/* Append anything after the delimiter (e.g., other redirections) */
+	if (*after_delim != '\0')
+		g_string_append(result, after_delim);
+
+	return g_string_free(result, FALSE);
 }
 
 gint
@@ -3591,6 +4243,14 @@ bacon_shell_execute_line(BaconShell   *self,
         if (*p == '\0' || *p == '#')
             return 0;
     }
+
+    /* verbose (set -v): print the raw command before any expansion */
+    if (priv->flags & BACON_FLAG_VERBOSE)
+        g_printerr("%s\n", text);
+
+    /* noexec (set -n): parse but do not execute commands */
+    if (priv->flags & BACON_FLAG_NOEXEC)
+        return 0;
 
     /* History expansion (before alias) */
     {
@@ -3794,6 +4454,31 @@ bacon_shell_execute_line(BaconShell   *self,
             }
         }
 
+        /* xtrace (set -x): print expanded command before execution */
+        if (priv->flags & BACON_FLAG_XTRACE) {
+            GPtrArray *stages;
+            guint j;
+
+            stages = bacon_pipeline_get_stages(pipeline);
+            g_printerr("+ ");
+            for (j = 0; j < stages->len; j++) {
+                BaconPipelineStage *st;
+                GPtrArray *av;
+                guint k;
+
+                if (j > 0)
+                    g_printerr(" | ");
+                st = g_ptr_array_index(stages, j);
+                av = bacon_pipeline_stage_get_argv(st);
+                for (k = 0; k < av->len; k++) {
+                    if (k > 0)
+                        g_printerr(" ");
+                    g_printerr("%s", (const gchar *)g_ptr_array_index(av, k));
+                }
+            }
+            g_printerr("\n");
+        }
+
         /* Emit pre-execute */
         g_signal_emit(self, signals[SIGNAL_PRE_EXECUTE], 0, pipeline);
 
@@ -3820,6 +4505,13 @@ bacon_shell_execute_line(BaconShell   *self,
         if (result != NULL) {
             g_signal_emit(self, signals[SIGNAL_POST_EXECUTE], 0, result);
             g_signal_emit(self, signals[SIGNAL_COMMAND_EXECUTED], 0, result);
+        }
+
+        /* errexit (set -e): exit on non-zero exit code */
+        if ((priv->flags & BACON_FLAG_ERREXIT) && last_exit != 0) {
+            g_ptr_array_unref(pipelines);
+            priv->running = FALSE;
+            return last_exit;
         }
 
 pipeline_done:
@@ -4063,7 +4755,14 @@ bacon_shell_run(BaconShell *self)
         }
 
         if (line == NULL) {
-            /* EOF (Ctrl-D) — flush any accumulated */
+            /* EOF (Ctrl-D) — check ignoreeof */
+            if (priv->flags & BACON_FLAG_IGNOREEOF) {
+                g_print("\nUse \"exit\" to leave the shell.\n");
+                free(line);
+                continue;
+            }
+
+            /* Flush any accumulated */
             if (repl_shell_accum != NULL) {
                 bacon_shell_execute_line(self, repl_shell_accum->str);
                 g_string_free(repl_shell_accum, TRUE);
@@ -4156,7 +4855,70 @@ bacon_shell_run(BaconShell *self)
                 } else if (needs_compound_continuation(stripped)) {
                     repl_shell_accum = g_string_new(stripped);
                 } else {
-                    bacon_shell_execute_line(self, stripped);
+                    /* Check for heredoc — collect body interactively */
+                    const gchar *hd_pos;
+                    gchar *hd_delim;
+                    gboolean hd_strip;
+                    gboolean hd_literal;
+
+                    if (find_heredoc_in_line(stripped, &hd_pos, &hd_delim,
+                                            &hd_strip, &hd_literal))
+                    {
+                        GString *body;
+                        gchar *rewritten;
+
+                        body = g_string_new(NULL);
+
+                        /* Read continuation lines until delimiter */
+                        while (TRUE) {
+                            char *hd_line;
+
+                            hd_line = readline("> ");
+                            if (hd_line == NULL)
+                                break;  /* EOF */
+
+                            {
+                                const gchar *check;
+                                gchar *trimmed;
+
+                                check = hd_line;
+                                if (hd_strip) {
+                                    while (*check == '\t')
+                                        check++;
+                                }
+                                trimmed = g_strstrip(g_strdup(check));
+                                if (strcmp(trimmed, hd_delim) == 0) {
+                                    g_free(trimmed);
+                                    free(hd_line);
+                                    break;
+                                }
+                                g_free(trimmed);
+                            }
+
+                            if (hd_strip) {
+                                const gchar *sl;
+
+                                sl = hd_line;
+                                while (*sl == '\t')
+                                    sl++;
+                                g_string_append(body, sl);
+                            } else {
+                                g_string_append(body, hd_line);
+                            }
+                            g_string_append_c(body, '\n');
+                            free(hd_line);
+                        }
+
+                        rewritten = rewrite_with_heredoc_content(
+                            stripped, hd_pos, body->str, hd_literal);
+                        g_string_free(body, TRUE);
+                        g_free(hd_delim);
+
+                        bacon_shell_execute_line(self, rewritten);
+                        g_free(rewritten);
+                    } else {
+                        bacon_shell_execute_line(self, stripped);
+                    }
                 }
             }
 
@@ -4382,6 +5144,57 @@ bacon_shell_execute_lines(BaconShell  *self,
          * must NOT be accumulated as C.  Detect them early and
          * send through execute_line.
          */
+
+        /* Brace group { ... } — must check BEFORE looks_like_c
+         * because { starts C blocks too */
+        {
+            const gchar *lp;
+
+            lp = line;
+            while (*lp == ' ' || *lp == '\t') lp++;
+            if (*lp == '{' && (*(lp + 1) == ' ' || *(lp + 1) == '\t' ||
+                *(lp + 1) == '\n' || *(lp + 1) == ';'))
+            {
+                if (find_matching_brace(lp + 1) != NULL) {
+                    /* Complete brace group — execute as shell */
+                    if (c_accum != NULL) {
+                        flush_c_region(self, c_accum);
+                        g_string_free(c_accum, TRUE);
+                        c_accum = NULL;
+                        brace_depth = 0;
+                    }
+                    bacon_shell_execute_line(self, line);
+                    continue;
+                }
+            }
+
+            /* Subshell group ( ... ) */
+            if (*lp == '(' && find_matching_paren(lp + 1) != NULL) {
+                if (c_accum != NULL) {
+                    flush_c_region(self, c_accum);
+                    g_string_free(c_accum, TRUE);
+                    c_accum = NULL;
+                    brace_depth = 0;
+                }
+                bacon_shell_execute_line(self, line);
+                continue;
+            }
+
+            /* Coproc */
+            if (strncmp(lp, "coproc ", 7) == 0 ||
+                strncmp(lp, "coproc\t", 7) == 0)
+            {
+                if (c_accum != NULL) {
+                    flush_c_region(self, c_accum);
+                    g_string_free(c_accum, TRUE);
+                    c_accum = NULL;
+                    brace_depth = 0;
+                }
+                bacon_shell_execute_line(self, line);
+                continue;
+            }
+        }
+
         if (needs_compound_continuation(line) ||
             (g_ascii_isalpha(line[0]) || line[0] == '_'))
         {
@@ -4455,6 +5268,75 @@ bacon_shell_execute_lines(BaconShell  *self,
             g_string_free(c_accum, TRUE);
             c_accum = NULL;
             brace_depth = 0;
+        }
+
+        /* Check for heredoc: collect body from subsequent lines */
+        {
+            const gchar *hd_pos;
+            gchar *hd_delim;
+            gboolean hd_strip;
+            gboolean hd_literal;
+
+            if (find_heredoc_in_line(line, &hd_pos, &hd_delim,
+                                    &hd_strip, &hd_literal))
+            {
+                GString *body;
+                gchar *rewritten;
+
+                body = g_string_new(NULL);
+
+                /* Consume subsequent lines until delimiter */
+                while (*(p + 1) != NULL) {
+                    gchar *hd_line;
+
+                    p++;
+                    hd_line = *p;
+
+                    /* Check if this line is the delimiter */
+                    {
+                        const gchar *check;
+
+                        check = hd_line;
+                        if (hd_strip) {
+                            while (*check == '\t')
+                                check++;
+                        }
+                        /* Trim trailing whitespace for comparison */
+                        {
+                            gchar *trimmed;
+
+                            trimmed = g_strstrip(g_strdup(check));
+                            if (strcmp(trimmed, hd_delim) == 0) {
+                                g_free(trimmed);
+                                break;
+                            }
+                            g_free(trimmed);
+                        }
+                    }
+
+                    /* Append line to body */
+                    if (hd_strip) {
+                        const gchar *stripped_line;
+
+                        stripped_line = hd_line;
+                        while (*stripped_line == '\t')
+                            stripped_line++;
+                        g_string_append(body, stripped_line);
+                    } else {
+                        g_string_append(body, hd_line);
+                    }
+                    g_string_append_c(body, '\n');
+                }
+
+                rewritten = rewrite_with_heredoc_content(
+                    line, hd_pos, body->str, hd_literal);
+                g_string_free(body, TRUE);
+                g_free(hd_delim);
+
+                bacon_shell_execute_line(self, rewritten);
+                g_free(rewritten);
+                continue;
+            }
         }
 
         bacon_shell_execute_line(self, line);

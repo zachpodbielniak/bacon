@@ -228,8 +228,13 @@ apply_redirections_child(BaconPipelineStage *stage)
             if (redir->clobber)
                 flags |= O_TRUNC;
             else
-                flags |= O_TRUNC;  /* TODO: noclobber check */
+                flags |= O_EXCL;  /* noclobber: fail if file exists */
             fd = open(redir->target, flags, 0644);
+            if (fd < 0 && !redir->clobber && errno == EEXIST) {
+                g_printerr("bash: %s: cannot overwrite existing file\n",
+                            redir->target);
+                return FALSE;
+            }
             if (fd < 0)
                 return FALSE;
             if (dup2(fd, redir->source_fd) < 0) {
