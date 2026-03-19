@@ -195,6 +195,15 @@ build_history_input(BaconShell *shell)
  *
  * Readline callback for Ctrl+R: fuzzy history search via fzf.
  * The selected command is placed into the readline buffer for editing.
+ *
+ * We must exit readline's raw mode (rl_deprep_terminal) before
+ * running fzf, since fzf needs to set up its own terminal modes
+ * via /dev/tty.  After fzf returns, we re-enter readline's mode
+ * and force a full redisplay.
+ *
+ * DO NOT call rl_save_prompt + rl_redisplay here — readline's
+ * wrap-offset tracking crashes on prompts with invisible chars
+ * (e.g. starship ANSI escapes).
  */
 static int
 fzf_ctrl_r_handler(int count, int key)
@@ -212,25 +221,24 @@ fzf_ctrl_r_handler(int count, int key)
 
 	hist_input = build_history_input(self->shell);
 
-	/* Save readline state */
-	rl_save_prompt();
-	rl_replace_line("", 0);
-	rl_redisplay();
+	/* Exit readline's raw mode so fzf can control the terminal */
+	rl_deprep_terminal();
 
 	selection = run_fzf_with_input(self, hist_input, "--height=40% --reverse --scheme=history");
 	g_free(hist_input);
 
-	rl_restore_prompt();
+	/* Re-enter readline's terminal mode */
+	rl_prep_terminal(0);
 
 	if (selection != NULL)
 	{
-		/* Put selected command into readline buffer for editing */
 		rl_replace_line(selection, 0);
 		rl_point = (int)strlen(selection);
 		g_free(selection);
 	}
 
-	rl_redisplay();
+	/* Force complete redraw of prompt + line */
+	rl_forced_update_display();
 	return 0;
 }
 
@@ -255,31 +263,27 @@ fzf_ctrl_t_handler(int count, int key)
 	if (self == NULL || !self->available)
 		return 0;
 
-	/* Save readline state */
-	rl_save_prompt();
-
 	if (!g_spawn_command_line_sync(
 		"find . -maxdepth 5 -not -path '*/.git/*' 2>/dev/null",
 		&find_output, NULL, &find_status, NULL))
 	{
-		rl_restore_prompt();
-		rl_redisplay();
 		return 0;
 	}
+
+	rl_deprep_terminal();
 
 	selection = run_fzf_with_input(self, find_output, "--height=40% --reverse");
 	g_free(find_output);
 
-	rl_restore_prompt();
+	rl_prep_terminal(0);
 
 	if (selection != NULL)
 	{
-		/* Insert selected path at current cursor position */
 		rl_insert_text(selection);
 		g_free(selection);
 	}
 
-	rl_redisplay();
+	rl_forced_update_display();
 	return 0;
 }
 
@@ -304,28 +308,22 @@ fzf_alt_c_handler(int count, int key)
 	if (self == NULL || !self->available)
 		return 0;
 
-	/* Save readline state */
-	rl_save_prompt();
-	rl_replace_line("", 0);
-	rl_redisplay();
-
 	if (!g_spawn_command_line_sync(
 		"find . -maxdepth 5 -type d -not -path '*/.git/*' 2>/dev/null",
 		&find_output, NULL, &find_status, NULL))
 	{
-		rl_restore_prompt();
-		rl_redisplay();
 		return 0;
 	}
+
+	rl_deprep_terminal();
 
 	selection = run_fzf_with_input(self, find_output, "--height=40% --reverse");
 	g_free(find_output);
 
-	rl_restore_prompt();
+	rl_prep_terminal(0);
 
 	if (selection != NULL)
 	{
-		/* Replace line with cd command */
 		gchar *cd_cmd = g_strdup_printf("cd %s", selection);
 		rl_replace_line(cd_cmd, 0);
 		rl_point = (int)strlen(cd_cmd);
@@ -333,7 +331,7 @@ fzf_alt_c_handler(int count, int key)
 		g_free(selection);
 	}
 
-	rl_redisplay();
+	rl_forced_update_display();
 	return 0;
 }
 
