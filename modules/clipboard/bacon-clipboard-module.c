@@ -14,6 +14,7 @@
 #define BACON_COMPILATION
 #include "bacon-clipboard-module.h"
 #include <interfaces/bacon-command-interceptor.h>
+#include <interfaces/bacon-completion-provider.h>
 #include <core/bacon-pipeline.h>
 #include <core/bacon-pipeline-stage.h>
 #include <bacon-types.h>
@@ -33,12 +34,15 @@ struct _BaconClipboardModule
 /* ── forward declarations for interface methods ────────────────────── */
 
 static void bacon_clipboard_module_command_interceptor_init(BaconCommandInterceptorInterface *iface);
+static void bacon_clipboard_module_completion_provider_init(BaconCompletionProviderInterface *iface);
 
 /* ── type registration ─────────────────────────────────────────────── */
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(BaconClipboardModule, bacon_clipboard_module, BACON_TYPE_MODULE,
     G_IMPLEMENT_INTERFACE(BACON_TYPE_COMMAND_INTERCEPTOR,
-                          bacon_clipboard_module_command_interceptor_init))
+                          bacon_clipboard_module_command_interceptor_init)
+    G_IMPLEMENT_INTERFACE(BACON_TYPE_COMPLETION_PROVIDER,
+                          bacon_clipboard_module_completion_provider_init))
 
 /* ── helpers ───────────────────────────────────────────────────────── */
 
@@ -178,6 +182,42 @@ bacon_clipboard_module_intercept_command(BaconCommandInterceptor *self,
 	if (cmd == NULL || strcmp(cmd, "clip") != 0)
 		return FALSE;
 
+	/* clip --help / clip -h */
+	{
+		guint i;
+
+		for (i = 1; i < argv->len; i++)
+		{
+			const gchar *arg = g_ptr_array_index(argv, i);
+
+			if (arg != NULL &&
+			    (strcmp(arg, "--help") == 0 ||
+			     strcmp(arg, "-h") == 0))
+			{
+				g_print("clip - clipboard integration\n"
+				        "\n"
+				        "Usage:\n"
+				        "  echo \"text\" | clip     "
+				        "Copy stdin to system clipboard\n"
+				        "  clip paste              "
+				        "Output clipboard contents to stdout\n"
+				        "  clip --help             "
+				        "Show this help\n"
+				        "\n"
+				        "Examples:\n"
+				        "  echo \"hello world\" | clip\n"
+				        "  clip paste\n"
+				        "  cat file.txt | clip\n"
+				        "  clip paste > output.txt\n"
+				        "\n"
+				        "Auto-detects Wayland (wl-copy/wl-paste)"
+				        " vs X11 (xclip).\n");
+				*exit_code = 0;
+				return TRUE;
+			}
+		}
+	}
+
 	backend = detect_backend();
 	if (backend == CLIP_BACKEND_NONE)
 	{
@@ -311,6 +351,47 @@ static void
 bacon_clipboard_module_command_interceptor_init(BaconCommandInterceptorInterface *iface)
 {
 	iface->intercept_command = bacon_clipboard_module_intercept_command;
+}
+
+/* ── BaconCompletionProvider ──────────────────────────────────────── */
+
+static GPtrArray *
+bacon_clipboard_module_complete(BaconCompletionProvider *provider,
+                                const gchar            *line,
+                                guint                   cursor_pos)
+{
+	GPtrArray *results;
+
+	(void)provider;
+	(void)cursor_pos;
+
+	if (line == NULL)
+		return NULL;
+
+	/* "clip " with trailing space — complete subcommands */
+	if (g_str_has_prefix(line, "clip "))
+	{
+		results = g_ptr_array_new_with_free_func(g_free);
+		g_ptr_array_add(results, g_strdup("paste"));
+		return results;
+	}
+
+	/* partial "clip" or shorter prefix like "cli" */
+	if (strcmp(line, "clip") == 0 ||
+	    (*line != '\0' && g_str_has_prefix("clip", line)))
+	{
+		results = g_ptr_array_new_with_free_func(g_free);
+		g_ptr_array_add(results, g_strdup("clip"));
+		return results;
+	}
+
+	return NULL;
+}
+
+static void
+bacon_clipboard_module_completion_provider_init(BaconCompletionProviderInterface *iface)
+{
+	iface->complete = bacon_clipboard_module_complete;
 }
 
 /* ── GObject lifecycle ─────────────────────────────────────────────── */

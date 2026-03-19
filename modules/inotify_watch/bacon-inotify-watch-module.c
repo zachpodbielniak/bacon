@@ -14,6 +14,7 @@
 #define BACON_COMPILATION
 #include "bacon-inotify-watch-module.h"
 #include <interfaces/bacon-command-interceptor.h>
+#include <interfaces/bacon-completion-provider.h>
 #include <core/bacon-pipeline.h>
 #include <core/bacon-pipeline-stage.h>
 #include <bacon-types.h>
@@ -49,12 +50,15 @@ struct _BaconInotifyWatchModule
 /* ── forward declarations for interface methods ────────────────────── */
 
 static void bacon_inotify_watch_module_command_interceptor_init(BaconCommandInterceptorInterface *iface);
+static void bacon_inotify_watch_module_completion_provider_init(BaconCompletionProviderInterface *iface);
 
 /* ── type registration ─────────────────────────────────────────────── */
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(BaconInotifyWatchModule, bacon_inotify_watch_module, BACON_TYPE_MODULE,
     G_IMPLEMENT_INTERFACE(BACON_TYPE_COMMAND_INTERCEPTOR,
-                          bacon_inotify_watch_module_command_interceptor_init))
+                          bacon_inotify_watch_module_command_interceptor_init)
+    G_IMPLEMENT_INTERFACE(BACON_TYPE_COMPLETION_PROVIDER,
+                          bacon_inotify_watch_module_completion_provider_init))
 
 /* ── helpers ───────────────────────────────────────────────────────── */
 
@@ -183,6 +187,33 @@ bacon_inotify_watch_module_intercept_command(BaconCommandInterceptor *self,
 	if (cmd == NULL || strcmp(cmd, "watch") != 0)
 		return FALSE;
 
+	/* watch --help / watch -h */
+	if (argv->len >= 2)
+	{
+		const gchar *arg1 = g_ptr_array_index(argv, 1);
+
+		if (strcmp(arg1, "--help") == 0 || strcmp(arg1, "-h") == 0)
+		{
+			g_print("watch - monitor directories for file changes\n"
+			        "\n"
+			        "Usage:\n"
+			        "  watch DIR COMMAND       Watch DIR, run COMMAND on changes\n"
+			        "  watch stop              Stop all active watchers\n"
+			        "  watch --help            Show this help\n"
+			        "\n"
+			        "Examples:\n"
+			        "  watch src \"make test\"\n"
+			        "  watch . \"echo changed!\"\n"
+			        "  watch /tmp/logs \"tail -1 /tmp/logs/*.log\"\n"
+			        "  watch stop\n"
+			        "\n"
+			        "Changes are debounced at 100ms to avoid duplicate triggers.\n"
+			        "Monitors are recursive within the specified directory.\n");
+			*exit_code = 0;
+			return TRUE;
+		}
+	}
+
 	/* watch stop — cancel all watchers */
 	if (argv->len >= 2)
 	{
@@ -282,6 +313,55 @@ static void
 bacon_inotify_watch_module_command_interceptor_init(BaconCommandInterceptorInterface *iface)
 {
 	iface->intercept_command = bacon_inotify_watch_module_intercept_command;
+}
+
+/* ── BaconCompletionProvider ───────────────────────────────────────── */
+
+static GPtrArray *
+bacon_inotify_watch_module_complete(BaconCompletionProvider *provider,
+                                    const gchar             *line,
+                                    guint                    cursor_pos)
+{
+	GPtrArray *results;
+	const gchar *trimmed;
+
+	(void)provider;
+	(void)cursor_pos;
+
+	if (line == NULL)
+		return NULL;
+
+	/* skip leading whitespace */
+	trimmed = line;
+	while (*trimmed == ' ' || *trimmed == '\t')
+		trimmed++;
+
+	if (*trimmed == '\0')
+		return NULL;
+
+	/* complete the command name itself: "watc" -> "watch", etc. */
+	if (g_str_has_prefix("watch", trimmed) && strchr(trimmed, ' ') == NULL)
+	{
+		results = g_ptr_array_new_with_free_func(g_free);
+		g_ptr_array_add(results, g_strdup("watch"));
+		return results;
+	}
+
+	/* after "watch ", complete subcommands */
+	if (g_str_has_prefix(trimmed, "watch "))
+	{
+		results = g_ptr_array_new_with_free_func(g_free);
+		g_ptr_array_add(results, g_strdup("stop"));
+		return results;
+	}
+
+	return NULL;
+}
+
+static void
+bacon_inotify_watch_module_completion_provider_init(BaconCompletionProviderInterface *iface)
+{
+	iface->complete = bacon_inotify_watch_module_complete;
 }
 
 /* ── GObject lifecycle ─────────────────────────────────────────────── */

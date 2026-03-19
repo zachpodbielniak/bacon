@@ -17,7 +17,6 @@
 #include "bacon-bookmarks-module.h"
 #include <interfaces/bacon-command-interceptor.h>
 #include <interfaces/bacon-completion-provider.h>
-#include <boxed/bacon-completion.h>
 #include <core/bacon-shell.h>
 #include <core/bacon-pipeline.h>
 #include <core/bacon-pipeline-stage.h>
@@ -199,9 +198,36 @@ bacon_bookmarks_module_intercept_command(BaconCommandInterceptor *interceptor,
 	if (strcmp(cmd, "bookmark") != 0)
 		return FALSE;
 
+	/* --help / -h */
+	if (argv->len >= 2)
+	{
+		const gchar *arg1 = g_ptr_array_index(argv, 1);
+
+		if (strcmp(arg1, "--help") == 0 || strcmp(arg1, "-h") == 0)
+		{
+			g_print("bookmark - directory bookmarks\n\n"
+			        "Usage:\n"
+			        "  bookmark add NAME [PATH]   Save bookmark (default: cwd)\n"
+			        "  bookmark go NAME           cd to bookmarked directory\n"
+			        "  bookmark list              Show all bookmarks\n"
+			        "  bookmark rm NAME           Remove a bookmark\n"
+			        "  bookmark --help            Show this help\n\n"
+			        "Examples:\n"
+			        "  bookmark add proj\n"
+			        "  bookmark add docs ~/Documents\n"
+			        "  bookmark go proj\n"
+			        "  bookmark list\n"
+			        "  bookmark rm proj\n\n"
+			        "Bookmarks are stored in ~/.local/share/bacon/bookmarks\n");
+			*exit_code = 0;
+			return TRUE;
+		}
+	}
+
 	if (argv->len < 2)
 	{
-		g_print("Usage: bookmark <add|go|list|rm> [name] [path]\n");
+		g_print("Usage: bookmark <add|go|list|rm> [name] [path]\n"
+		        "Try 'bookmark --help' for more information.\n");
 		*exit_code = 1;
 		return TRUE;
 	}
@@ -345,7 +371,45 @@ bacon_bookmarks_module_complete(BaconCompletionProvider *provider,
 
 	(void)cursor_pos;
 
-	/* only complete for "bookmark go/rm <prefix>" */
+	/* complete "bookmark" itself */
+	if (g_str_has_prefix("bookmark", line) && !g_str_has_prefix(line, "bookmark"))
+	{
+		results = g_ptr_array_new_with_free_func(g_free);
+		g_ptr_array_add(results, g_strdup("bookmark"));
+		return results;
+	}
+
+	/* complete subcommands for "bookmark <prefix>" */
+	if (g_str_has_prefix(line, "bookmark ") &&
+	    !g_str_has_prefix(line, "bookmark add ") &&
+	    !g_str_has_prefix(line, "bookmark go ") &&
+	    !g_str_has_prefix(line, "bookmark rm ") &&
+	    !g_str_has_prefix(line, "bookmark list"))
+	{
+		static const gchar *subcmds[] = {
+			"add", "go", "list", "rm", NULL
+		};
+		guint i;
+
+		prefix = line + 9;  /* after "bookmark " */
+		prefix_len = strlen(prefix);
+
+		results = g_ptr_array_new_with_free_func(g_free);
+		for (i = 0; subcmds[i] != NULL; i++)
+		{
+			if (prefix_len == 0 || g_str_has_prefix(subcmds[i], prefix))
+				g_ptr_array_add(results, g_strdup(subcmds[i]));
+		}
+
+		if (results->len == 0)
+		{
+			g_ptr_array_unref(results);
+			return NULL;
+		}
+		return results;
+	}
+
+	/* complete bookmark names for "bookmark go/rm <prefix>" */
 	if (!g_str_has_prefix(line, "bookmark go ") &&
 	    !g_str_has_prefix(line, "bookmark rm "))
 		return NULL;
@@ -356,21 +420,15 @@ bacon_bookmarks_module_complete(BaconCompletionProvider *provider,
 	prefix     = last_space + 1;
 	prefix_len = strlen(prefix);
 
-	results = g_ptr_array_new_with_free_func((GDestroyNotify)bacon_completion_free);
+	results = g_ptr_array_new_with_free_func(g_free);
 
 	g_hash_table_iter_init(&iter, self->bookmarks);
 	while (g_hash_table_iter_next(&iter, &key, &value))
 	{
 		const gchar *name = (const gchar *)key;
-		const gchar *path = (const gchar *)value;
 
 		if (prefix_len == 0 || g_str_has_prefix(name, prefix))
-		{
-			BaconCompletion *comp;
-			comp = bacon_completion_new(name, name, path,
-			                            BACON_COMPLETION_CUSTOM);
-			g_ptr_array_add(results, comp);
-		}
+			g_ptr_array_add(results, g_strdup(name));
 	}
 
 	if (results->len == 0)

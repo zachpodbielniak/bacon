@@ -17,6 +17,7 @@
 #include "bacon-pipelog-module.h"
 #include <interfaces/bacon-pipeline-observer.h>
 #include <interfaces/bacon-command-interceptor.h>
+#include <interfaces/bacon-completion-provider.h>
 #include <core/bacon-pipeline.h>
 #include <core/bacon-pipeline-stage.h>
 #include <bacon-types.h>
@@ -41,6 +42,7 @@ struct _BaconPipelogModule
 
 static void bacon_pipelog_module_pipeline_observer_init(BaconPipelineObserverInterface *iface);
 static void bacon_pipelog_module_command_interceptor_init(BaconCommandInterceptorInterface *iface);
+static void bacon_pipelog_module_completion_provider_init(BaconCompletionProviderInterface *iface);
 
 /* ── type registration ─────────────────────────────────────────────── */
 
@@ -48,7 +50,9 @@ G_DEFINE_FINAL_TYPE_WITH_CODE(BaconPipelogModule, bacon_pipelog_module, BACON_TY
     G_IMPLEMENT_INTERFACE(BACON_TYPE_PIPELINE_OBSERVER,
                           bacon_pipelog_module_pipeline_observer_init)
     G_IMPLEMENT_INTERFACE(BACON_TYPE_COMMAND_INTERCEPTOR,
-                          bacon_pipelog_module_command_interceptor_init))
+                          bacon_pipelog_module_command_interceptor_init)
+    G_IMPLEMENT_INTERFACE(BACON_TYPE_COMPLETION_PROVIDER,
+                          bacon_pipelog_module_completion_provider_init))
 
 /* ── helpers ───────────────────────────────────────────────────────── */
 
@@ -422,6 +426,45 @@ bacon_pipelog_module_intercept_command(BaconCommandInterceptor *self,
 	if (cmd == NULL || strcmp(cmd, "pipelog") != 0)
 		return FALSE;
 
+	/* check for --help / -h anywhere in the argument list */
+	{
+		guint i;
+
+		for (i = 1; i < argv->len; i++)
+		{
+			const gchar *arg = g_ptr_array_index(argv, i);
+			if (arg == NULL)
+				continue;
+			if (strcmp(arg, "--help") == 0 ||
+			    strcmp(arg, "-h") == 0)
+			{
+				g_print("pipelog - pipeline execution logging "
+				        "and analytics\n"
+				        "\n"
+				        "Usage:\n"
+				        "  pipelog stats           Show aggregate "
+				        "pipeline statistics\n"
+				        "  pipelog --help          Show this help\n"
+				        "\n"
+				        "Examples:\n"
+				        "  pipelog stats\n"
+				        "\n"
+				        "Statistics include:\n"
+				        "  - Total commands executed\n"
+				        "  - Failure rate (percentage)\n"
+				        "  - Average command duration\n"
+				        "  - Most frequently used command\n"
+				        "\n"
+				        "Logs are stored in "
+				        "~/.local/share/bacon/pipelog.jsonl\n"
+				        "Each entry contains: timestamp, command, "
+				        "exit_code, duration_ms, cwd\n");
+				*exit_code = 0;
+				return TRUE;
+			}
+		}
+	}
+
 	/* pipelog stats */
 	if (argv->len >= 2)
 	{
@@ -448,6 +491,52 @@ static void
 bacon_pipelog_module_command_interceptor_init(BaconCommandInterceptorInterface *iface)
 {
 	iface->intercept_command = bacon_pipelog_module_intercept_command;
+}
+
+/* ── BaconCompletionProvider ────────────────────────────────────────── */
+
+static GPtrArray *
+bacon_pipelog_module_complete(BaconCompletionProvider *provider,
+                              const gchar            *line,
+                              guint                   cursor_pos)
+{
+	GPtrArray *completions;
+	gchar *trimmed;
+
+	(void)provider;
+	(void)cursor_pos;
+
+	if (line == NULL)
+		return NULL;
+
+	trimmed = g_strstrip(g_strdup(line));
+
+	/* complete subcommands after "pipelog " */
+	if (g_str_has_prefix(trimmed, "pipelog "))
+	{
+		completions = g_ptr_array_new_with_free_func(g_free);
+		g_ptr_array_add(completions, g_strdup("stats"));
+		g_free(trimmed);
+		return completions;
+	}
+
+	/* complete the command name itself: "pipel" -> "pipelog", etc. */
+	if (trimmed[0] != '\0' && g_str_has_prefix("pipelog", trimmed))
+	{
+		completions = g_ptr_array_new_with_free_func(g_free);
+		g_ptr_array_add(completions, g_strdup("pipelog"));
+		g_free(trimmed);
+		return completions;
+	}
+
+	g_free(trimmed);
+	return NULL;
+}
+
+static void
+bacon_pipelog_module_completion_provider_init(BaconCompletionProviderInterface *iface)
+{
+	iface->complete = bacon_pipelog_module_complete;
 }
 
 /* ── GObject lifecycle ─────────────────────────────────────────────── */

@@ -7,6 +7,7 @@
  *
  * This module extends BaconModule and implements:
  *   - BaconCommandInterceptor:  intercepts "inspect TYPE_NAME"
+ *   - BaconCompletionProvider:   tab-completes "inspect" and type names
  *
  * Uses the GType system to look up types by name and pretty-print:
  *   - Type hierarchy (parent chain)
@@ -17,6 +18,7 @@
 #define BACON_COMPILATION
 #include "bacon-gobject-inspector-module.h"
 #include <interfaces/bacon-command-interceptor.h>
+#include <interfaces/bacon-completion-provider.h>
 #include <core/bacon-pipeline.h>
 #include <core/bacon-pipeline-stage.h>
 #include <bacon-types.h>
@@ -34,12 +36,15 @@ struct _BaconGobjectInspectorModule
 /* ── forward declarations for interface methods ────────────────────── */
 
 static void bacon_gobject_inspector_module_command_interceptor_init(BaconCommandInterceptorInterface *iface);
+static void bacon_gobject_inspector_module_completion_provider_init(BaconCompletionProviderInterface *iface);
 
 /* ── type registration ─────────────────────────────────────────────── */
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(BaconGobjectInspectorModule, bacon_gobject_inspector_module, BACON_TYPE_MODULE,
 	G_IMPLEMENT_INTERFACE(BACON_TYPE_COMMAND_INTERCEPTOR,
-	                      bacon_gobject_inspector_module_command_interceptor_init))
+	                      bacon_gobject_inspector_module_command_interceptor_init)
+	G_IMPLEMENT_INTERFACE(BACON_TYPE_COMPLETION_PROVIDER,
+	                      bacon_gobject_inspector_module_completion_provider_init))
 
 /* ── helpers ───────────────────────────────────────────────────────── */
 
@@ -274,6 +279,35 @@ bacon_gobject_inspector_module_intercept_command(BaconCommandInterceptor *interc
 	if (strcmp(cmd, "inspect") != 0)
 		return FALSE;
 
+	/* check for --help / -h in any argument position */
+	{
+		guint i;
+		for (i = 1; i < argv->len; i++)
+		{
+			const gchar *arg = g_ptr_array_index(argv, i);
+			if (strcmp(arg, "--help") == 0 || strcmp(arg, "-h") == 0)
+			{
+				g_print("inspect - GObject type introspection\n"
+				        "\n"
+				        "Usage:\n"
+				        "  inspect TYPE_NAME       Inspect a registered GType\n"
+				        "  inspect --help          Show this help\n"
+				        "\n"
+				        "Examples:\n"
+				        "  inspect BaconShell\n"
+				        "  inspect BaconPipeline\n"
+				        "  inspect GtkWidget\n"
+				        "  inspect GObject\n"
+				        "\n"
+				        "Shows type hierarchy, interfaces, properties (with type and\n"
+				        "read/write flags), and signals for any GType registered in the\n"
+				        "current process.\n");
+				*exit_code = 0;
+				return TRUE;
+			}
+		}
+	}
+
 	if (argv->len < 2)
 	{
 		g_print("Usage: inspect TYPE_NAME\n");
@@ -316,6 +350,80 @@ static void
 bacon_gobject_inspector_module_command_interceptor_init(BaconCommandInterceptorInterface *iface)
 {
 	iface->intercept_command = bacon_gobject_inspector_module_intercept_command;
+}
+
+/* ── BaconCompletionProvider ──────────────────────────────────────── */
+
+static const gchar *known_types[] = {
+	"BaconShell",
+	"BaconPipeline",
+	"BaconPipelineStage",
+	"BaconModule",
+	"BaconModuleManager",
+	"BaconEnvironment",
+	"BaconHistory",
+	"BaconConfig",
+	"BaconParser",
+	"GObject",
+	"GApplication",
+	NULL
+};
+
+static GPtrArray *
+bacon_gobject_inspector_module_complete(BaconCompletionProvider *provider,
+                                         const gchar            *line,
+                                         guint                   cursor_pos)
+{
+	GPtrArray   *results;
+	const gchar *prefix;
+	gsize        prefix_len;
+	gsize        i;
+
+	(void)provider;
+	(void)cursor_pos;
+
+	if (line == NULL)
+		return NULL;
+
+	/* complete the command name itself: "inspec" -> "inspect" */
+	if (g_str_has_prefix("inspect", line) && strlen(line) <= 7)
+	{
+		results = g_ptr_array_new_with_free_func(g_free);
+		g_ptr_array_add(results, g_strdup("inspect"));
+		return results;
+	}
+
+	/* complete type names after "inspect " */
+	if (!g_str_has_prefix(line, "inspect "))
+		return NULL;
+
+	prefix     = line + 8;  /* skip "inspect " */
+	prefix_len = strlen(prefix);
+
+	results = g_ptr_array_new_with_free_func(g_free);
+
+	for (i = 0; known_types[i] != NULL; i++)
+	{
+		if (prefix_len == 0 ||
+		    g_str_has_prefix(known_types[i], prefix))
+		{
+			g_ptr_array_add(results, g_strdup(known_types[i]));
+		}
+	}
+
+	if (results->len == 0)
+	{
+		g_ptr_array_unref(results);
+		return NULL;
+	}
+
+	return results;
+}
+
+static void
+bacon_gobject_inspector_module_completion_provider_init(BaconCompletionProviderInterface *iface)
+{
+	iface->complete = bacon_gobject_inspector_module_complete;
 }
 
 /* ── GObject lifecycle ─────────────────────────────────────────────── */
