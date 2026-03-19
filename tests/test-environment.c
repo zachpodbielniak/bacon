@@ -157,16 +157,6 @@ test_environment_is_exported(TestEnvironment *self,
     return g_hash_table_contains(self->exports, name);
 }
 
-static void
-collect_exported(gpointer key, gpointer value, gpointer user_data)
-{
-    GPtrArray *arr;
-
-    (void)value;
-    arr = user_data;
-    g_ptr_array_add(arr, g_strdup((const gchar *)key));
-}
-
 static gchar **
 test_environment_to_strv(TestEnvironment *self)
 {

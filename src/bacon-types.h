@@ -102,6 +102,23 @@ typedef struct _BaconBashResult      BaconBashResult;
  * @BACON_FLAG_NOUNSET: Error on unset variables (set -u).
  * @BACON_FLAG_PIPEFAIL: Pipeline fails if any stage fails.
  * @BACON_FLAG_NOEXEC: Read but do not execute commands (set -n).
+ * @BACON_FLAG_ALLEXPORT: Auto-export all variable assignments (set -a).
+ * @BACON_FLAG_NOTIFY: Immediate background job notification (set -b).
+ * @BACON_FLAG_NOCLOBBER: Prevent > from overwriting files (set -C).
+ * @BACON_FLAG_NOGLOB: Disable filename globbing (set -f).
+ * @BACON_FLAG_HASHALL: Hash commands on lookup (set -h).
+ * @BACON_FLAG_MONITOR: Job control (set -m).
+ * @BACON_FLAG_HISTEXPAND: Enable ! history expansion (set -H).
+ * @BACON_FLAG_PHYSICAL: Physical paths for cd/pwd (set -P).
+ * @BACON_FLAG_IGNOREEOF: Ignore Ctrl+D (EOF).
+ * @BACON_FLAG_NOCASEGLOB: Case-insensitive globbing.
+ * @BACON_FLAG_DOTGLOB: Glob matches dotfiles.
+ * @BACON_FLAG_NULLGLOB: Unmatched globs expand to nothing.
+ * @BACON_FLAG_FAILGLOB: Unmatched globs produce an error.
+ * @BACON_FLAG_GLOBSTAR: ** recursive glob.
+ * @BACON_FLAG_EXTGLOB: Extended glob patterns.
+ * @BACON_FLAG_LASTPIPE: Last pipe stage runs in current shell.
+ * @BACON_FLAG_CHECKJOBS: Warn about running jobs on exit.
  *
  * Flags controlling shell behavior.
  */
@@ -117,7 +134,24 @@ typedef enum
     BACON_FLAG_ERREXIT     = 1 << 6,
     BACON_FLAG_NOUNSET     = 1 << 7,
     BACON_FLAG_PIPEFAIL    = 1 << 8,
-    BACON_FLAG_NOEXEC      = 1 << 9
+    BACON_FLAG_NOEXEC      = 1 << 9,
+    BACON_FLAG_ALLEXPORT   = 1 << 10,  /* -a: auto-export all assignments */
+    BACON_FLAG_NOTIFY      = 1 << 11,  /* -b: immediate background job notification */
+    BACON_FLAG_NOCLOBBER   = 1 << 12,  /* -C: prevent > from overwriting */
+    BACON_FLAG_NOGLOB      = 1 << 13,  /* -f: disable filename globbing */
+    BACON_FLAG_HASHALL     = 1 << 14,  /* -h: hash commands on lookup */
+    BACON_FLAG_MONITOR     = 1 << 15,  /* -m: job control */
+    BACON_FLAG_HISTEXPAND  = 1 << 16,  /* -H: enable ! history expansion */
+    BACON_FLAG_PHYSICAL    = 1 << 17,  /* -P: physical paths for cd/pwd */
+    BACON_FLAG_IGNOREEOF   = 1 << 18,  /* ignore Ctrl+D */
+    BACON_FLAG_NOCASEGLOB  = 1 << 19,  /* case-insensitive globbing */
+    BACON_FLAG_DOTGLOB     = 1 << 20,  /* glob matches dotfiles */
+    BACON_FLAG_NULLGLOB    = 1 << 21,  /* unmatched globs expand to nothing */
+    BACON_FLAG_FAILGLOB    = 1 << 22,  /* unmatched globs produce error */
+    BACON_FLAG_GLOBSTAR    = 1 << 23,  /* ** recursive glob */
+    BACON_FLAG_EXTGLOB     = 1 << 24,  /* extended glob patterns */
+    BACON_FLAG_LASTPIPE    = 1 << 25,  /* last pipe stage in current shell */
+    BACON_FLAG_CHECKJOBS   = 1 << 26   /* warn about running jobs on exit */
 } BaconFlags;
 
 /* ---- BaconExitCode ---- */

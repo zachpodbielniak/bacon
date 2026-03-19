@@ -12,6 +12,7 @@
 #include "bacon-io-context.h"
 #include "../interfaces/bacon-executable.h"
 #include "../commands/bacon-command.h"
+#include "../executables/bacon-external-command.h"
 #include "../boxed/bacon-redirection.h"
 #include "../boxed/bacon-pipeline-result.h"
 #include "../bacon-types.h"
@@ -403,8 +404,13 @@ bacon_pipeline_execute(BaconPipeline  *self,
         stage = g_ptr_array_index(priv->stages, i);
         exec = bacon_pipeline_stage_get_executable(stage);
 
-        /* Builtin: single-stage pipeline only, run in-process */
-        if (exec != NULL && n_stages == 1) {
+        /*
+         * Single-stage non-external: run in-process.
+         * External commands must fork/exec so they properly inherit
+         * the terminal's stdin/stdout/stderr (fixes cat, less, etc.).
+         */
+        if (exec != NULL && n_stages == 1
+            && !BACON_IS_EXTERNAL_COMMAND(exec)) {
             GPtrArray *argv;
             gint argc;
             gchar **argv_strv;

@@ -44,6 +44,17 @@
 #include "commands/bacon-wait-command.h"
 #include "commands/bacon-unalias-command.h"
 #include "commands/bacon-umask-command.h"
+#include "commands/bacon-pwd-command.h"
+#include "commands/bacon-pushd-command.h"
+#include "commands/bacon-unset-command.h"
+#include "commands/bacon-command-command.h"
+#include "commands/bacon-true-command.h"
+#include "commands/bacon-false-command.h"
+#include "commands/bacon-shift-command.h"
+#include "commands/bacon-exec-command.h"
+#include "commands/bacon-hash-command.h"
+#include "commands/bacon-let-command.h"
+#include "commands/bacon-help-command.h"
 #include "module/bacon-module-manager.h"
 #include "boxed/bacon-token.h"
 
@@ -291,6 +302,57 @@ register_builtins(BaconShell *shell)
 
     cmd = BACON_COMMAND(bacon_umask_command_new());
     bacon_shell_register_builtin(shell, "umask", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_pwd_command_new());
+    bacon_shell_register_builtin(shell, "pwd", cmd);
+    g_object_unref(cmd);
+
+    /* pushd/popd/dirs share one instance so they share the dir stack */
+    cmd = BACON_COMMAND(bacon_pushd_command_new());
+    bacon_shell_register_builtin(shell, "pushd", cmd);
+    bacon_shell_register_builtin(shell, "popd", cmd);
+    bacon_shell_register_builtin(shell, "dirs", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_unset_command_new());
+    bacon_shell_register_builtin(shell, "unset", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_command_command_new());
+    bacon_shell_register_builtin(shell, "command", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_true_command_new());
+    bacon_shell_register_builtin(shell, "true", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_true_command_new());
+    bacon_shell_register_builtin(shell, ":", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_false_command_new());
+    bacon_shell_register_builtin(shell, "false", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_shift_command_new());
+    bacon_shell_register_builtin(shell, "shift", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_exec_command_new());
+    bacon_shell_register_builtin(shell, "exec", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_hash_command_new());
+    bacon_shell_register_builtin(shell, "hash", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_let_command_new());
+    bacon_shell_register_builtin(shell, "let", cmd);
+    g_object_unref(cmd);
+
+    cmd = BACON_COMMAND(bacon_help_command_new());
+    bacon_shell_register_builtin(shell, "help", cmd);
     g_object_unref(cmd);
 }
 

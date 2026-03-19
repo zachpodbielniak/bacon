@@ -32,6 +32,8 @@
 #include <unistd.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <errno.h>
 
 /**
@@ -1184,7 +1186,7 @@ compile_c_source(const gchar *source_code)
                        &std_err, NULL,
                        &exit_status, &err);
 
-    if (!ok || !g_spawn_check_exit_status(exit_status, NULL)) {
+    if (!ok || !g_spawn_check_wait_status(exit_status, NULL)) {
         if (std_err != NULL && std_err[0] != '\0')
             g_printerr("%s", std_err);
         g_free(std_err);
@@ -1230,6 +1232,229 @@ compile_c_expression(const gchar *expr)
     result = compile_c_source(source);
     g_free(source);
     return result;
+}
+
+/* ---- C promotion operator (<-) ---- */
+
+#define BACON_C_PROMOTE_MACROS \
+    "static void _bp_str(const char *s) {\n" \
+    "    if (s) fputs(s, stdout);\n" \
+    "    fputc('\\n', stdout);\n" \
+    "}\n" \
+    "static void _bp_int(long long v) {\n" \
+    "    printf(\"%%lld\\n\", v);\n" \
+    "}\n" \
+    "static void _bp_uint(unsigned long long v) {\n" \
+    "    printf(\"%%llu\\n\", v);\n" \
+    "}\n" \
+    "static void _bp_dbl(double v) {\n" \
+    "    printf(\"%%g\\n\", v);\n" \
+    "}\n" \
+    "static void _bp_ptr(const void *v) {\n" \
+    "    printf(\"%%p\\n\", v);\n" \
+    "}\n" \
+    "#define _BIS(x,T) __builtin_types_compatible_p(__typeof__(x),T)\n" \
+    "#define _BCE(c,a,b) __builtin_choose_expr(c,a,b)\n" \
+    "#define BACON_PROMOTE(x) \\\n" \
+    "    _BCE(_BIS(x,char*)||_BIS(x,const char*)||" \
+         "_BIS(x,gchar*)||_BIS(x,const gchar*), \\\n" \
+    "        _bp_str((const char*)(x)), \\\n" \
+    "    _BCE(_BIS(x,double)||_BIS(x,float)||" \
+         "_BIS(x,gdouble)||_BIS(x,gfloat), \\\n" \
+    "        _bp_dbl((double)(x)), \\\n" \
+    "    _BCE(_BIS(x,unsigned int)||_BIS(x,guint)||" \
+         "_BIS(x,unsigned long)||_BIS(x,gulong)||" \
+         "_BIS(x,guint64)||_BIS(x,gsize), \\\n" \
+    "        _bp_uint((unsigned long long)(x)), \\\n" \
+    "    _BCE(_BIS(x,gboolean), \\\n" \
+    "        _bp_str((x)?\"true\":\"false\"), \\\n" \
+    "        _bp_int((long long)(x)) \\\n" \
+    "    ))))\n"
+
+static gchar *
+compile_c_promotion(const gchar *expr)
+{
+    gchar *source;
+    gchar *result;
+
+    source = g_strdup_printf(
+        BACON_C_HEADERS
+        "\n"
+        BACON_C_PROMOTE_MACROS
+        "\n"
+        "int main(int argc, char **argv) {\n"
+        "    (void)argc; (void)argv;\n"
+        "    BACON_PROMOTE(%s);\n"
+        "    return 0;\n"
+        "}\n", expr);
+
+    result = compile_c_source(source);
+    g_free(source);
+    return result;
+}
+
+static gboolean
+try_c_promotion(BaconShell        *self,
+                BaconShellPrivate *priv,
+                const gchar       *text,
+                gint              *exit_code)
+{
+    const gchar *p;
+    const gchar *arrow;
+    gchar *var_name = NULL;
+    gchar *expr;
+    gchar *binary;
+
+    (void)self;
+
+    p = text;
+    while (*p == ' ' || *p == '\t')
+        p++;
+
+    /* Find the <- operator */
+    arrow = strstr(p, "<-");
+    if (arrow == NULL)
+        return FALSE;
+
+    /* Make sure <- is not inside quotes */
+    {
+        const gchar *q;
+        gboolean in_sq = FALSE;
+        gboolean in_dq = FALSE;
+
+        for (q = p; q < arrow; q++) {
+            if (*q == '\'' && !in_dq)
+                in_sq = !in_sq;
+            else if (*q == '"' && !in_sq)
+                in_dq = !in_dq;
+            else if (*q == '\\' && !in_sq && *(q + 1) != '\0')
+                q++;
+        }
+        if (in_sq || in_dq)
+            return FALSE;
+    }
+
+    /* Check for VAR <- EXPR form */
+    if (arrow > p) {
+        const gchar *id_start;
+        const gchar *id_end;
+
+        id_start = p;
+        id_end = arrow;
+
+        while (id_end > id_start &&
+               (*(id_end - 1) == ' ' || *(id_end - 1) == '\t'))
+            id_end--;
+
+        if (id_end > id_start) {
+            const gchar *v;
+
+            if (!g_ascii_isalpha(*id_start) && *id_start != '_')
+                return FALSE;
+
+            for (v = id_start + 1; v < id_end; v++) {
+                if (!g_ascii_isalnum(*v) && *v != '_')
+                    return FALSE;
+            }
+
+            var_name = g_strndup(id_start, (gsize)(id_end - id_start));
+        }
+    }
+
+    /* Extract expression after <- */
+    {
+        const gchar *expr_start;
+        gsize len;
+
+        expr_start = arrow + 2;
+        while (*expr_start == ' ' || *expr_start == '\t')
+            expr_start++;
+
+        if (*expr_start == '\0') {
+            g_free(var_name);
+            return FALSE;
+        }
+
+        len = strlen(expr_start);
+        while (len > 0 &&
+               (expr_start[len - 1] == ' ' ||
+                expr_start[len - 1] == '\t' ||
+                expr_start[len - 1] == '\n'))
+            len--;
+
+        expr = g_strndup(expr_start, len);
+    }
+
+    binary = compile_c_promotion(expr);
+    g_free(expr);
+
+    if (binary == NULL) {
+        g_free(var_name);
+        *exit_code = 1;
+        return TRUE;
+    }
+
+    if (var_name != NULL) {
+        /* VAR <- EXPR: capture stdout into variable */
+        gchar *std_out = NULL;
+        gchar *child_argv[2];
+        gboolean ok;
+        gint status = 0;
+        GError *err = NULL;
+
+        child_argv[0] = binary;
+        child_argv[1] = NULL;
+
+        ok = g_spawn_sync(NULL, child_argv, NULL,
+                            0, NULL, NULL,
+                            &std_out, NULL,
+                            &status, &err);
+
+        if (ok && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+            if (std_out != NULL) {
+                gsize slen;
+
+                slen = strlen(std_out);
+                while (slen > 0 && std_out[slen - 1] == '\n')
+                    std_out[--slen] = '\0';
+            }
+            bacon_environment_set(priv->env, var_name,
+                                    std_out != NULL ? std_out : "");
+            *exit_code = 0;
+        } else {
+            if (err != NULL) {
+                g_printerr("bacon: <- failed: %s\n", err->message);
+                g_error_free(err);
+            }
+            *exit_code = 1;
+        }
+
+        g_free(std_out);
+    } else {
+        /* <- EXPR: run directly, stdout goes to terminal */
+        pid_t pid;
+
+        pid = fork();
+        if (pid == 0) {
+            execl(binary, binary, (char *)NULL);
+            _exit(BACON_EXIT_NOT_FOUND);
+        } else if (pid > 0) {
+            int wstatus;
+
+            waitpid(pid, &wstatus, 0);
+            if (WIFEXITED(wstatus))
+                *exit_code = WEXITSTATUS(wstatus);
+            else
+                *exit_code = 1;
+        } else {
+            g_printerr("bacon: fork failed: %s\n", g_strerror(errno));
+            *exit_code = 1;
+        }
+    }
+
+    g_free(binary);
+    g_free(var_name);
+    return TRUE;
 }
 
 /* ---- File-scope detection for C region compilation ---- */
@@ -2680,6 +2905,17 @@ bacon_shell_execute_line(BaconShell   *self,
     if (try_variable_assignment(priv, var_expanded)) {
         g_free(var_expanded);
         return 0;
+    }
+
+    /* Check for C promotion operator: <- EXPR or VAR <- EXPR */
+    {
+        gint promo_exit;
+
+        if (try_c_promotion(self, priv, var_expanded, &promo_exit)) {
+            priv->last_exit_code = promo_exit;
+            g_free(var_expanded);
+            return promo_exit;
+        }
     }
 
     /*

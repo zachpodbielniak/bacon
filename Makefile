@@ -78,6 +78,17 @@ LIB_SRCS := \
 	src/commands/bacon-wait-command.c \
 	src/commands/bacon-unalias-command.c \
 	src/commands/bacon-umask-command.c \
+	src/commands/bacon-pwd-command.c \
+	src/commands/bacon-pushd-command.c \
+	src/commands/bacon-unset-command.c \
+	src/commands/bacon-command-command.c \
+	src/commands/bacon-true-command.c \
+	src/commands/bacon-false-command.c \
+	src/commands/bacon-shift-command.c \
+	src/commands/bacon-exec-command.c \
+	src/commands/bacon-hash-command.c \
+	src/commands/bacon-let-command.c \
+	src/commands/bacon-help-command.c \
 	src/executables/bacon-external-command.c \
 	src/executables/bacon-crispy-command.c \
 	src/executables/bacon-bash-eval.c \

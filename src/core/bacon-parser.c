@@ -19,6 +19,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <errno.h>
 
 /**
  * SECTION:bacon-parser
@@ -454,6 +455,500 @@ bacon_parser_tokenize(BaconParser  *self,
                      bacon_token_new(BACON_TOKEN_EOF, "", line, col, 0));
 
     return tokens;
+}
+
+/* ---- Arithmetic expansion ---- */
+
+/*
+ * Recursive descent parser for shell arithmetic expressions.
+ * Supports: integers, variable references, +, -, *, /, %, **,
+ * comparisons (==, !=, <, >, <=, >=), logical (&&, ||, !),
+ * bitwise (&, |, ^, ~, <<, >>), ternary (? :), unary +/-,
+ * parentheses, and assignment (=, +=, -=, *=, /=, %=,
+ * <<=, >>=, &=, ^=, |=).
+ */
+
+typedef struct
+{
+	const gchar      *pos;
+	BaconEnvironment *env;
+} ArithCtx;
+
+static long long arith_parse_ternary(ArithCtx *ctx);
+
+static void
+arith_skip_ws(ArithCtx *ctx)
+{
+	while (*ctx->pos == ' ' || *ctx->pos == '\t')
+		ctx->pos++;
+}
+
+static long long
+arith_lookup_var(ArithCtx *ctx, const gchar *name)
+{
+	const gchar *val;
+
+	val = bacon_environment_get(ctx->env, name);
+	if (val == NULL)
+		return 0;
+	return strtoll(val, NULL, 0);
+}
+
+static long long
+arith_parse_atom(ArithCtx *ctx)
+{
+	long long val;
+
+	arith_skip_ws(ctx);
+
+	/* Parenthesised sub-expression */
+	if (*ctx->pos == '(') {
+		ctx->pos++;
+		val = arith_parse_ternary(ctx);
+		arith_skip_ws(ctx);
+		if (*ctx->pos == ')')
+			ctx->pos++;
+		return val;
+	}
+
+	/* Integer literal */
+	if (g_ascii_isdigit(*ctx->pos) ||
+	    (*ctx->pos == '0' && (ctx->pos[1] == 'x' || ctx->pos[1] == 'X')))
+	{
+		gchar *endp;
+
+		errno = 0;
+		val = strtoll(ctx->pos, &endp, 0);
+		ctx->pos = endp;
+		return val;
+	}
+
+	/* Variable reference */
+	if (g_ascii_isalpha(*ctx->pos) || *ctx->pos == '_') {
+		const gchar *start;
+		gchar *name;
+
+		start = ctx->pos;
+		while (g_ascii_isalnum(*ctx->pos) || *ctx->pos == '_')
+			ctx->pos++;
+		name = g_strndup(start, (gsize)(ctx->pos - start));
+
+		/* Check for assignment operators */
+		arith_skip_ws(ctx);
+		if (*ctx->pos == '=' && ctx->pos[1] != '=') {
+			gchar buf[32];
+
+			ctx->pos++;
+			val = arith_parse_ternary(ctx);
+			g_snprintf(buf, sizeof(buf), "%lld", val);
+			bacon_environment_set(ctx->env, name, buf);
+			g_free(name);
+			return val;
+		}
+		if ((ctx->pos[0] == '+' || ctx->pos[0] == '-' ||
+		     ctx->pos[0] == '*' || ctx->pos[0] == '/' ||
+		     ctx->pos[0] == '%' || ctx->pos[0] == '&' ||
+		     ctx->pos[0] == '^' || ctx->pos[0] == '|') &&
+		    ctx->pos[1] == '=')
+		{
+			gchar op;
+			long long cur;
+			gchar buf[32];
+
+			op = ctx->pos[0];
+			ctx->pos += 2;
+			cur = arith_lookup_var(ctx, name);
+			val = arith_parse_ternary(ctx);
+			switch (op) {
+			case '+': cur += val; break;
+			case '-': cur -= val; break;
+			case '*': cur *= val; break;
+			case '/': cur = (val != 0) ? cur / val : 0; break;
+			case '%': cur = (val != 0) ? cur % val : 0; break;
+			case '&': cur &= val; break;
+			case '^': cur ^= val; break;
+			case '|': cur |= val; break;
+			}
+			g_snprintf(buf, sizeof(buf), "%lld", cur);
+			bacon_environment_set(ctx->env, name, buf);
+			g_free(name);
+			return cur;
+		}
+		if (ctx->pos[0] == '<' && ctx->pos[1] == '<' &&
+		    ctx->pos[2] == '=')
+		{
+			long long cur;
+			gchar buf[32];
+
+			ctx->pos += 3;
+			cur = arith_lookup_var(ctx, name);
+			val = arith_parse_ternary(ctx);
+			cur <<= val;
+			g_snprintf(buf, sizeof(buf), "%lld", cur);
+			bacon_environment_set(ctx->env, name, buf);
+			g_free(name);
+			return cur;
+		}
+		if (ctx->pos[0] == '>' && ctx->pos[1] == '>' &&
+		    ctx->pos[2] == '=')
+		{
+			long long cur;
+			gchar buf[32];
+
+			ctx->pos += 3;
+			cur = arith_lookup_var(ctx, name);
+			val = arith_parse_ternary(ctx);
+			cur >>= val;
+			g_snprintf(buf, sizeof(buf), "%lld", cur);
+			bacon_environment_set(ctx->env, name, buf);
+			g_free(name);
+			return cur;
+		}
+
+		val = arith_lookup_var(ctx, name);
+		g_free(name);
+		return val;
+	}
+
+	/* Unknown character — return 0 */
+	return 0;
+}
+
+static long long
+arith_parse_unary(ArithCtx *ctx)
+{
+	arith_skip_ws(ctx);
+
+	if (*ctx->pos == '-') {
+		ctx->pos++;
+		return -arith_parse_unary(ctx);
+	}
+	if (*ctx->pos == '+') {
+		ctx->pos++;
+		return arith_parse_unary(ctx);
+	}
+	if (*ctx->pos == '!') {
+		ctx->pos++;
+		return !arith_parse_unary(ctx);
+	}
+	if (*ctx->pos == '~') {
+		ctx->pos++;
+		return ~arith_parse_unary(ctx);
+	}
+	return arith_parse_atom(ctx);
+}
+
+/* ** (power) — right-associative */
+static long long
+arith_parse_power(ArithCtx *ctx)
+{
+	long long base;
+	long long exp;
+	long long result;
+
+	base = arith_parse_unary(ctx);
+	arith_skip_ws(ctx);
+
+	if (ctx->pos[0] == '*' && ctx->pos[1] == '*') {
+		ctx->pos += 2;
+		exp = arith_parse_power(ctx);  /* right-associative */
+		result = 1;
+		if (exp < 0)
+			return 0;  /* integer power — negative exp yields 0 */
+		while (exp > 0) {
+			result *= base;
+			exp--;
+		}
+		return result;
+	}
+	return base;
+}
+
+/* *, /, % */
+static long long
+arith_parse_mul(ArithCtx *ctx)
+{
+	long long left;
+
+	left = arith_parse_power(ctx);
+
+	for (;;) {
+		arith_skip_ws(ctx);
+		if (*ctx->pos == '*' && ctx->pos[1] != '*' &&
+		    ctx->pos[1] != '=')
+		{
+			ctx->pos++;
+			left *= arith_parse_power(ctx);
+		} else if (*ctx->pos == '/' && ctx->pos[1] != '=') {
+			long long right;
+
+			ctx->pos++;
+			right = arith_parse_power(ctx);
+			left = (right != 0) ? left / right : 0;
+		} else if (*ctx->pos == '%' && ctx->pos[1] != '=') {
+			long long right;
+
+			ctx->pos++;
+			right = arith_parse_power(ctx);
+			left = (right != 0) ? left % right : 0;
+		} else {
+			break;
+		}
+	}
+	return left;
+}
+
+/* +, - */
+static long long
+arith_parse_add(ArithCtx *ctx)
+{
+	long long left;
+
+	left = arith_parse_mul(ctx);
+
+	for (;;) {
+		arith_skip_ws(ctx);
+		if (*ctx->pos == '+' && ctx->pos[1] != '=') {
+			ctx->pos++;
+			left += arith_parse_mul(ctx);
+		} else if (*ctx->pos == '-' && ctx->pos[1] != '=') {
+			ctx->pos++;
+			left -= arith_parse_mul(ctx);
+		} else {
+			break;
+		}
+	}
+	return left;
+}
+
+/* <<, >> */
+static long long
+arith_parse_shift(ArithCtx *ctx)
+{
+	long long left;
+
+	left = arith_parse_add(ctx);
+
+	for (;;) {
+		arith_skip_ws(ctx);
+		if (ctx->pos[0] == '<' && ctx->pos[1] == '<' &&
+		    ctx->pos[2] != '=')
+		{
+			ctx->pos += 2;
+			left <<= arith_parse_add(ctx);
+		} else if (ctx->pos[0] == '>' && ctx->pos[1] == '>' &&
+		           ctx->pos[2] != '=')
+		{
+			ctx->pos += 2;
+			left >>= arith_parse_add(ctx);
+		} else {
+			break;
+		}
+	}
+	return left;
+}
+
+/* <, <=, >, >= */
+static long long
+arith_parse_relational(ArithCtx *ctx)
+{
+	long long left;
+
+	left = arith_parse_shift(ctx);
+
+	for (;;) {
+		arith_skip_ws(ctx);
+		if (ctx->pos[0] == '<' && ctx->pos[1] == '=') {
+			ctx->pos += 2;
+			left = left <= arith_parse_shift(ctx);
+		} else if (ctx->pos[0] == '>' && ctx->pos[1] == '=') {
+			ctx->pos += 2;
+			left = left >= arith_parse_shift(ctx);
+		} else if (ctx->pos[0] == '<' && ctx->pos[1] != '<') {
+			ctx->pos++;
+			left = left < arith_parse_shift(ctx);
+		} else if (ctx->pos[0] == '>' && ctx->pos[1] != '>') {
+			ctx->pos++;
+			left = left > arith_parse_shift(ctx);
+		} else {
+			break;
+		}
+	}
+	return left;
+}
+
+/* ==, != */
+static long long
+arith_parse_equality(ArithCtx *ctx)
+{
+	long long left;
+
+	left = arith_parse_relational(ctx);
+
+	for (;;) {
+		arith_skip_ws(ctx);
+		if (ctx->pos[0] == '=' && ctx->pos[1] == '=') {
+			ctx->pos += 2;
+			left = left == arith_parse_relational(ctx);
+		} else if (ctx->pos[0] == '!' && ctx->pos[1] == '=') {
+			ctx->pos += 2;
+			left = left != arith_parse_relational(ctx);
+		} else {
+			break;
+		}
+	}
+	return left;
+}
+
+/* & (bitwise AND) */
+static long long
+arith_parse_bitand(ArithCtx *ctx)
+{
+	long long left;
+
+	left = arith_parse_equality(ctx);
+
+	for (;;) {
+		arith_skip_ws(ctx);
+		if (ctx->pos[0] == '&' && ctx->pos[1] != '&' &&
+		    ctx->pos[1] != '=')
+		{
+			ctx->pos++;
+			left &= arith_parse_equality(ctx);
+		} else {
+			break;
+		}
+	}
+	return left;
+}
+
+/* ^ (bitwise XOR) */
+static long long
+arith_parse_bitxor(ArithCtx *ctx)
+{
+	long long left;
+
+	left = arith_parse_bitand(ctx);
+
+	for (;;) {
+		arith_skip_ws(ctx);
+		if (ctx->pos[0] == '^' && ctx->pos[1] != '=') {
+			ctx->pos++;
+			left ^= arith_parse_bitand(ctx);
+		} else {
+			break;
+		}
+	}
+	return left;
+}
+
+/* | (bitwise OR) */
+static long long
+arith_parse_bitor(ArithCtx *ctx)
+{
+	long long left;
+
+	left = arith_parse_bitxor(ctx);
+
+	for (;;) {
+		arith_skip_ws(ctx);
+		if (ctx->pos[0] == '|' && ctx->pos[1] != '|' &&
+		    ctx->pos[1] != '=')
+		{
+			ctx->pos++;
+			left |= arith_parse_bitxor(ctx);
+		} else {
+			break;
+		}
+	}
+	return left;
+}
+
+/* && (logical AND) */
+static long long
+arith_parse_logand(ArithCtx *ctx)
+{
+	long long left;
+
+	left = arith_parse_bitor(ctx);
+
+	for (;;) {
+		arith_skip_ws(ctx);
+		if (ctx->pos[0] == '&' && ctx->pos[1] == '&') {
+			ctx->pos += 2;
+			left = left && arith_parse_bitor(ctx);
+		} else {
+			break;
+		}
+	}
+	return left;
+}
+
+/* || (logical OR) */
+static long long
+arith_parse_logor(ArithCtx *ctx)
+{
+	long long left;
+
+	left = arith_parse_logand(ctx);
+
+	for (;;) {
+		arith_skip_ws(ctx);
+		if (ctx->pos[0] == '|' && ctx->pos[1] == '|') {
+			ctx->pos += 2;
+			left = left || arith_parse_logand(ctx);
+		} else {
+			break;
+		}
+	}
+	return left;
+}
+
+/* ternary: expr ? expr : expr */
+static long long
+arith_parse_ternary(ArithCtx *ctx)
+{
+	long long cond;
+
+	cond = arith_parse_logor(ctx);
+
+	arith_skip_ws(ctx);
+	if (*ctx->pos == '?') {
+		long long if_true;
+		long long if_false;
+
+		ctx->pos++;
+		if_true = arith_parse_ternary(ctx);
+		arith_skip_ws(ctx);
+		if (*ctx->pos == ':')
+			ctx->pos++;
+		if_false = arith_parse_ternary(ctx);
+		return cond ? if_true : if_false;
+	}
+	return cond;
+}
+
+/*
+ * arith_evaluate:
+ * @expr: the arithmetic expression string (content between $(( and )))
+ * @env: the shell environment for variable lookups and assignments
+ *
+ * Evaluates a shell arithmetic expression and returns the result
+ * as a newly allocated string.
+ */
+static gchar *
+arith_evaluate(const gchar      *expr,
+               BaconEnvironment *env)
+{
+	ArithCtx ctx;
+	long long result;
+
+	ctx.pos = expr;
+	ctx.env = env;
+
+	result = arith_parse_ternary(&ctx);
+
+	return g_strdup_printf("%lld", result);
 }
 
 /* ---- Variable expansion ---- */
@@ -912,6 +1407,56 @@ bacon_parser_expand_variables(BaconParser      *self,
                 }
 
                 p = close_brace + 1;
+                continue;
+            }
+
+            /* $((expr)) — arithmetic expansion (must check before $() ) */
+            if (*p == '(' && *(p + 1) == '(') {
+                const gchar *expr_start;
+                const gchar *scan;
+                gint depth;
+                gchar *expr;
+                gchar *val_str;
+
+                p += 2;  /* skip past (( */
+                expr_start = p;
+
+                /*
+                 * Scan for the closing )).  Track nested
+                 * parentheses within the expression so that
+                 * $((1+(2*3))) correctly finds the outer )).
+                 */
+                depth = 0;
+                scan = NULL;
+                while (*p != '\0') {
+                    if (*p == '(') {
+                        depth++;
+                    } else if (*p == ')') {
+                        if (depth > 0) {
+                            depth--;
+                        } else if (*(p + 1) == ')') {
+                            /* Found the closing )) */
+                            scan = p;
+                            break;
+                        }
+                    }
+                    p++;
+                }
+
+                if (scan != NULL) {
+                    expr = g_strndup(expr_start,
+                                     (gsize)(scan - expr_start));
+                    p = scan + 2;  /* skip past )) */
+                } else {
+                    /* Unterminated $(( — take what we have */
+                    expr = g_strndup(expr_start,
+                                     (gsize)(p - expr_start));
+                }
+
+                val_str = arith_evaluate(expr, env);
+                g_string_append(result, val_str);
+                g_free(val_str);
+                g_free(expr);
                 continue;
             }
 

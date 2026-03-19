@@ -1,0 +1,185 @@
+/*
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+/* bacon-command-command.c - command builtin: run command bypassing aliases/functions
+ *
+ * Supports:
+ *   command CMD ARGS...   run CMD from PATH, skipping aliases and functions
+ *   command -v CMD        print the path that would be used (like which)
+ *   command -V CMD        verbose description of CMD
+ */
+
+#define BACON_COMPILATION
+#include "bacon-command-command.h"
+#include "../bacon-types.h"
+
+#include <string.h>
+#include <unistd.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <errno.h>
+
+struct _BaconCommandCommand
+{
+	BaconCommand parent_instance;
+};
+
+G_DEFINE_FINAL_TYPE(BaconCommandCommand, bacon_command_command, BACON_TYPE_COMMAND)
+
+static const gchar *
+bacon_command_command_get_name(BaconCommand *cmd)
+{
+	(void)cmd;
+	return "command";
+}
+
+static const gchar *
+bacon_command_command_get_usage(BaconCommand *cmd)
+{
+	(void)cmd;
+	return "command [-vV] command [arguments ...]";
+}
+
+static const gchar *
+bacon_command_command_get_help(BaconCommand *cmd)
+{
+	(void)cmd;
+	return "Run a command bypassing shell functions and aliases.";
+}
+
+static gint
+bacon_command_command_run(BaconCommand  *cmd,
+                          gint          argc,
+                          gchar       **argv,
+                          gpointer      shell_ptr,
+                          GError      **error)
+{
+	gboolean show_path = FALSE;
+	gboolean verbose = FALSE;
+	gint i;
+	gchar *path;
+	pid_t pid;
+	gint status;
+
+	(void)cmd;
+	(void)shell_ptr;
+
+	/* Parse options */
+	i = 1;
+	while (i < argc && argv[i][0] == '-' && argv[i][1] != '\0') {
+		const gchar *p;
+
+		if (g_strcmp0(argv[i], "--") == 0) {
+			i++;
+			break;
+		}
+
+		for (p = argv[i] + 1; *p != '\0'; p++) {
+			switch (*p) {
+			case 'v':
+				show_path = TRUE;
+				break;
+			case 'V':
+				verbose = TRUE;
+				break;
+			default:
+				g_set_error(error, BACON_ERROR, BACON_ERROR_EXEC,
+				            "command: -%c: invalid option", *p);
+				return 2;
+			}
+		}
+		i++;
+	}
+
+	if (i >= argc) {
+		/* No command specified; nothing to do */
+		return 0;
+	}
+
+	/* command -v / -V: just locate the command */
+	if (show_path || verbose) {
+		gint ret = 0;
+		gint j;
+
+		for (j = i; j < argc; j++) {
+			path = g_find_program_in_path(argv[j]);
+			if (path != NULL) {
+				if (verbose)
+					g_print("%s is %s\n", argv[j], path);
+				else
+					g_print("%s\n", path);
+				g_free(path);
+			} else {
+				if (verbose)
+					g_print("%s: not found\n", argv[j]);
+				ret = 1;
+			}
+		}
+		return ret;
+	}
+
+	/* Resolve command in PATH */
+	path = g_find_program_in_path(argv[i]);
+	if (path == NULL) {
+		g_set_error(error, BACON_ERROR, BACON_ERROR_NOT_FOUND,
+		            "command: %s: not found", argv[i]);
+		return 127;
+	}
+
+	/* Fork and exec */
+	pid = fork();
+	if (pid < 0) {
+		g_set_error(error, BACON_ERROR, BACON_ERROR_EXEC,
+		            "command: fork: %s", g_strerror(errno));
+		g_free(path);
+		return 1;
+	}
+
+	if (pid == 0) {
+		/* Child process */
+		execvp(path, &argv[i]);
+		/* If we get here, exec failed */
+		_exit(errno == ENOENT ? 127 : 126);
+	}
+
+	/* Parent: wait for child */
+	g_free(path);
+	if (waitpid(pid, &status, 0) < 0) {
+		g_set_error(error, BACON_ERROR, BACON_ERROR_EXEC,
+		            "command: waitpid: %s", g_strerror(errno));
+		return 1;
+	}
+
+	if (WIFEXITED(status))
+		return WEXITSTATUS(status);
+	if (WIFSIGNALED(status))
+		return 128 + WTERMSIG(status);
+
+	return 1;
+}
+
+static void
+bacon_command_command_class_init(BaconCommandCommandClass *klass)
+{
+	BaconCommandClass *cmd_class;
+
+	cmd_class = BACON_COMMAND_CLASS(klass);
+	cmd_class->run       = bacon_command_command_run;
+	cmd_class->get_name  = bacon_command_command_get_name;
+	cmd_class->get_usage = bacon_command_command_get_usage;
+	cmd_class->get_help  = bacon_command_command_get_help;
+}
+
+static void
+bacon_command_command_init(BaconCommandCommand *self)
+{
+	(void)self;
+}
+
+BaconCommandCommand *
+bacon_command_command_new(void)
+{
+	return g_object_new(BACON_TYPE_COMMAND_COMMAND, NULL);
+}
