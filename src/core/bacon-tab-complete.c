@@ -832,6 +832,191 @@ complete_directories_only(GPtrArray   *results,
     g_free(expanded_dir);
 }
 
+/* ---- Bash programmable completion bridge ---- */
+
+/**
+ * split_comp_words:
+ * @line: the full command line
+ * @cursor_pos: byte offset of cursor
+ * @out_cword: (out): index of word being completed
+ *
+ * Splits @line into words the same way bash does for COMP_WORDS,
+ * respecting quoting.  Returns a NULL-terminated array of words.
+ * The caller must free with g_strfreev().
+ */
+static gchar **
+split_comp_words(const gchar *line,
+                 guint        cursor_pos,
+                 gint        *out_cword)
+{
+    GPtrArray *words;
+    GString *cur;
+    const gchar *p;
+    gboolean in_sq = FALSE;
+    gboolean in_dq = FALSE;
+    guint pos = 0;
+
+    words = g_ptr_array_new();
+    cur = g_string_new(NULL);
+    *out_cword = 0;
+
+    for (p = line; *p != '\0'; p++, pos++) {
+        if (pos == cursor_pos)
+            *out_cword = (gint)words->len;
+
+        if (*p == '\'' && !in_dq) {
+            in_sq = !in_sq;
+            g_string_append_c(cur, *p);
+        } else if (*p == '"' && !in_sq) {
+            in_dq = !in_dq;
+            g_string_append_c(cur, *p);
+        } else if (*p == '\\' && !in_sq && *(p + 1) != '\0') {
+            g_string_append_c(cur, *p);
+            p++; pos++;
+            g_string_append_c(cur, *p);
+        } else if ((*p == ' ' || *p == '\t') && !in_sq && !in_dq) {
+            if (cur->len > 0) {
+                g_ptr_array_add(words, g_string_free(cur, FALSE));
+                cur = g_string_new(NULL);
+            }
+        } else {
+            g_string_append_c(cur, *p);
+        }
+    }
+
+    /* Cursor at end of line */
+    if (pos == cursor_pos || cursor_pos >= pos)
+        *out_cword = (gint)words->len;
+
+    /* Add final word (may be empty if cursor is after a space) */
+    g_ptr_array_add(words, g_string_free(cur, FALSE));
+    g_ptr_array_add(words, NULL);
+
+    return (gchar **)g_ptr_array_free(words, FALSE);
+}
+
+/**
+ * complete_via_bash:
+ * @results: array to append completions to
+ * @line: the full command line
+ * @cursor_pos: byte offset of cursor
+ * @cmd_name: the command being completed for
+ * @prefix: the word being completed
+ *
+ * Shells out to bash to leverage its programmable completion system.
+ * This gives us completions for ssh (hostnames), git (subcommands,
+ * options, branches), and any other command with bash-completion
+ * scripts installed.
+ */
+static void
+complete_via_bash(GPtrArray   *results,
+                  const gchar *line,
+                  guint        cursor_pos,
+                  const gchar *cmd_name,
+                  const gchar *prefix)
+{
+    gchar **comp_words;
+    gint comp_cword;
+    GString *script;
+    GString *words_str;
+    gchar *std_out = NULL;
+    gchar **lines_arr;
+    gchar **iter;
+    gchar *child_argv[4];
+    gboolean ok;
+    gint status = 0;
+    gint i;
+    gsize prefix_len;
+
+    comp_words = split_comp_words(line, cursor_pos, &comp_cword);
+
+    /* Build COMP_WORDS=(...) string */
+    words_str = g_string_new("(");
+    for (i = 0; comp_words[i] != NULL; i++) {
+        g_autofree gchar *escaped = g_shell_quote(comp_words[i]);
+        if (i > 0)
+            g_string_append_c(words_str, ' ');
+        g_string_append(words_str, escaped);
+    }
+    g_string_append_c(words_str, ')');
+
+    /*
+     * Build a bash script that:
+     *  1. Sources bash-completion
+     *  2. Loads the completion spec for the command
+     *  3. Sets COMP_WORDS, COMP_CWORD, COMP_LINE, COMP_POINT
+     *  4. Looks up and calls the registered completion function
+     *  5. Prints COMPREPLY entries one per line
+     */
+    script = g_string_new(NULL);
+    g_string_append(script,
+        "source /usr/share/bash-completion/bash_completion 2>/dev/null || exit 1; ");
+    g_string_append_printf(script,
+        "_completion_loader %s 2>/dev/null; ", cmd_name);
+    g_string_append_printf(script,
+        "_func=$(complete -p %s 2>/dev/null | "
+        "sed -n 's/.*-F \\([^ ]*\\).*/\\1/p'); ", cmd_name);
+    g_string_append(script,
+        "[ -z \"$_func\" ] && exit 1; ");
+    {
+        g_autofree gchar *quoted_line = g_shell_quote(line);
+        g_autofree gchar *quoted_cur = NULL;
+        g_autofree gchar *quoted_prev = NULL;
+
+        g_string_append_printf(script,
+            "COMP_LINE=%s; ", quoted_line);
+        g_string_append_printf(script,
+            "COMP_POINT=%u; ", cursor_pos);
+        g_string_append_printf(script,
+            "COMP_WORDS=%s; ", words_str->str);
+        g_string_append_printf(script,
+            "COMP_CWORD=%d; ", comp_cword);
+
+        quoted_cur = g_shell_quote(
+            comp_words[comp_cword] != NULL
+                ? comp_words[comp_cword] : "");
+        quoted_prev = g_shell_quote(
+            (comp_cword > 0 && comp_words[comp_cword - 1] != NULL)
+                ? comp_words[comp_cword - 1] : "");
+
+        g_string_append_printf(script,
+            "\"$_func\" %s %s %s 2>/dev/null; ",
+            cmd_name, quoted_cur, quoted_prev);
+    }
+    g_string_append(script,
+        "printf '%%s\\n' \"${COMPREPLY[@]}\"");
+
+    g_string_free(words_str, TRUE);
+    g_strfreev(comp_words);
+
+    child_argv[0] = (gchar *)"bash";
+    child_argv[1] = (gchar *)"-c";
+    child_argv[2] = script->str;
+    child_argv[3] = NULL;
+
+    ok = g_spawn_sync(NULL, child_argv, NULL,
+                      G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
+                      NULL, NULL, &std_out, NULL, &status, NULL);
+
+    g_string_free(script, TRUE);
+
+    if (!ok || std_out == NULL || std_out[0] == '\0') {
+        g_free(std_out);
+        return;
+    }
+
+    prefix_len = strlen(prefix);
+    lines_arr = g_strsplit(std_out, "\n", -1);
+    g_free(std_out);
+
+    for (iter = lines_arr; *iter != NULL; iter++) {
+        if ((*iter)[0] != '\0')
+            add_if_prefix(results, *iter, prefix, prefix_len);
+    }
+
+    g_strfreev(lines_arr);
+}
+
 /**
  * get_command_name:
  *
@@ -906,6 +1091,16 @@ bacon_tab_complete_generate(const gchar *line,
                 if (prefix[0] != '/' && prefix[0] != '~')
                     complete_cdpath(results, prefix, shell);
             } else {
+                /*
+                 * Try bash's programmable completion first —
+                 * this gives us ssh hostname completion, git
+                 * subcommand/option/branch completion, etc.
+                 */
+                if (cmd_name != NULL)
+                    complete_via_bash(results, line, cursor_pos,
+                                     cmd_name, prefix);
+
+                /* Always fall back to file completion too */
                 complete_files(results, prefix);
             }
             g_free(cmd_name);
