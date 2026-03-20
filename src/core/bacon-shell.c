@@ -2654,6 +2654,89 @@ try_for_command(BaconShell  *self,
     if (done_kw == NULL)
         return FALSE;
 
+    /* Arithmetic for: for ((init; cond; step)); do body; done */
+    {
+        const gchar *after_for;
+
+        after_for = for_kw + 3;
+        while (*after_for == ' ' || *after_for == '\t') after_for++;
+
+        if (after_for[0] == '(' && after_for[1] == '(') {
+            const gchar *close_paren;
+            gchar *init_str;
+            gchar *cond_str;
+            gchar *step_str;
+            gchar *body_arith;
+            const gchar *s1;
+            const gchar *s2;
+            const gchar *arith_do;
+
+            close_paren = strstr(after_for + 2, "))");
+            if (close_paren == NULL)
+                return FALSE;
+
+            /* Split init;cond;step */
+            s1 = strchr(after_for + 2, ';');
+            if (s1 == NULL || s1 > close_paren)
+                return FALSE;
+            s2 = strchr(s1 + 1, ';');
+            if (s2 == NULL || s2 > close_paren)
+                return FALSE;
+
+            init_str = g_strndup(after_for + 2,
+                                  (gsize)(s1 - after_for - 2));
+            cond_str = g_strndup(s1 + 1, (gsize)(s2 - s1 - 1));
+            step_str = g_strndup(s2 + 1, (gsize)(close_paren - s2 - 1));
+
+            arith_do = find_keyword(close_paren + 2, "do");
+            if (arith_do == NULL) {
+                g_free(init_str);
+                g_free(cond_str);
+                g_free(step_str);
+                return FALSE;
+            }
+            body_arith = extract_between(
+                skip_semicolons(arith_do + 2), done_kw);
+
+            priv = bacon_shell_get_instance_private(self);
+            *exit_code = 0;
+
+            /* Execute init */
+            bacon_parser_eval_arithmetic(priv->parser, init_str,
+                                          priv->env);
+
+            /* Loop: check cond, execute body, execute step */
+            for (;;) {
+                long long cond_val;
+
+                cond_val = bacon_parser_eval_arithmetic(
+                    priv->parser, cond_str, priv->env);
+                if (cond_val == 0)
+                    break;
+
+                *exit_code = bacon_shell_execute_line(self, body_arith);
+
+                if (bacon_return_is_requested())
+                    break;
+                if (bacon_break_get_level() > 0) {
+                    bacon_break_decrement();
+                    break;
+                }
+                if (bacon_continue_get_level() > 0)
+                    bacon_continue_decrement();
+
+                bacon_parser_eval_arithmetic(priv->parser, step_str,
+                                              priv->env);
+            }
+
+            g_free(init_str);
+            g_free(cond_str);
+            g_free(step_str);
+            g_free(body_arith);
+            return TRUE;
+        }
+    }
+
     in_kw = find_keyword(for_kw + 4, "in");
     do_kw = find_keyword(for_kw + 4, "do");
     if (in_kw == NULL || do_kw == NULL)
@@ -2804,69 +2887,130 @@ try_case_command(BaconShell  *self,
 
     *exit_code = 0;
 
-    while (p < esac_kw) {
-        const gchar *paren;
-        const gchar *dsemi;
-        gchar *pattern;
-        gchar *body;
-        gboolean matched;
+    {
+        gboolean fallthrough;
 
-        /* Skip whitespace/semicolons */
-        while (p < esac_kw && (*p == ' ' || *p == '\t' || *p == ';' ||
-               *p == '\n'))
-            p++;
-        if (p >= esac_kw)
-            break;
+        fallthrough = FALSE;
 
-        /* Find pattern) */
-        paren = strchr(p, ')');
-        if (paren == NULL || paren >= esac_kw)
-            break;
+        while (p < esac_kw) {
+            const gchar *paren;
+            const gchar *term;
+            gchar *pattern;
+            gchar *body;
+            gboolean matched;
+            gint term_type; /* 0 = ;;  1 = ;&  2 = ;;&  3 = esac */
 
-        pattern = extract_between(p, paren);
+            /* Skip whitespace/semicolons */
+            while (p < esac_kw && (*p == ' ' || *p == '\t' || *p == ';' ||
+                   *p == '\n'))
+                p++;
+            if (p >= esac_kw)
+                break;
 
-        /* Find ;; or esac */
-        dsemi = strstr(paren + 1, ";;");
-        if (dsemi != NULL && dsemi < esac_kw) {
-            body = extract_between(paren + 1, dsemi);
-            p = dsemi + 2;
-        } else {
-            body = extract_between(paren + 1, esac_kw);
-            p = esac_kw;
-        }
+            /* Find pattern) */
+            paren = strchr(p, ')');
+            if (paren == NULL || paren >= esac_kw)
+                break;
 
-        /* Match: * matches everything, exact string match otherwise */
-        matched = FALSE;
-        if (g_strcmp0(pattern, "*") == 0) {
-            matched = TRUE;
-        } else {
-            /* Support | for multiple patterns */
-            gchar **pats;
-            gint j;
+            pattern = extract_between(p, paren);
 
-            pats = g_strsplit(pattern, "|", -1);
-            for (j = 0; pats[j] != NULL; j++) {
-                gchar *pat;
+            /* Find terminator: ;;&, ;&, ;;, or esac */
+            {
+                const gchar *scan;
 
-                pat = g_strstrip(g_strdup(pats[j]));
-                if (g_pattern_match_simple(pat, word))
-                    matched = TRUE;
-                g_free(pat);
-                if (matched)
-                    break;
+                term = NULL;
+                term_type = 3; /* default: esac */
+                for (scan = paren + 1; scan < esac_kw; scan++) {
+                    if (*scan == '\'' || *scan == '"') {
+                        gchar q;
+
+                        q = *scan;
+                        scan++;
+                        while (scan < esac_kw && *scan != q) {
+                            if (*scan == '\\' && q == '"')
+                                scan++;
+                            scan++;
+                        }
+                        continue;
+                    }
+                    if (*scan == ';' && (scan + 1) < esac_kw) {
+                        if (*(scan + 1) == ';' && (scan + 2) < esac_kw &&
+                            *(scan + 2) == '&')
+                        {
+                            term = scan;
+                            term_type = 2; /* ;;& */
+                            break;
+                        }
+                        if (*(scan + 1) == ';') {
+                            term = scan;
+                            term_type = 0; /* ;; */
+                            break;
+                        }
+                        if (*(scan + 1) == '&') {
+                            term = scan;
+                            term_type = 1; /* ;& */
+                            break;
+                        }
+                    }
+                }
             }
-            g_strfreev(pats);
-        }
 
-        if (matched) {
-            *exit_code = bacon_shell_execute_line(self, body);
+            if (term != NULL) {
+                body = extract_between(paren + 1, term);
+                if (term_type == 2)
+                    p = term + 3; /* skip ;;& */
+                else if (term_type == 0)
+                    p = term + 2; /* skip ;; */
+                else
+                    p = term + 2; /* skip ;& */
+            } else {
+                body = extract_between(paren + 1, esac_kw);
+                p = esac_kw;
+            }
+
+            /* Match: * matches everything, glob match otherwise */
+            matched = fallthrough; /* ;& carries forward */
+            if (!matched) {
+                if (g_strcmp0(pattern, "*") == 0) {
+                    matched = TRUE;
+                } else {
+                    gchar **pats;
+                    gint j;
+
+                    pats = g_strsplit(pattern, "|", -1);
+                    for (j = 0; pats[j] != NULL; j++) {
+                        gchar *pat;
+
+                        pat = g_strstrip(g_strdup(pats[j]));
+                        if (g_pattern_match_simple(pat, word))
+                            matched = TRUE;
+                        g_free(pat);
+                        if (matched)
+                            break;
+                    }
+                    g_strfreev(pats);
+                }
+            }
+            fallthrough = FALSE;
+
+            if (matched) {
+                *exit_code = bacon_shell_execute_line(self, body);
+                g_free(pattern);
+                g_free(body);
+                if (term_type == 1) {
+                    /* ;& — fallthrough: execute next body unconditionally */
+                    fallthrough = TRUE;
+                    continue;
+                } else if (term_type == 2) {
+                    /* ;;& — test next pattern */
+                    continue;
+                }
+                break; /* ;; — stop */
+            }
+
             g_free(pattern);
             g_free(body);
-            break;
         }
-
-        g_free(pattern);
-        g_free(body);
     }
 
     g_free(word);
@@ -2893,25 +3037,46 @@ try_function_def(BaconShell  *self,
     gchar *func_name;
     gchar *func_body;
 
-    p = text;
-    while (*p == ' ' || *p == '\t') p++;
-    name_start = p;
+    {
+        gboolean has_keyword;
 
-    /* Skip the function name (alphanumeric + underscore) */
-    while (*p != '\0' && (g_ascii_isalnum(*p) || *p == '_'))
-        p++;
-    name_end = p;
+        p = text;
+        while (*p == ' ' || *p == '\t') p++;
 
-    if (name_end == name_start)
-        return FALSE;
+        /* Support "function name { }" syntax (without parens) */
+        has_keyword = FALSE;
+        if (g_str_has_prefix(p, "function") &&
+            (p[8] == ' ' || p[8] == '\t'))
+        {
+            has_keyword = TRUE;
+            p += 8;
+            while (*p == ' ' || *p == '\t') p++;
+        }
 
-    /* Skip whitespace */
-    while (*p == ' ' || *p == '\t') p++;
+        name_start = p;
 
-    /* Must have () */
-    if (*p != '(' || *(p + 1) != ')')
-        return FALSE;
-    p += 2;
+        /* Skip the function name (alphanumeric + underscore) */
+        while (*p != '\0' && (g_ascii_isalnum(*p) || *p == '_'))
+            p++;
+        name_end = p;
+
+        if (name_end == name_start)
+            return FALSE;
+
+        /* Skip whitespace */
+        while (*p == ' ' || *p == '\t') p++;
+
+        /* With "function" keyword, () is optional.
+         * Without keyword, () is required. */
+        if (*p == '(' && *(p + 1) == ')') {
+            p += 2;
+        } else if (!has_keyword) {
+            return FALSE;
+        }
+
+        /* Skip whitespace */
+        while (*p == ' ' || *p == '\t') p++;
+    }
 
     /* Skip whitespace */
     while (*p == ' ' || *p == '\t') p++;
@@ -3977,6 +4142,30 @@ try_compound_command(BaconShell  *self,
     if (p[0] == '[' && p[1] == '[' && (p[2] == ' ' || p[2] == '\t'))
         return try_double_bracket_test(self, text, exit_code);
 
+    /* (( arithmetic command )) */
+    if (p[0] == '(' && p[1] == '(') {
+        const gchar *expr_start;
+        const gchar *expr_end;
+        gchar *expr;
+        long long val;
+
+        expr_start = p + 2;
+        /* Find closing )) */
+        expr_end = strstr(expr_start, "))");
+        if (expr_end != NULL) {
+            BaconShellPrivate *priv;
+
+            priv = bacon_shell_get_instance_private(self);
+            expr = g_strndup(expr_start,
+                              (gsize)(expr_end - expr_start));
+            val = bacon_parser_eval_arithmetic(priv->parser, expr,
+                                               priv->env);
+            g_free(expr);
+            *exit_code = (val != 0) ? 0 : 1;
+            return TRUE;
+        }
+    }
+
     /* Coproc — must be checked before function_def */
     if (strncmp(p, "coproc ", 7) == 0 || strncmp(p, "coproc\t", 7) == 0)
         return try_coproc_command(self, text, exit_code);
@@ -3990,8 +4179,10 @@ try_compound_command(BaconShell  *self,
     if (*p == '(')
         return try_subshell_group(self, text, exit_code);
 
-    /* Check for function definition: name() { ... } */
+    /* Check for function definition: name() { ... } or function name { ... } */
     if (g_ascii_isalpha(*p) || *p == '_')
+        return try_function_def(self, text, exit_code);
+    if (strncmp(p, "function ", 9) == 0 || strncmp(p, "function\t", 9) == 0)
         return try_function_def(self, text, exit_code);
 
     return FALSE;
@@ -4495,8 +4686,38 @@ bacon_shell_execute_line(BaconShell   *self,
 
         /* Handle background */
         if (bacon_pipeline_get_background(pipeline)) {
-            /* TODO: fork to background, register with job manager */
-            last_exit = bacon_pipeline_execute(pipeline, self, &error);
+            pid_t bg_pid;
+
+            bg_pid = fork();
+            if (bg_pid == 0) {
+                /* Child: run the pipeline and exit */
+                gint exit_code;
+
+                setpgid(0, 0);
+                exit_code = bacon_pipeline_execute(pipeline, self,
+                                                    &error);
+                _exit(exit_code);
+            } else if (bg_pid > 0) {
+                gchar pid_str[16];
+                guint job_id;
+
+                setpgid(bg_pid, bg_pid);
+
+                /* Store $! */
+                g_snprintf(pid_str, sizeof(pid_str), "%d",
+                           (int)bg_pid);
+                bacon_environment_set(priv->env, "!", pid_str);
+
+                /* Register with job manager */
+                job_id = bacon_job_manager_add_job(
+                    priv->job_manager, bg_pid, var_expanded);
+                g_print("[%u] %d\n", job_id, (int)bg_pid);
+                last_exit = 0;
+            } else {
+                g_warning("fork failed for background job: %s",
+                           g_strerror(errno));
+                last_exit = 1;
+            }
         } else {
             last_exit = bacon_pipeline_execute(pipeline, self, &error);
         }
@@ -4506,6 +4727,10 @@ bacon_shell_execute_line(BaconShell   *self,
             g_clear_error(&error);
             last_exit = 1;
         }
+
+        /* ! prefix negates exit code */
+        if (bacon_pipeline_get_negate(pipeline))
+            last_exit = (last_exit == 0) ? 1 : 0;
 
         priv->last_exit_code = last_exit;
         g_object_notify_by_pspec(G_OBJECT(self),

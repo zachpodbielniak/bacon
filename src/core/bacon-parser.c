@@ -317,6 +317,20 @@ bacon_parser_tokenize(BaconParser  *self,
                                                 line, col, 2));
                 p += 2;
                 col += 2;
+            } else if ((p + 1) < end && *(p + 1) == '>') {
+                if ((p + 2) < end && *(p + 2) == '>') {
+                    g_ptr_array_add(tokens,
+                        bacon_token_new(BACON_TOKEN_REDIRECT_BOTH_APPEND,
+                                        "&>>", line, col, 3));
+                    p += 3;
+                    col += 3;
+                } else {
+                    g_ptr_array_add(tokens,
+                        bacon_token_new(BACON_TOKEN_REDIRECT_BOTH,
+                                        "&>", line, col, 2));
+                    p += 2;
+                    col += 2;
+                }
             } else {
                 g_ptr_array_add(tokens,
                                  bacon_token_new(BACON_TOKEN_AMPERSAND, "&",
@@ -967,6 +981,26 @@ arith_evaluate(const gchar      *expr,
 	return g_strdup_printf("%lld", result);
 }
 
+/*
+ * bacon_parser_eval_arithmetic:
+ *
+ * Public wrapper around arith_evaluate for use by (( )) commands.
+ * Returns the integer result of the expression.
+ */
+long long
+bacon_parser_eval_arithmetic(BaconParser      *self,
+                              const gchar     *expr,
+                              BaconEnvironment *env)
+{
+	ArithCtx ctx;
+
+	(void)self;
+	ctx.pos = expr;
+	ctx.env = env;
+
+	return arith_parse_ternary(&ctx);
+}
+
 /* ---- Variable expansion ---- */
 
 gchar *
@@ -1011,7 +1045,32 @@ bacon_parser_expand_variables(BaconParser      *self,
 
                 p++;
                 start = p;
-                close_brace = strchr(p, '}');
+                /* Find matching '}', respecting nested ${...} */
+                {
+                    const gchar *scan;
+                    gint depth;
+
+                    depth = 1;
+                    close_brace = NULL;
+                    for (scan = p; *scan != '\0'; scan++) {
+                        if (*scan == '\\' && scan[1] != '\0') {
+                            scan++;
+                            continue;
+                        }
+                        if (*scan == '$' && scan[1] == '{') {
+                            depth++;
+                            scan++;
+                            continue;
+                        }
+                        if (*scan == '}') {
+                            depth--;
+                            if (depth == 0) {
+                                close_brace = scan;
+                                break;
+                            }
+                        }
+                    }
+                }
                 if (close_brace == NULL) {
                     /* Unterminated — pass through literally */
                     g_string_append(result, "${");
@@ -1744,8 +1803,14 @@ bacon_parser_expand_variables(BaconParser      *self,
 
             /* $? — last exit code */
             if (*p == '?') {
-                /* TODO: hook into shell's last_exit_code */
-                g_string_append_c(result, '0');
+                BaconParserPrivate *pp;
+
+                pp = bacon_parser_get_instance_private(self);
+                if (pp->shell != NULL)
+                    g_string_append_printf(result, "%d",
+                        bacon_shell_get_last_exit_code(pp->shell));
+                else
+                    g_string_append_c(result, '0');
                 p++;
                 continue;
             }
@@ -1753,6 +1818,133 @@ bacon_parser_expand_variables(BaconParser      *self,
             /* $$ — PID */
             if (*p == '$') {
                 g_string_append_printf(result, "%d", (int)getpid());
+                p++;
+                continue;
+            }
+
+            /* $! — last background PID */
+            if (*p == '!') {
+                const gchar *bg_pid;
+
+                bg_pid = bacon_environment_get(env, "!");
+                if (bg_pid != NULL)
+                    g_string_append(result, bg_pid);
+                p++;
+                continue;
+            }
+
+            /* $# — number of positional parameters */
+            if (*p == '#') {
+                guint nparams;
+                guint pi;
+
+                nparams = 0;
+                for (pi = 1; pi <= 99; pi++) {
+                    gchar key[4];
+
+                    g_snprintf(key, sizeof(key), "%u", pi);
+                    if (bacon_environment_get(env, key) == NULL)
+                        break;
+                    nparams++;
+                }
+                g_string_append_printf(result, "%u", nparams);
+                p++;
+                continue;
+            }
+
+            /* $@ — all positional parameters (space-separated) */
+            if (*p == '@') {
+                guint pi;
+                gboolean first;
+
+                first = TRUE;
+                for (pi = 1; pi <= 99; pi++) {
+                    gchar key[4];
+                    const gchar *value;
+
+                    g_snprintf(key, sizeof(key), "%u", pi);
+                    value = bacon_environment_get(env, key);
+                    if (value == NULL)
+                        break;
+                    if (!first)
+                        g_string_append_c(result, ' ');
+                    g_string_append(result, value);
+                    first = FALSE;
+                }
+                p++;
+                continue;
+            }
+
+            /* $* — all positional parameters (joined by first char of IFS) */
+            if (*p == '*') {
+                const gchar *ifs;
+                gchar sep;
+                guint pi;
+                gboolean first;
+
+                ifs = bacon_environment_get(env, "IFS");
+                sep = (ifs != NULL && ifs[0] != '\0') ? ifs[0] : ' ';
+                first = TRUE;
+                for (pi = 1; pi <= 99; pi++) {
+                    gchar key[4];
+                    const gchar *value;
+
+                    g_snprintf(key, sizeof(key), "%u", pi);
+                    value = bacon_environment_get(env, key);
+                    if (value == NULL)
+                        break;
+                    if (!first)
+                        g_string_append_c(result, sep);
+                    g_string_append(result, value);
+                    first = FALSE;
+                }
+                p++;
+                continue;
+            }
+
+            /* $- — current option flags */
+            if (*p == '-') {
+                BaconParserPrivate *pp;
+
+                pp = bacon_parser_get_instance_private(self);
+                if (pp->shell != NULL) {
+                    BaconFlags fl;
+
+                    fl = bacon_shell_get_flags(pp->shell);
+                    if (fl & BACON_FLAG_ERREXIT)
+                        g_string_append_c(result, 'e');
+                    if (fl & BACON_FLAG_NOUNSET)
+                        g_string_append_c(result, 'u');
+                    if (fl & BACON_FLAG_XTRACE)
+                        g_string_append_c(result, 'x');
+                    if (fl & BACON_FLAG_VERBOSE)
+                        g_string_append_c(result, 'v');
+                    if (fl & BACON_FLAG_ALLEXPORT)
+                        g_string_append_c(result, 'a');
+                    if (fl & BACON_FLAG_MONITOR)
+                        g_string_append_c(result, 'm');
+                    if (fl & BACON_FLAG_NOCLOBBER)
+                        g_string_append_c(result, 'C');
+                    if (fl & BACON_FLAG_NOGLOB)
+                        g_string_append_c(result, 'f');
+                    if (fl & BACON_FLAG_HASHALL)
+                        g_string_append_c(result, 'h');
+                    if (fl & BACON_FLAG_HISTEXPAND)
+                        g_string_append_c(result, 'H');
+                    if (fl & BACON_FLAG_INTERACTIVE)
+                        g_string_append_c(result, 'i');
+                }
+                p++;
+                continue;
+            }
+
+            /* $_ — last argument of previous command */
+            if (*p == '_') {
+                const gchar *value;
+
+                value = bacon_environment_get(env, "_");
+                if (value != NULL)
+                    g_string_append(result, value);
                 p++;
                 continue;
             }
@@ -1772,7 +1964,7 @@ bacon_parser_expand_variables(BaconParser      *self,
             }
 
             /* $VAR — plain variable reference */
-            if (g_ascii_isalpha(*p) || *p == '_') {
+            if (g_ascii_isalpha(*p)) {
                 const gchar *start;
                 gchar *var_name;
                 const gchar *value;
@@ -2625,6 +2817,8 @@ is_redirect_token(BaconTokenType type)
             type == BACON_TOKEN_REDIRECT_OUT ||
             type == BACON_TOKEN_REDIRECT_APPEND ||
             type == BACON_TOKEN_REDIRECT_ERR ||
+            type == BACON_TOKEN_REDIRECT_BOTH ||
+            type == BACON_TOKEN_REDIRECT_BOTH_APPEND ||
             type == BACON_TOKEN_HEREDOC ||
             type == BACON_TOKEN_HERESTRING);
 }
@@ -2657,6 +2851,10 @@ redirect_mode_from_token(const BaconToken *token)
             return BACON_REDIR_ERR_APPEND;
         return BACON_REDIR_ERR_OUTPUT;
     }
+    if (token->type == BACON_TOKEN_REDIRECT_BOTH)
+        return BACON_REDIR_OUTPUT;
+    if (token->type == BACON_TOKEN_REDIRECT_BOTH_APPEND)
+        return BACON_REDIR_APPEND;
 
     return BACON_REDIR_OUTPUT;
 }
@@ -2714,6 +2912,14 @@ bacon_parser_parse(BaconParser   *self,
         tok = g_ptr_array_index(tokens, i);
 
         if (tok->type == BACON_TOKEN_WORD) {
+            /* "!" at the start of a pipeline negates its exit code */
+            if (current_argv->len == 0 &&
+                bacon_pipeline_get_stages(current_pipeline)->len == 0 &&
+                g_strcmp0(tok->text, "!") == 0)
+            {
+                bacon_pipeline_set_negate(current_pipeline, TRUE);
+                continue;
+            }
             g_ptr_array_add(current_argv, g_strdup(tok->text));
             continue;
         }
@@ -2749,6 +2955,17 @@ bacon_parser_parse(BaconParser   *self,
                     redir = bacon_redirection_new(mode, fd,
                                                   next_tok->text, clobber);
                     g_ptr_array_add(current_redirs, redir);
+
+                    /* &> and &>> also redirect stderr to stdout */
+                    if (tok->type == BACON_TOKEN_REDIRECT_BOTH ||
+                        tok->type == BACON_TOKEN_REDIRECT_BOTH_APPEND)
+                    {
+                        BaconRedirection *err_redir;
+
+                        err_redir = bacon_redirection_new(
+                            BACON_REDIR_ERR_OUTPUT, 2, "&1", TRUE);
+                        g_ptr_array_add(current_redirs, err_redir);
+                    }
                     i++;  /* consume the target token */
                 }
             }

@@ -13,6 +13,8 @@
 #include <signal.h>
 #include <errno.h>
 #include <string.h>
+#include <unistd.h>
+#include <termios.h>
 
 /**
  * SECTION:bacon-job-manager
@@ -286,17 +288,25 @@ bacon_job_manager_foreground(BaconJobManager *self,
     if (!job->running && !job->stopped)
         return;
 
+    /* Give the terminal to the job's process group */
+    if (isatty(STDIN_FILENO))
+        tcsetpgrp(STDIN_FILENO, job->pid);
+
     /* If stopped, resume it */
     if (job->stopped) {
-        kill(job->pid, SIGCONT);
+        kill(-job->pid, SIGCONT);
         job->stopped = FALSE;
         job->running = TRUE;
     }
 
-    /* Wait for it to finish */
+    /* Wait for it to finish or stop again */
     do {
         result = waitpid(job->pid, &status, WUNTRACED);
     } while (result == -1 && errno == EINTR);
+
+    /* Take terminal back */
+    if (isatty(STDIN_FILENO))
+        tcsetpgrp(STDIN_FILENO, getpgrp());
 
     if (result > 0) {
         if (WIFEXITED(status)) {
@@ -335,7 +345,7 @@ bacon_job_manager_background(BaconJobManager *self,
     }
 
     if (job->stopped) {
-        kill(job->pid, SIGCONT);
+        kill(-job->pid, SIGCONT);
         job->stopped = FALSE;
         job->running = TRUE;
     }

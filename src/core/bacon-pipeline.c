@@ -10,6 +10,8 @@
 #include "bacon-pipeline-stage.h"
 #include "bacon-environment.h"
 #include "bacon-io-context.h"
+#include "bacon-shell.h"
+#include "bacon-job-manager.h"
 #include "../interfaces/bacon-executable.h"
 #include "../commands/bacon-command.h"
 #include "../executables/bacon-external-command.h"
@@ -46,6 +48,7 @@ struct _BaconPipelinePrivate
 {
     GPtrArray            *stages;       /* (element-type BaconPipelineStage) */
     gboolean              background;
+    gboolean              negate;        /* ! prefix — invert exit code */
     BaconPipelineOperator  op;
     BaconPipelineResult   *result;       /* cached result from last execute */
 };
@@ -161,6 +164,31 @@ bacon_pipeline_set_background(BaconPipeline *self,
     priv = bacon_pipeline_get_instance_private(self);
 
     priv->background = background;
+}
+
+gboolean
+bacon_pipeline_get_negate(BaconPipeline *self)
+{
+    BaconPipelinePrivate *priv;
+
+    g_return_val_if_fail(BACON_IS_PIPELINE(self), FALSE);
+
+    priv = bacon_pipeline_get_instance_private(self);
+
+    return priv->negate;
+}
+
+void
+bacon_pipeline_set_negate(BaconPipeline *self,
+                           gboolean      negate)
+{
+    BaconPipelinePrivate *priv;
+
+    g_return_if_fail(BACON_IS_PIPELINE(self));
+
+    priv = bacon_pipeline_get_instance_private(self);
+
+    priv->negate = negate;
 }
 
 BaconPipelineOperator
@@ -521,7 +549,8 @@ bacon_pipeline_execute(BaconPipeline  *self,
                 }
 
                 /* Apply redirections */
-                apply_redirections_child(stage);
+                if (!apply_redirections_child(stage))
+                    _exit(1);
 
                 /* Exec */
                 argv_strv = build_argv_strv(stage);
@@ -571,10 +600,28 @@ bacon_pipeline_execute(BaconPipeline  *self,
             gint code;
 
             do {
-                result = waitpid(pids[i], &status, 0);
+                result = waitpid(pids[i], &status, WUNTRACED);
             } while (result == -1 && errno == EINTR);
 
-            if (result > 0 && WIFEXITED(status)) {
+            if (result > 0 && WIFSTOPPED(status)) {
+                /* Child was stopped (e.g. Ctrl+Z).
+                 * Register with job manager. */
+                BaconJobManager *jm;
+
+                jm = bacon_shell_get_job_manager(shell);
+                if (jm != NULL) {
+                    BaconPipelineStage *st;
+                    GPtrArray *av;
+                    const gchar *cmd;
+
+                    st = g_ptr_array_index(priv->stages, i);
+                    av = bacon_pipeline_stage_get_argv(st);
+                    cmd = (av != NULL && av->len > 0)
+                        ? g_ptr_array_index(av, 0) : "";
+                    bacon_job_manager_add_job(jm, pids[i], cmd);
+                }
+                code = 128 + WSTOPSIG(status);
+            } else if (result > 0 && WIFEXITED(status)) {
                 code = WEXITSTATUS(status);
             } else if (result > 0 && WIFSIGNALED(status)) {
                 code = 128 + WTERMSIG(status);
@@ -614,6 +661,41 @@ bacon_pipeline_execute(BaconPipeline  *self,
     priv->result = bacon_pipeline_result_new(exit_codes, NULL, NULL,
                                              end_time - start_time,
                                              all_success);
+
+    /* Populate $PIPESTATUS array in the environment */
+    if (shell != NULL) {
+        BaconEnvironment *env;
+
+        env = bacon_shell_get_environment(shell);
+        if (env != NULL) {
+            GPtrArray *ps_arr;
+
+            ps_arr = g_ptr_array_new_with_free_func(g_free);
+            for (i = 0; i < exit_codes->len; i++) {
+                g_ptr_array_add(ps_arr,
+                    g_strdup_printf("%d",
+                        g_array_index(exit_codes, gint, i)));
+            }
+            bacon_environment_set_array(env, "PIPESTATUS", ps_arr);
+            g_ptr_array_unref(ps_arr);
+        }
+
+        /* pipefail: exit code is rightmost non-zero, or 0 */
+        if (bacon_shell_get_flags(shell) & BACON_FLAG_PIPEFAIL) {
+            gint pf_exit;
+
+            pf_exit = 0;
+            for (i = 0; i < exit_codes->len; i++) {
+                gint c;
+
+                c = g_array_index(exit_codes, gint, i);
+                if (c != 0)
+                    pf_exit = c;
+            }
+            if (pf_exit != 0)
+                last_exit = pf_exit;
+        }
+    }
 
     g_array_unref(exit_codes);
 

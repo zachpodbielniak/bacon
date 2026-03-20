@@ -80,6 +80,20 @@ gchar *bacon_parser_expand_variables (BaconParser      *self,
                                       BaconEnvironment *env);
 
 /**
+ * bacon_parser_eval_arithmetic:
+ * @self: a #BaconParser
+ * @expr: the arithmetic expression
+ * @env: the #BaconEnvironment for variable lookups
+ *
+ * Evaluates a shell arithmetic expression.
+ *
+ * Returns: the integer result
+ */
+long long bacon_parser_eval_arithmetic (BaconParser      *self,
+                                         const gchar     *expr,
+                                         BaconEnvironment *env);
+
+/**
  * bacon_parser_expand_glob:
  * @self: a #BaconParser
  * @pattern: a glob pattern

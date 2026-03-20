@@ -229,6 +229,8 @@ typedef enum
  * @BACON_TOKEN_REDIRECT_OUT: Output redirection (>).
  * @BACON_TOKEN_REDIRECT_APPEND: Append redirection (>>).
  * @BACON_TOKEN_REDIRECT_ERR: Stderr redirection (2>).
+ * @BACON_TOKEN_REDIRECT_BOTH: Redirect stdout+stderr (&>).
+ * @BACON_TOKEN_REDIRECT_BOTH_APPEND: Append stdout+stderr (&>>).
  * @BACON_TOKEN_HEREDOC: Here-document (<<).
  * @BACON_TOKEN_HERESTRING: Here-string (<<<).
  * @BACON_TOKEN_PIPE_STDERR: Pipe stdout+stderr (|&).
@@ -251,6 +253,8 @@ typedef enum
     BACON_TOKEN_REDIRECT_OUT,
     BACON_TOKEN_REDIRECT_APPEND,
     BACON_TOKEN_REDIRECT_ERR,
+    BACON_TOKEN_REDIRECT_BOTH,
+    BACON_TOKEN_REDIRECT_BOTH_APPEND,
     BACON_TOKEN_HEREDOC,
     BACON_TOKEN_HERESTRING,
     BACON_TOKEN_PIPE_STDERR,

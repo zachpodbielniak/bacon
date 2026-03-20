@@ -89,6 +89,26 @@ void bacon_pipeline_set_background (BaconPipeline *self,
                                      gboolean      background);
 
 /**
+ * bacon_pipeline_get_negate:
+ * @self: a #BaconPipeline
+ *
+ * Returns whether the pipeline's exit code should be inverted (! prefix).
+ *
+ * Returns: %TRUE if negated
+ */
+gboolean bacon_pipeline_get_negate (BaconPipeline *self);
+
+/**
+ * bacon_pipeline_set_negate:
+ * @self: a #BaconPipeline
+ * @negate: %TRUE to invert exit code
+ *
+ * Sets whether this pipeline's exit code should be inverted.
+ */
+void bacon_pipeline_set_negate (BaconPipeline *self,
+                                 gboolean      negate);
+
+/**
  * bacon_pipeline_get_operator:
  * @self: a #BaconPipeline
  *
