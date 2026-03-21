@@ -984,7 +984,7 @@ complete_via_bash(GPtrArray   *results,
             cmd_name, quoted_cur, quoted_prev);
     }
     g_string_append(script,
-        "printf '%%s\\n' \"${COMPREPLY[@]}\"");
+        "printf '%s\\n' \"${COMPREPLY[@]}\"");
 
     g_string_free(words_str, TRUE);
     g_strfreev(comp_words);
@@ -1100,8 +1100,14 @@ bacon_tab_complete_generate(const gchar *line,
                     complete_via_bash(results, line, cursor_pos,
                                      cmd_name, prefix);
 
-                /* Always fall back to file completion too */
-                complete_files(results, prefix);
+                /*
+                 * Fall back to file completion only when bash's
+                 * programmable completion didn't produce results.
+                 * Commands with registered completions handle
+                 * file arguments themselves (e.g. git add).
+                 */
+                if (results->len == 0)
+                    complete_files(results, prefix);
             }
             g_free(cmd_name);
         }
