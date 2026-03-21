@@ -27,10 +27,12 @@
 #include <boxed/bacon-structured-data.h>
 #include <bacon-types.h>
 
+#include <gio/gio.h>
 #include <gmodule.h>
 #include <string.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 /* ── private instance data ─────────────────────────────────────────── */
 
@@ -530,31 +532,69 @@ handle_to_table(GPtrArray *argv, gint *exit_code)
 }
 
 /*
+ * mode_to_string:
+ *
+ * Converts a POSIX file mode to an ls-style permission string
+ * (e.g., "-rwxr-xr-x").
+ */
+static gchar *
+mode_to_string(guint32 mode)
+{
+	gchar buf[11];
+
+	switch (mode & S_IFMT)
+	{
+	case S_IFDIR:  buf[0] = 'd'; break;
+	case S_IFLNK:  buf[0] = 'l'; break;
+	case S_IFCHR:  buf[0] = 'c'; break;
+	case S_IFBLK:  buf[0] = 'b'; break;
+	case S_IFIFO:  buf[0] = 'p'; break;
+	case S_IFSOCK: buf[0] = 's'; break;
+	default:       buf[0] = '-'; break;
+	}
+
+	buf[1] = (mode & S_IRUSR) ? 'r' : '-';
+	buf[2] = (mode & S_IWUSR) ? 'w' : '-';
+	buf[3] = (mode & S_ISUID)
+	             ? ((mode & S_IXUSR) ? 's' : 'S')
+	             : ((mode & S_IXUSR) ? 'x' : '-');
+	buf[4] = (mode & S_IRGRP) ? 'r' : '-';
+	buf[5] = (mode & S_IWGRP) ? 'w' : '-';
+	buf[6] = (mode & S_ISGID)
+	             ? ((mode & S_IXGRP) ? 's' : 'S')
+	             : ((mode & S_IXGRP) ? 'x' : '-');
+	buf[7] = (mode & S_IROTH) ? 'r' : '-';
+	buf[8] = (mode & S_IWOTH) ? 'w' : '-';
+	buf[9] = (mode & S_ISVTX)
+	             ? ((mode & S_IXOTH) ? 't' : 'T')
+	             : ((mode & S_IXOTH) ? 'x' : '-');
+	buf[10] = '\0';
+
+	return g_strdup(buf);
+}
+
+/*
  * produce_ls_structured:
  *
- * Run ls and return structured data.  Returns NULL on error
- * (prints diagnostics to stderr and sets *exit_code).
+ * Enumerate directory contents using GIO and return structured data.
+ * Returns NULL on error (prints diagnostics to stderr and sets
+ * *exit_code).
  */
 static BaconStructuredData *
 produce_ls_structured(GPtrArray *argv, gint *exit_code)
 {
-	GPtrArray *ls_argv;
-	gchar **child_argv;
-	gchar *child_out = NULL;
-	gchar *child_err = NULL;
-	gint child_status;
+	const gchar *dir_path = NULL;
+	gboolean show_hidden = TRUE;  /* default: show all (like ls -a) */
+	GFile *dir_file;
+	GFileEnumerator *enumer;
+	GFileInfo *info;
 	GError *error = NULL;
-	gchar **lines;
-	gchar **line_iter;
 	GVariantBuilder rows_builder;
 	GVariant *rows;
 	guint i;
-	gboolean has_long_flag = FALSE;
+	gchar *cwd;
 
-	/* build the real ls command, stripping --structured */
-	ls_argv = g_ptr_array_new();
-	g_ptr_array_add(ls_argv, (gpointer)"/usr/bin/ls");
-
+	/* parse arguments: skip --structured, find path args */
 	for (i = 1; i < argv->len; i++)
 	{
 		const gchar *arg = g_ptr_array_index(argv, i);
@@ -569,188 +609,151 @@ produce_ls_structured(GPtrArray *argv, gint *exit_code)
 			        "Usage:\n"
 			        "  ls --structured [PATH...]\n"
 			        "\n"
-			        "Runs ls and outputs structured data with columns:\n"
-			        "  permissions, links, owner, group, size, date, name\n"
+			        "Enumerates directory and outputs structured data with columns:\n"
+			        "  permissions, links, owner, group, size, date, name, type\n"
 			        "\n"
 			        "Pipe to where, select, sort-by, to-table, or to-json:\n"
 			        "  ls --structured | where size > 1024 | to-table\n"
 			        "  ls --structured | sort-by size --desc | select name size\n"
 			        "  ls --structured | to-json --pretty\n");
-			g_ptr_array_free(ls_argv, TRUE);
 			*exit_code = 0;
 			return NULL;
 		}
-		g_ptr_array_add(ls_argv, (gpointer)arg);
-
-		/* check if user already passed -l */
-		if (arg[0] == '-' && strchr(arg, 'l') != NULL)
-			has_long_flag = TRUE;
+		/* skip flags we don't need — accept but ignore */
+		if (arg[0] == '-')
+			continue;
+		/* first non-flag arg is the directory path */
+		if (dir_path == NULL)
+			dir_path = arg;
 	}
 
-	/* ensure long format with consistent time style */
-	if (!has_long_flag)
-		g_ptr_array_add(ls_argv, (gpointer)"-la");
-	g_ptr_array_add(ls_argv, (gpointer)"--time-style=long-iso");
-	g_ptr_array_add(ls_argv, NULL);
-
-	child_argv = (gchar **)ls_argv->pdata;
-
-	if (!g_spawn_sync(NULL, child_argv, NULL,
-	                  G_SPAWN_SEARCH_PATH,
-	                  NULL, NULL,
-	                  &child_out, &child_err,
-	                  &child_status, &error))
+	/* default to CWD */
+	if (dir_path == NULL)
 	{
-		g_printerr("ls --structured: failed to run ls: %s\n",
+		cwd = g_get_current_dir();
+		dir_file = g_file_new_for_path(cwd);
+		g_free(cwd);
+	}
+	else
+	{
+		dir_file = g_file_new_for_path(dir_path);
+	}
+
+	enumer = g_file_enumerate_children(
+	             dir_file,
+	             G_FILE_ATTRIBUTE_STANDARD_NAME ","
+	             G_FILE_ATTRIBUTE_STANDARD_TYPE ","
+	             G_FILE_ATTRIBUTE_STANDARD_SIZE ","
+	             G_FILE_ATTRIBUTE_STANDARD_IS_HIDDEN ","
+	             G_FILE_ATTRIBUTE_STANDARD_IS_SYMLINK ","
+	             G_FILE_ATTRIBUTE_STANDARD_SYMLINK_TARGET ","
+	             G_FILE_ATTRIBUTE_UNIX_MODE ","
+	             G_FILE_ATTRIBUTE_UNIX_NLINK ","
+	             G_FILE_ATTRIBUTE_OWNER_USER ","
+	             G_FILE_ATTRIBUTE_OWNER_GROUP ","
+	             G_FILE_ATTRIBUTE_TIME_MODIFIED,
+	             G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS,
+	             NULL, &error);
+
+	if (enumer == NULL)
+	{
+		g_printerr("ls --structured: cannot open '%s': %s\n",
+		           dir_path ? dir_path : ".",
 		           error ? error->message : "unknown error");
 		g_clear_error(&error);
-		g_ptr_array_free(ls_argv, TRUE);
-		g_free(child_out);
-		g_free(child_err);
+		g_object_unref(dir_file);
 		*exit_code = 1;
 		return NULL;
 	}
 
-	g_ptr_array_free(ls_argv, TRUE);
-	g_free(child_err);
-
-	if (!g_spawn_check_wait_status(child_status, NULL))
-	{
-		g_printerr("ls --structured: ls exited with error\n");
-		g_free(child_out);
-		*exit_code = 1;
-		return NULL;
-	}
-
-	/*
-	 * Parse ls -la --time-style=long-iso output.
-	 * Format: permissions links owner group size date time name
-	 * Example: -rw-r--r-- 1 zach zach 4096 2026-03-15 10:30 file.txt
-	 * Skip "total N" line and empty lines.
-	 */
 	g_variant_builder_init(&rows_builder, G_VARIANT_TYPE("aa{sv}"));
 
-	lines = g_strsplit(child_out, "\n", -1);
-	g_free(child_out);
-
-	for (line_iter = lines; *line_iter != NULL; line_iter++)
+	while ((info = g_file_enumerator_next_file(enumer, NULL, NULL)) != NULL)
 	{
-		gchar *line = *line_iter;
-		gchar **fields;
-		const gchar *perms;
-		const gchar *links_str;
+		const gchar *name;
+		guint32 mode;
+		gint64 size;
+		guint32 nlink;
 		const gchar *owner;
 		const gchar *group;
-		const gchar *size_str;
-		const gchar *date_str;
-		const gchar *time_str;
-		GString *name_buf;
-		gchar *date_combined;
-		gint64 size_val;
-		guint nfields;
-		guint j;
+		guint64 mtime;
+		GDateTime *dt;
+		gchar *date_str;
+		gchar *perms_str;
+		const gchar *ftype;
 
-		g_strstrip(line);
-		if (line[0] == '\0')
-			continue;
+		name = g_file_info_get_name(info);
 
-		/* skip "total N" line */
-		if (g_str_has_prefix(line, "total "))
-			continue;
-
-		/*
-		 * Split into at most 8 fields so that filenames with
-		 * spaces are preserved in the last field.
-		 */
-		fields = g_strsplit_set(line, " \t", -1);
-
-		/* count non-empty fields */
-		nfields = 0;
-		for (j = 0; fields[j] != NULL; j++)
+		/* skip hidden unless -a (default: show all) */
+		if (!show_hidden &&
+		    g_file_info_get_is_hidden(info))
 		{
-			if (fields[j][0] != '\0')
-				nfields++;
-		}
-
-		/*
-		 * We need at least 8 non-empty fields:
-		 * perms, links, owner, group, size, date, time, name
-		 */
-		if (nfields < 8)
-		{
-			g_strfreev(fields);
+			g_object_unref(info);
 			continue;
 		}
 
-		/*
-		 * Walk fields, skipping empty strings from
-		 * consecutive whitespace.
-		 */
+		mode = g_file_info_get_attribute_uint32(info,
+		           G_FILE_ATTRIBUTE_UNIX_MODE);
+		size = (gint64)g_file_info_get_size(info);
+		nlink = g_file_info_get_attribute_uint32(info,
+		            G_FILE_ATTRIBUTE_UNIX_NLINK);
+		owner = g_file_info_get_attribute_string(info,
+		            G_FILE_ATTRIBUTE_OWNER_USER);
+		group = g_file_info_get_attribute_string(info,
+		            G_FILE_ATTRIBUTE_OWNER_GROUP);
+		mtime = g_file_info_get_attribute_uint64(info,
+		            G_FILE_ATTRIBUTE_TIME_MODIFIED);
+
+		dt = g_date_time_new_from_unix_local((gint64)mtime);
+		date_str = dt ? g_date_time_format(dt, "%Y-%m-%d %H:%M")
+		             : g_strdup("unknown");
+		if (dt != NULL)
+			g_date_time_unref(dt);
+
+		perms_str = mode_to_string(mode);
+
+		switch (g_file_info_get_file_type(info))
 		{
-			GPtrArray *nonempty;
-			guint fi;
-
-			nonempty = g_ptr_array_new();
-			for (fi = 0; fields[fi] != NULL; fi++)
-			{
-				if (fields[fi][0] != '\0')
-					g_ptr_array_add(nonempty, fields[fi]);
-			}
-
-			perms     = g_ptr_array_index(nonempty, 0);
-			links_str = g_ptr_array_index(nonempty, 1);
-			owner     = g_ptr_array_index(nonempty, 2);
-			group     = g_ptr_array_index(nonempty, 3);
-			size_str  = g_ptr_array_index(nonempty, 4);
-			date_str  = g_ptr_array_index(nonempty, 5);
-			time_str  = g_ptr_array_index(nonempty, 6);
-
-			/* name is everything from field 7 onward */
-			name_buf = g_string_new(NULL);
-			for (fi = 7; fi < nonempty->len; fi++)
-			{
-				if (fi > 7)
-					g_string_append_c(name_buf, ' ');
-				g_string_append(name_buf,
-				                (const gchar *)g_ptr_array_index(nonempty, fi));
-			}
-
-			date_combined = g_strdup_printf("%s %s", date_str, time_str);
-			size_val = g_ascii_strtoll(size_str, NULL, 10);
-
-			g_variant_builder_open(&rows_builder, G_VARIANT_TYPE("a{sv}"));
-			g_variant_builder_add(&rows_builder, "{sv}",
-			                      "permissions",
-			                      g_variant_new_string(perms));
-			g_variant_builder_add(&rows_builder, "{sv}",
-			                      "links",
-			                      g_variant_new_int64(g_ascii_strtoll(links_str, NULL, 10)));
-			g_variant_builder_add(&rows_builder, "{sv}",
-			                      "owner",
-			                      g_variant_new_string(owner));
-			g_variant_builder_add(&rows_builder, "{sv}",
-			                      "group",
-			                      g_variant_new_string(group));
-			g_variant_builder_add(&rows_builder, "{sv}",
-			                      "size",
-			                      g_variant_new_int64(size_val));
-			g_variant_builder_add(&rows_builder, "{sv}",
-			                      "date",
-			                      g_variant_new_string(date_combined));
-			g_variant_builder_add(&rows_builder, "{sv}",
-			                      "name",
-			                      g_variant_new_string(name_buf->str));
-			g_variant_builder_close(&rows_builder);
-
-			g_free(date_combined);
-			g_string_free(name_buf, TRUE);
-			g_ptr_array_free(nonempty, TRUE);
+		case G_FILE_TYPE_DIRECTORY:     ftype = "directory"; break;
+		case G_FILE_TYPE_SYMBOLIC_LINK: ftype = "symlink";   break;
+		case G_FILE_TYPE_SPECIAL:       ftype = "special";   break;
+		default:                        ftype = "file";      break;
 		}
 
-		g_strfreev(fields);
+		g_variant_builder_open(&rows_builder, G_VARIANT_TYPE("a{sv}"));
+		g_variant_builder_add(&rows_builder, "{sv}",
+		                      "permissions",
+		                      g_variant_new_string(perms_str));
+		g_variant_builder_add(&rows_builder, "{sv}",
+		                      "links",
+		                      g_variant_new_int64((gint64)nlink));
+		g_variant_builder_add(&rows_builder, "{sv}",
+		                      "owner",
+		                      g_variant_new_string(owner ? owner : "?"));
+		g_variant_builder_add(&rows_builder, "{sv}",
+		                      "group",
+		                      g_variant_new_string(group ? group : "?"));
+		g_variant_builder_add(&rows_builder, "{sv}",
+		                      "size",
+		                      g_variant_new_int64(size));
+		g_variant_builder_add(&rows_builder, "{sv}",
+		                      "date",
+		                      g_variant_new_string(date_str));
+		g_variant_builder_add(&rows_builder, "{sv}",
+		                      "name",
+		                      g_variant_new_string(name ? name : "?"));
+		g_variant_builder_add(&rows_builder, "{sv}",
+		                      "type",
+		                      g_variant_new_string(ftype));
+		g_variant_builder_close(&rows_builder);
+
+		g_free(date_str);
+		g_free(perms_str);
+		g_object_unref(info);
 	}
 
-	g_strfreev(lines);
+	g_object_unref(enumer);
+	g_object_unref(dir_file);
 
 	rows = g_variant_builder_end(&rows_builder);
 	*exit_code = 0;
