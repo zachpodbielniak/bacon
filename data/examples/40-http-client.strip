@@ -1,0 +1,45 @@
+#!/usr/bin/env bacon
+# 40-http-client.strip — Built-in HTTP client
+#
+# The `http` command provides a native HTTP client using libsoup3.
+# No curl dependency needed. JSON responses are auto-formatted.
+
+# Simple GET
+echo "--- GET request ---"
+http GET https://httpbin.org/get
+
+# GET with custom header
+echo ""
+echo "--- GET with custom header ---"
+http GET https://httpbin.org/headers --header "X-Bacon-Shell: 1.0"
+
+# POST with JSON data
+echo ""
+echo "--- POST JSON data ---"
+http POST https://httpbin.org/post --json --data '{"name":"bacon","type":"shell"}'
+
+# HEAD request (headers only)
+echo ""
+echo "--- HEAD request ---"
+http HEAD https://httpbin.org/get
+
+# Download to file
+echo ""
+echo "--- Download to file ---"
+http download https://httpbin.org/bytes/1024 --output /tmp/bacon-download.bin
+ls -la /tmp/bacon-download.bin
+
+# Pipe JSON through structured pipelines
+echo ""
+echo "--- HTTP + structured pipeline ---"
+http GET https://jsonplaceholder.typicode.com/users 2>/dev/null | from-json | select name email | to-table
+
+# PUT request
+echo ""
+echo "--- PUT request ---"
+http PUT https://httpbin.org/put --data "updated content"
+
+# DELETE request
+echo ""
+echo "--- DELETE request ---"
+http DELETE https://httpbin.org/delete

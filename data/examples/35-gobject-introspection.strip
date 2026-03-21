@@ -1,0 +1,55 @@
+#!/usr/bin/env bacon
+# 35-gobject-introspection.strip — GObject Introspection shell access
+#
+# The `gi` command lets you call any GI-annotated library directly
+# from the shell. No Python, no bindings — just GLib's type system.
+
+# inspect: examine a registered GType (existing feature)
+echo "--- Inspect BaconShell ---"
+inspect BaconShell
+
+# gi require: load a typelib
+echo ""
+echo "--- Load GLib and Gio typelibs ---"
+gi require GLib 2.0
+gi require Gio 2.0
+
+# gi list: show available namespaces
+echo ""
+echo "--- Loaded namespaces ---"
+gi list
+
+# gi list: show types in a namespace
+echo ""
+echo "--- Types in GLib ---"
+gi list GLib | head -20
+
+# gi info: detailed info about a type
+echo ""
+echo "--- Info about Gio.File ---"
+gi info Gio.File
+
+# gi info: function details
+echo ""
+echo "--- Info about GLib.get_home_dir ---"
+gi info GLib.get_home_dir
+
+# gi call: call a function
+echo ""
+echo "--- Call GLib.get_home_dir() ---"
+gi call GLib.get_home_dir
+
+echo ""
+echo "--- Call GLib.get_user_name() ---"
+gi call GLib.get_user_name
+
+echo ""
+echo "--- Call GLib.get_host_name() ---"
+gi call GLib.get_host_name
+
+# Practical: get system info via GI
+echo ""
+echo "--- System info via GI ---"
+echo "Home: $(gi call GLib.get_home_dir)"
+echo "User: $(gi call GLib.get_user_name)"
+echo "Host: $(gi call GLib.get_host_name)"

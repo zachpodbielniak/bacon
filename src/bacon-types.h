@@ -86,6 +86,7 @@ typedef struct _BaconRedirection     BaconRedirection;
 typedef struct _BaconCompletion      BaconCompletion;
 typedef struct _BaconPipelineResult  BaconPipelineResult;
 typedef struct _BaconBashResult      BaconBashResult;
+typedef struct _BaconStructuredData  BaconStructuredData;
 
 /* ---- BaconFlags ---- */
 

@@ -1,0 +1,46 @@
+#!/usr/bin/env bacon
+# 38-file-watches.strip — Reactive file watches
+#
+# The `watch` command monitors directories for changes using
+# GLib's GFileMonitor. Changes are debounced at 100ms.
+
+# Basic watch
+echo "--- Watch /tmp for any changes ---"
+watch /tmp echo "Something changed in /tmp!"
+
+# Pattern filtering
+echo ""
+echo "--- Watch only *.log files ---"
+watch /tmp --pattern "*.log" echo "A log file changed!"
+
+# Recursive watch
+echo ""
+echo "--- Watch recursively ---"
+watch /var/log --recursive echo "Log updated!"
+
+# Event type filtering
+echo ""
+echo "--- Watch only for new files ---"
+watch /tmp --event created echo "New file created!"
+
+# Execute with $FILE variable
+echo ""
+echo "--- Watch with filename ---"
+watch /tmp --exec echo "Changed: \$FILE"
+
+# List active watchers
+echo ""
+echo "--- List all watchers ---"
+watch list
+
+# Stop a specific watcher
+echo ""
+echo "--- Stop watcher #1 ---"
+watch stop 1
+watch list
+
+# Stop all watchers
+echo ""
+echo "--- Stop all ---"
+watch stop
+watch list

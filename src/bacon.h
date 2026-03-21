@@ -76,6 +76,7 @@
 #include "boxed/bacon-completion.h"
 #include "boxed/bacon-pipeline-result.h"
 #include "boxed/bacon-bash-result.h"
+#include "boxed/bacon-structured-data.h"
 
 #undef BACON_INSIDE
 

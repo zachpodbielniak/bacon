@@ -1,0 +1,42 @@
+#!/usr/bin/env bacon
+# 36-dbus-integration.strip — Native D-Bus integration
+#
+# The `dbus` command provides direct access to D-Bus from the shell.
+# No more wrestling with dbus-send or gdbus syntax.
+
+# list bus names
+echo "--- Session bus names ---"
+dbus list-names | head -10
+
+# introspect an object
+echo ""
+echo "--- Introspect org.freedesktop.DBus ---"
+dbus introspect org.freedesktop.DBus /org/freedesktop/DBus | head -20
+
+# call a method
+echo ""
+echo "--- Get D-Bus ID ---"
+dbus call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.GetId
+
+# read a property (if NetworkManager is running)
+echo ""
+echo "--- NetworkManager version (if available) ---"
+dbus get --system org.freedesktop.NetworkManager /org/freedesktop/NetworkManager org.freedesktop.NetworkManager.Version 2>/dev/null || echo "(NetworkManager not available)"
+
+# system bus: list names
+echo ""
+echo "--- System bus names (first 10) ---"
+dbus list-names --system | head -10
+
+# bacon's own D-Bus interface
+echo ""
+echo "--- Bacon shell D-Bus interface ---"
+dbus introspect com.bacon.Shell /com/bacon/Shell
+
+echo ""
+echo "--- Get current directory via D-Bus ---"
+dbus call com.bacon.Shell /com/bacon/Shell com.bacon.Shell.GetCwd
+
+echo ""
+echo "--- Get last 3 history entries via D-Bus ---"
+dbus call com.bacon.Shell /com/bacon/Shell com.bacon.Shell.GetHistory 3

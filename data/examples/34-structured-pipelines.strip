@@ -1,0 +1,49 @@
+#!/usr/bin/env bacon
+# 34-structured-pipelines.strip — GVariant typed pipelines
+#
+# Demonstrate bacon's structured pipeline system: typed data flows
+# between stages as GVariant aa{sv} instead of raw text.
+
+# from-json: parse JSON into structured data
+echo "--- Parse JSON into structured data ---"
+echo '[{"name":"alice","age":30,"role":"engineer"},{"name":"bob","age":25,"role":"designer"},{"name":"carol","age":35,"role":"engineer"},{"name":"dave","age":28,"role":"manager"}]' | from-json | to-table
+
+# where: filter rows by predicate
+echo ""
+echo "--- Filter: engineers only ---"
+echo '[{"name":"alice","age":30,"role":"engineer"},{"name":"bob","age":25,"role":"designer"},{"name":"carol","age":35,"role":"engineer"},{"name":"dave","age":28,"role":"manager"}]' | from-json | where role == engineer | to-table
+
+# where with numeric comparison
+echo ""
+echo "--- Filter: age > 27 ---"
+echo '[{"name":"alice","age":30,"role":"engineer"},{"name":"bob","age":25,"role":"designer"},{"name":"carol","age":35,"role":"engineer"},{"name":"dave","age":28,"role":"manager"}]' | from-json | where age > 27 | to-table
+
+# select: project specific columns
+echo ""
+echo "--- Select only name and role ---"
+echo '[{"name":"alice","age":30,"role":"engineer"},{"name":"bob","age":25,"role":"designer"},{"name":"carol","age":35,"role":"engineer"},{"name":"dave","age":28,"role":"manager"}]' | from-json | select name role | to-table
+
+# sort-by: sort rows
+echo ""
+echo "--- Sort by age descending ---"
+echo '[{"name":"alice","age":30,"role":"engineer"},{"name":"bob","age":25,"role":"designer"},{"name":"carol","age":35,"role":"engineer"},{"name":"dave","age":28,"role":"manager"}]' | from-json | sort-by age --desc | to-table
+
+# chaining: filter + select + sort
+echo ""
+echo "--- Chain: engineers, sorted by age, names only ---"
+echo '[{"name":"alice","age":30,"role":"engineer"},{"name":"bob","age":25,"role":"designer"},{"name":"carol","age":35,"role":"engineer"},{"name":"dave","age":28,"role":"manager"}]' | from-json | where role == engineer | sort-by age | select name age | to-table
+
+# to-json: serialize back to JSON
+echo ""
+echo "--- Output as pretty JSON ---"
+echo '[{"name":"alice","age":30},{"name":"bob","age":25}]' | from-json | to-json --pretty
+
+# regex filtering
+echo ""
+echo "--- Regex filter: names starting with 'a' or 'c' ---"
+echo '[{"name":"alice","age":30},{"name":"bob","age":25},{"name":"carol","age":35},{"name":"dave","age":28}]' | from-json | where name =~ "^[ac]" | to-table
+
+# ls --structured: structured directory listing
+echo ""
+echo "--- Structured ls ---"
+ls --structured /tmp | select name size | to-table

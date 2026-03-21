@@ -7,12 +7,24 @@
  *
  * This module implements BaconErrorHandler to suggest close command
  * matches when a command is not found (exit code 127).  Uses
- * Levenshtein distance to find the closest known command.
+ * Damerau-Levenshtein distance to find the closest known commands,
+ * with interactive correction and result caching.
+ *
+ * Features:
+ *   - Damerau-Levenshtein distance (adds transposition)
+ *   - Top-3 candidate suggestions
+ *   - Interactive prompt: Y/n/a(lways)
+ *   - Result caching in a GHashTable
+ *   - BaconStartupShutdown to capture the shell reference
+ *   - BaconCompletionProvider for command name completion
+ *   - LOW priority so other error handlers run first
  */
 
 #define BACON_COMPILATION
 #include "bacon-typo-correction-module.h"
 #include <interfaces/bacon-error-handler.h>
+#include <interfaces/bacon-startup-shutdown.h>
+#include <interfaces/bacon-completion-provider.h>
 #include <core/bacon-shell.h>
 #include <core/bacon-pipeline.h>
 #include <core/bacon-pipeline-stage.h>
@@ -20,40 +32,73 @@
 
 #include <gmodule.h>
 #include <string.h>
+#include <stdio.h>
+#include <readline/readline.h>
+
+/* ── constants ─────────────────────────────────────────────────────── */
+
+#define MAX_CANDIDATES  3   /* show up to N suggestions */
+#define MAX_DISTANCE    3   /* only suggest if distance < this */
+
+/* ── private types ─────────────────────────────────────────────────── */
+
+typedef struct
+{
+	gchar *name;
+	guint  distance;
+} Candidate;
+
+typedef struct
+{
+	const gchar *target;
+	GPtrArray   *candidates;  /* (element-type Candidate) sorted best-first */
+} MatchContext;
 
 /* ── private instance data ─────────────────────────────────────────── */
 
 struct _BaconTypoCorrectionModule
 {
 	BaconModule  parent_instance;
+
+	BaconShell  *shell;          /* captured on startup, NOT owned */
+	GHashTable  *cache;          /* (gchar* -> GPtrArray* of gchar*) */
 };
 
 /* ── forward declarations for interface methods ────────────────────── */
 
 static void bacon_typo_correction_module_error_handler_init(BaconErrorHandlerInterface *iface);
+static void bacon_typo_correction_module_startup_shutdown_init(BaconStartupShutdownInterface *iface);
+static void bacon_typo_correction_module_completion_provider_init(BaconCompletionProviderInterface *iface);
 
 /* ── type registration ─────────────────────────────────────────────── */
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(BaconTypoCorrectionModule, bacon_typo_correction_module, BACON_TYPE_MODULE,
     G_IMPLEMENT_INTERFACE(BACON_TYPE_ERROR_HANDLER,
-                          bacon_typo_correction_module_error_handler_init))
+                          bacon_typo_correction_module_error_handler_init)
+    G_IMPLEMENT_INTERFACE(BACON_TYPE_STARTUP_SHUTDOWN,
+                          bacon_typo_correction_module_startup_shutdown_init)
+    G_IMPLEMENT_INTERFACE(BACON_TYPE_COMPLETION_PROVIDER,
+                          bacon_typo_correction_module_completion_provider_init))
 
-/* ── Levenshtein distance helper ───────────────────────────────────── */
+/* ── Damerau-Levenshtein distance ──────────────────────────────────── */
 
 /*
- * levenshtein_distance:
+ * damerau_levenshtein_distance:
  *
- * Computes the Levenshtein edit distance between two strings using
- * the standard O(n*m) dynamic programming approach with a single
- * row buffer for space efficiency.
+ * Computes the Damerau-Levenshtein edit distance between two strings.
+ * This extends standard Levenshtein with transposition of adjacent
+ * characters as a single operation (cost 1).
+ *
+ * Uses a full (s_len+1)x(t_len+1) matrix because the transposition
+ * check needs access to d[i-2][j-2].
  */
 static guint
-levenshtein_distance(const gchar *s, const gchar *t)
+damerau_levenshtein_distance(const gchar *s, const gchar *t)
 {
-	guint  s_len, t_len;
-	guint *row;
-	guint  i, j;
-	guint  result;
+	guint s_len, t_len;
+	guint *d;    /* flattened 2D array */
+	guint i, j;
+	guint result;
 
 	s_len = (guint)strlen(s);
 	t_len = (guint)strlen(t);
@@ -63,49 +108,121 @@ levenshtein_distance(const gchar *s, const gchar *t)
 	if (t_len == 0)
 		return s_len;
 
-	row = g_new(guint, t_len + 1);
+	/* allocate (s_len+1) x (t_len+1) matrix */
+	d = g_new(guint, (s_len + 1) * (t_len + 1));
 
+#define D(r, c) d[(r) * (t_len + 1) + (c)]
+
+	for (i = 0; i <= s_len; i++)
+		D(i, 0) = i;
 	for (j = 0; j <= t_len; j++)
-		row[j] = j;
+		D(0, j) = j;
 
 	for (i = 1; i <= s_len; i++)
 	{
-		guint prev = row[0];
-		row[0] = i;
-
 		for (j = 1; j <= t_len; j++)
 		{
 			guint cost;
-			guint val;
-			guint del;
-			guint ins;
-			guint sub;
+			guint del, ins, sub, val;
 
 			cost = (s[i - 1] == t[j - 1]) ? 0 : 1;
 
-			del = row[j] + 1;
-			ins = row[j - 1] + 1;
-			sub = prev + cost;
+			del = D(i - 1, j) + 1;
+			ins = D(i, j - 1) + 1;
+			sub = D(i - 1, j - 1) + cost;
 
 			val = MIN(del, MIN(ins, sub));
-			prev = row[j];
-			row[j] = val;
+
+			/* transposition of adjacent characters */
+			if (i > 1 && j > 1 &&
+			    s[i - 1] == t[j - 2] &&
+			    s[i - 2] == t[j - 1])
+			{
+				guint trans = D(i - 2, j - 2) + cost;
+				val = MIN(val, trans);
+			}
+
+			D(i, j) = val;
 		}
 	}
 
-	result = row[t_len];
-	g_free(row);
+	result = D(s_len, t_len);
+
+#undef D
+
+	g_free(d);
 	return result;
 }
 
-/* ── helper: collect known commands ───────────────────────────────── */
+/* ── candidate management ──────────────────────────────────────────── */
 
-typedef struct
+static void
+candidate_free(Candidate *c)
 {
-	const gchar *target;
-	guint        best_distance;
-	gchar       *best_match;
-} MatchContext;
+	if (c == NULL)
+		return;
+	g_free(c->name);
+	g_free(c);
+}
+
+/*
+ * insert_candidate:
+ *
+ * Inserts a candidate into the sorted list (best-first), keeping
+ * at most MAX_CANDIDATES entries.  Deduplicates by name.
+ */
+static void
+insert_candidate(MatchContext *ctx, const gchar *name, guint dist)
+{
+	guint i;
+	Candidate *c;
+
+	/* reject if worse than our threshold */
+	if (dist >= MAX_DISTANCE)
+		return;
+
+	/* check for duplicates */
+	for (i = 0; i < ctx->candidates->len; i++)
+	{
+		Candidate *existing = g_ptr_array_index(ctx->candidates, i);
+		if (strcmp(existing->name, name) == 0)
+			return;
+	}
+
+	/* if we're full and this is worse than the worst, skip */
+	if (ctx->candidates->len >= MAX_CANDIDATES)
+	{
+		Candidate *worst;
+
+		worst = g_ptr_array_index(ctx->candidates,
+		                          ctx->candidates->len - 1);
+		if (dist >= worst->distance)
+			return;
+	}
+
+	c = g_new(Candidate, 1);
+	c->name = g_strdup(name);
+	c->distance = dist;
+
+	/* find insertion point (sorted ascending by distance) */
+	for (i = 0; i < ctx->candidates->len; i++)
+	{
+		Candidate *existing = g_ptr_array_index(ctx->candidates, i);
+		if (dist < existing->distance)
+			break;
+	}
+
+	g_ptr_array_insert(ctx->candidates, (gint)i, c);
+
+	/* trim to MAX_CANDIDATES */
+	while (ctx->candidates->len > MAX_CANDIDATES)
+	{
+		g_ptr_array_remove_index(ctx->candidates,
+		                         ctx->candidates->len - 1);
+	}
+}
+
+/* ── command scanning ──────────────────────────────────────────────── */
 
 static void
 check_builtin_cb(gpointer key, gpointer value, gpointer user_data)
@@ -116,20 +233,15 @@ check_builtin_cb(gpointer key, gpointer value, gpointer user_data)
 
 	(void)value;
 
-	dist = levenshtein_distance(ctx->target, name);
-	if (dist < ctx->best_distance)
-	{
-		g_free(ctx->best_match);
-		ctx->best_match = g_strdup(name);
-		ctx->best_distance = dist;
-	}
+	dist = damerau_levenshtein_distance(ctx->target, name);
+	insert_candidate(ctx, name, dist);
 }
 
 /*
  * scan_path_commands:
  *
  * Scans each directory in $PATH for executables, computing
- * Levenshtein distance against the target command name.
+ * Damerau-Levenshtein distance against the target command name.
  */
 static void
 scan_path_commands(MatchContext *ctx)
@@ -156,18 +268,15 @@ scan_path_commands(MatchContext *ctx)
 		while ((entry = g_dir_read_name(dir)) != NULL)
 		{
 			guint dist;
-			gchar *full_path;
 
-			dist = levenshtein_distance(ctx->target, entry);
-			if (dist < ctx->best_distance)
+			dist = damerau_levenshtein_distance(ctx->target, entry);
+			if (dist < MAX_DISTANCE)
 			{
+				gchar *full_path;
+
 				full_path = g_build_filename(*dir_iter, entry, NULL);
 				if (g_file_test(full_path, G_FILE_TEST_IS_EXECUTABLE))
-				{
-					g_free(ctx->best_match);
-					ctx->best_match = g_strdup(entry);
-					ctx->best_distance = dist;
-				}
+					insert_candidate(ctx, entry, dist);
 				g_free(full_path);
 			}
 		}
@@ -178,19 +287,93 @@ scan_path_commands(MatchContext *ctx)
 	g_strfreev(dirs);
 }
 
+/*
+ * find_candidates:
+ *
+ * Builds a list of candidate corrections for the given command.
+ * Checks the cache first.  Returns a GPtrArray of gchar* (names),
+ * owned by the caller.
+ */
+static GPtrArray *
+find_candidates(BaconTypoCorrectionModule *mod, const gchar *cmd)
+{
+	GPtrArray *cached;
+	GPtrArray *names;
+	MatchContext ctx;
+	guint i;
+
+	/* check cache */
+	cached = g_hash_table_lookup(mod->cache, cmd);
+	if (cached != NULL)
+	{
+		names = g_ptr_array_new_with_free_func(g_free);
+		for (i = 0; i < cached->len; i++)
+			g_ptr_array_add(names, g_strdup(g_ptr_array_index(cached, i)));
+		return names;
+	}
+
+	/* build candidates */
+	ctx.target = cmd;
+	ctx.candidates = g_ptr_array_new_with_free_func(
+	    (GDestroyNotify)candidate_free);
+
+	/* check builtins via the shell captured on startup */
+	if (mod->shell != NULL)
+		bacon_shell_foreach_builtin(mod->shell, check_builtin_cb, &ctx);
+
+	/* scan PATH directories */
+	scan_path_commands(&ctx);
+
+	/* extract names for the result and cache */
+	names = g_ptr_array_new_with_free_func(g_free);
+	for (i = 0; i < ctx.candidates->len; i++)
+	{
+		Candidate *c = g_ptr_array_index(ctx.candidates, i);
+		g_ptr_array_add(names, g_strdup(c->name));
+	}
+
+	/* store in cache */
+	if (names->len > 0)
+	{
+		GPtrArray *cache_entry;
+
+		cache_entry = g_ptr_array_new_with_free_func(g_free);
+		for (i = 0; i < names->len; i++)
+		{
+			g_ptr_array_add(cache_entry,
+			                g_strdup(g_ptr_array_index(names, i)));
+		}
+		g_hash_table_insert(mod->cache, g_strdup(cmd), cache_entry);
+	}
+
+	g_ptr_array_unref(ctx.candidates);
+
+	return names;
+}
+
 /* ── BaconModule virtual methods ────────────────────────────────────── */
 
 static gboolean
 bacon_typo_correction_module_activate(BaconModule *module)
 {
-	(void)module;
+	BaconTypoCorrectionModule *self = BACON_TYPO_CORRECTION_MODULE(module);
+
+	self->cache = g_hash_table_new_full(g_str_hash, g_str_equal,
+	    g_free, (GDestroyNotify)g_ptr_array_unref);
+
+	/* set LOW priority so other error handlers run first */
+	bacon_module_set_priority(module, BACON_MODULE_PRIORITY_LOW);
+
 	return TRUE;
 }
 
 static void
 bacon_typo_correction_module_deactivate(BaconModule *module)
 {
-	(void)module;
+	BaconTypoCorrectionModule *self = BACON_TYPO_CORRECTION_MODULE(module);
+
+	g_clear_pointer(&self->cache, g_hash_table_unref);
+	self->shell = NULL;
 }
 
 static const gchar *
@@ -207,6 +390,37 @@ bacon_typo_correction_module_get_description(BaconModule *module)
 	return "Suggests close command matches when a command is not found";
 }
 
+/* ── BaconStartupShutdown ──────────────────────────────────────────── */
+
+static void
+bacon_typo_correction_module_on_startup(BaconStartupShutdown *self,
+                                        gpointer             shell)
+{
+	BaconTypoCorrectionModule *mod = BACON_TYPO_CORRECTION_MODULE(self);
+
+	/* capture the shell reference — do NOT own/ref it, the shell
+	 * outlives all modules */
+	mod->shell = BACON_SHELL(shell);
+}
+
+static void
+bacon_typo_correction_module_on_shutdown(BaconStartupShutdown *self,
+                                         gpointer             shell)
+{
+	BaconTypoCorrectionModule *mod = BACON_TYPO_CORRECTION_MODULE(self);
+
+	(void)shell;
+
+	mod->shell = NULL;
+}
+
+static void
+bacon_typo_correction_module_startup_shutdown_init(BaconStartupShutdownInterface *iface)
+{
+	iface->on_startup  = bacon_typo_correction_module_on_startup;
+	iface->on_shutdown = bacon_typo_correction_module_on_shutdown;
+}
+
 /* ── BaconErrorHandler ─────────────────────────────────────────────── */
 
 static gboolean
@@ -215,15 +429,15 @@ bacon_typo_correction_module_handle_error(BaconErrorHandler *self,
                                           const GError     *error,
                                           gint              exit_code)
 {
+	BaconTypoCorrectionModule *mod = BACON_TYPO_CORRECTION_MODULE(self);
 	BaconPipeline *pl;
 	GPtrArray *stages;
 	BaconPipelineStage *stage;
 	GPtrArray *argv;
 	const gchar *cmd;
-	MatchContext ctx;
-	BaconShell *shell;
+	GPtrArray *candidates;
+	guint i;
 
-	(void)self;
 	(void)error;
 
 	/* only handle "command not found" (exit code 127) */
@@ -244,31 +458,179 @@ bacon_typo_correction_module_handle_error(BaconErrorHandler *self,
 	if (cmd == NULL || cmd[0] == '\0')
 		return FALSE;
 
-	/* search builtins and PATH for close matches */
-	ctx.target = cmd;
-	ctx.best_distance = 3;  /* only suggest if distance <= 2 */
-	ctx.best_match = NULL;
+	/* find candidates */
+	candidates = find_candidates(mod, cmd);
 
-	/* check builtins via the shell singleton — get it from module manager */
-	shell = bacon_shell_new(BACON_FLAG_NONE);
-	if (shell != NULL)
+	if (candidates == NULL || candidates->len == 0)
 	{
-		bacon_shell_foreach_builtin(shell, check_builtin_cb, &ctx);
-		g_object_unref(shell);
+		g_clear_pointer(&candidates, g_ptr_array_unref);
+		return FALSE;
 	}
 
-	/* scan PATH directories */
-	scan_path_commands(&ctx);
-
-	if (ctx.best_match != NULL)
+	/* display suggestion(s) */
+	if (candidates->len == 1)
 	{
-		g_printerr("bacon: command not found: %s. Did you mean '%s'?\n",
-		           cmd, ctx.best_match);
-		g_free(ctx.best_match);
-		return TRUE;
+		const gchar *suggestion;
+		gchar *prompt;
+		gchar *answer;
+
+		suggestion = g_ptr_array_index(candidates, 0);
+
+		g_printerr("bacon: command not found: %s\n", cmd);
+
+		prompt = g_strdup_printf("Did you mean '%s'? [Y/n/a] ",
+		                         suggestion);
+		answer = readline(prompt);
+		g_free(prompt);
+
+		if (answer == NULL)
+		{
+			/* EOF */
+			g_ptr_array_unref(candidates);
+			return TRUE;
+		}
+
+		if (answer[0] == '\0' || answer[0] == 'y' || answer[0] == 'Y')
+		{
+			/* rebuild the full command line with corrected name */
+			if (mod->shell != NULL)
+			{
+				GString *full_cmd;
+
+				full_cmd = g_string_new(suggestion);
+				for (i = 1; i < argv->len; i++)
+				{
+					g_string_append_c(full_cmd, ' ');
+					g_string_append(full_cmd,
+					    g_ptr_array_index(argv, i));
+				}
+				bacon_shell_execute_line(mod->shell, full_cmd->str);
+				g_string_free(full_cmd, TRUE);
+			}
+		}
+		else if (answer[0] == 'a' || answer[0] == 'A')
+		{
+			/* run AND save as alias */
+			if (mod->shell != NULL)
+			{
+				GString *full_cmd;
+				gchar *alias_cmd;
+
+				/* save alias: typo -> corrected */
+				alias_cmd = g_strdup_printf("alias %s=%s",
+				                            cmd, suggestion);
+				bacon_shell_execute_line(mod->shell, alias_cmd);
+				g_free(alias_cmd);
+
+				/* run the corrected command */
+				full_cmd = g_string_new(suggestion);
+				for (i = 1; i < argv->len; i++)
+				{
+					g_string_append_c(full_cmd, ' ');
+					g_string_append(full_cmd,
+					    g_ptr_array_index(argv, i));
+				}
+				bacon_shell_execute_line(mod->shell, full_cmd->str);
+				g_string_free(full_cmd, TRUE);
+			}
+		}
+		/* else 'n' — do nothing */
+
+		free(answer);
+	}
+	else
+	{
+		/* multiple candidates: show numbered list and prompt */
+		const gchar *best;
+		gchar *prompt;
+		gchar *answer;
+
+		g_printerr("bacon: command not found: %s\n", cmd);
+		g_printerr("Did you mean one of these?\n");
+
+		for (i = 0; i < candidates->len; i++)
+		{
+			g_printerr("  %u) %s\n", i + 1,
+			           (const gchar *)g_ptr_array_index(candidates, i));
+		}
+
+		best = g_ptr_array_index(candidates, 0);
+
+		prompt = g_strdup_printf("Run '%s'? [Y/n/a/2/3] ", best);
+		answer = readline(prompt);
+		g_free(prompt);
+
+		if (answer == NULL)
+		{
+			g_ptr_array_unref(candidates);
+			return TRUE;
+		}
+
+		if (answer[0] == 'n' || answer[0] == 'N')
+		{
+			/* do nothing */
+		}
+		else
+		{
+			const gchar *chosen;
+			gboolean save_alias;
+
+			save_alias = FALSE;
+			chosen = best;  /* default to best match */
+
+			if (answer[0] == 'a' || answer[0] == 'A')
+			{
+				save_alias = TRUE;
+			}
+			else if (answer[0] >= '1' &&
+			         answer[0] <= '0' + (gchar)candidates->len)
+			{
+				guint idx;
+
+				idx = (guint)(answer[0] - '1');
+				chosen = g_ptr_array_index(candidates, idx);
+			}
+			else if (answer[0] != '\0' &&
+			         answer[0] != 'y' && answer[0] != 'Y')
+			{
+				/* unrecognised input, skip */
+				free(answer);
+				g_ptr_array_unref(candidates);
+				return TRUE;
+			}
+
+			if (mod->shell != NULL)
+			{
+				GString *full_cmd;
+
+				if (save_alias)
+				{
+					gchar *alias_cmd;
+
+					alias_cmd = g_strdup_printf("alias %s=%s",
+					                            cmd, chosen);
+					bacon_shell_execute_line(mod->shell, alias_cmd);
+					g_free(alias_cmd);
+				}
+
+				full_cmd = g_string_new(chosen);
+				for (i = 1; i < argv->len; i++)
+				{
+					g_string_append_c(full_cmd, ' ');
+					g_string_append(full_cmd,
+					    g_ptr_array_index(argv, i));
+				}
+				bacon_shell_execute_line(mod->shell, full_cmd->str);
+				g_string_free(full_cmd, TRUE);
+			}
+		}
+
+		free(answer);
 	}
 
-	return FALSE;
+	g_ptr_array_unref(candidates);
+
+	return TRUE;
 }
 
 static void
@@ -277,11 +639,70 @@ bacon_typo_correction_module_error_handler_init(BaconErrorHandlerInterface *ifac
 	iface->handle_error = bacon_typo_correction_module_handle_error;
 }
 
+/* ── BaconCompletionProvider ───────────────────────────────────────── */
+
+/*
+ * The completion provider offers fuzzy command-name suggestions for
+ * partial command input.  This helps catch typos during tab completion
+ * rather than at execution time.
+ */
+static GPtrArray *
+bacon_typo_correction_module_complete(BaconCompletionProvider *provider,
+                                      const gchar             *line,
+                                      guint                    cursor_pos)
+{
+	BaconTypoCorrectionModule *mod = BACON_TYPO_CORRECTION_MODULE(provider);
+	const gchar *trimmed;
+	GPtrArray *candidates;
+
+	(void)cursor_pos;
+
+	if (line == NULL)
+		return NULL;
+
+	/* skip leading whitespace */
+	trimmed = line;
+	while (*trimmed == ' ' || *trimmed == '\t')
+		trimmed++;
+
+	if (*trimmed == '\0')
+		return NULL;
+
+	/* only complete command position (no spaces = first word) */
+	if (strchr(trimmed, ' ') != NULL)
+		return NULL;
+
+	/* too short to meaningfully correct */
+	if (strlen(trimmed) < 2)
+		return NULL;
+
+	candidates = find_candidates(mod, trimmed);
+
+	if (candidates == NULL || candidates->len == 0)
+	{
+		g_clear_pointer(&candidates, g_ptr_array_unref);
+		return NULL;
+	}
+
+	return candidates;
+}
+
+static void
+bacon_typo_correction_module_completion_provider_init(BaconCompletionProviderInterface *iface)
+{
+	iface->complete = bacon_typo_correction_module_complete;
+}
+
 /* ── GObject lifecycle ─────────────────────────────────────────────── */
 
 static void
 bacon_typo_correction_module_finalize(GObject *object)
 {
+	BaconTypoCorrectionModule *self = BACON_TYPO_CORRECTION_MODULE(object);
+
+	g_clear_pointer(&self->cache, g_hash_table_unref);
+	self->shell = NULL;
+
 	G_OBJECT_CLASS(bacon_typo_correction_module_parent_class)->finalize(object);
 }
 
@@ -304,7 +725,8 @@ bacon_typo_correction_module_class_init(BaconTypoCorrectionModuleClass *klass)
 static void
 bacon_typo_correction_module_init(BaconTypoCorrectionModule *self)
 {
-	(void)self;
+	self->shell = NULL;
+	self->cache = NULL;
 }
 
 /* ── module entry point ────────────────────────────────────────────── */

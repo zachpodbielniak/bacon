@@ -1,0 +1,34 @@
+#!/usr/bin/env bacon
+# 37-error-recovery.strip — Smart error recovery
+#
+# When you mistype a command, bacon suggests corrections using
+# Damerau-Levenshtein distance matching. It checks builtins,
+# aliases, functions, and everything in $PATH.
+
+# Simple typo — transposition
+echo "--- Typo: 'gti' instead of 'git' ---"
+gti --version 2>&1 || true
+
+# Missing letter
+echo ""
+echo "--- Typo: 'ech' instead of 'echo' ---"
+ech hello 2>&1 || true
+
+# Extra letter
+echo ""
+echo "--- Typo: 'catt' instead of 'cat' ---"
+catt /dev/null 2>&1 || true
+
+# Close match to a builtin
+echo ""
+echo "--- Typo: 'exporr' instead of 'export' ---"
+exporr FOO=bar 2>&1 || true
+
+# No close match — falls through to package suggestion
+echo ""
+echo "--- Unknown command (no close match) ---"
+xyzzy_nonexistent 2>&1 || true
+
+echo ""
+echo "Corrections are interactive in a live shell — you can"
+echo "press Y to run the suggestion, or 'a' to auto-alias it."
