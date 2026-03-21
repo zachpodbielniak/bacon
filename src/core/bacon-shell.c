@@ -2517,6 +2517,93 @@ skip_semicolons(const gchar *p)
 }
 
 /**
+ * find_keyword_skip_nested_if:
+ * @text: text to search within
+ * @keyword: keyword to find (e.g., "elif", "else")
+ * @boundary: do not search past this pointer (usually fi_kw)
+ *
+ * Like find_keyword() but skips over nested if...fi blocks so that
+ * an inner elif/else is not matched as belonging to the outer if.
+ */
+static const gchar *
+find_keyword_skip_nested_if(const gchar *text,
+                            const gchar *keyword,
+                            const gchar *boundary)
+{
+    const gchar *p;
+    gsize klen;
+    gint if_depth;
+
+    klen = strlen(keyword);
+    p = text;
+    if_depth = 0;
+
+    while (*p != '\0' && p < boundary) {
+        /* skip quoted strings */
+        if (*p == '\'') {
+            p++;
+            while (*p != '\0' && *p != '\'') p++;
+            if (*p == '\'') p++;
+            continue;
+        }
+        if (*p == '"') {
+            p++;
+            while (*p != '\0' && *p != '"') {
+                if (*p == '\\' && *(p + 1) != '\0') p++;
+                p++;
+            }
+            if (*p == '"') p++;
+            continue;
+        }
+
+        /* Track nested if...fi depth */
+        if (strncmp(p, "if", 2) == 0) {
+            gboolean at_start;
+            gboolean at_end;
+
+            at_start = (p == text || *(p - 1) == ' ' || *(p - 1) == '\t' ||
+                        *(p - 1) == ';' || *(p - 1) == '\n');
+            at_end = (*(p + 2) == ' ' || *(p + 2) == '\t' ||
+                      *(p + 2) == ';' || *(p + 2) == '\n');
+            if (at_start && at_end)
+                if_depth++;
+        }
+        if (strncmp(p, "fi", 2) == 0 && if_depth > 0) {
+            gboolean at_start;
+            gboolean at_end;
+
+            at_start = (p == text || *(p - 1) == ' ' || *(p - 1) == '\t' ||
+                        *(p - 1) == ';' || *(p - 1) == '\n');
+            at_end = (*(p + 2) == '\0' || *(p + 2) == ' ' ||
+                      *(p + 2) == '\t' || *(p + 2) == ';' ||
+                      *(p + 2) == '\n');
+            if (at_start && at_end) {
+                if_depth--;
+                p += 2;
+                continue;
+            }
+        }
+
+        /* Only match keyword at top level (no nesting) */
+        if (if_depth == 0 && strncmp(p, keyword, klen) == 0) {
+            gboolean at_start;
+            gboolean at_end;
+
+            at_start = (p == text || *(p - 1) == ' ' || *(p - 1) == '\t' ||
+                        *(p - 1) == ';' || *(p - 1) == '\n');
+            at_end = (*(p + klen) == '\0' || *(p + klen) == ' ' ||
+                      *(p + klen) == '\t' || *(p + klen) == ';' ||
+                      *(p + klen) == '\n');
+            if (at_start && at_end)
+                return p;
+        }
+        p++;
+    }
+
+    return NULL;
+}
+
+/**
  * try_if_command:
  *
  * Handles:  if COND; then BODY; [elif COND; then BODY;]... [else BODY;] fi
@@ -2569,8 +2656,10 @@ try_if_command(BaconShell  *self,
             gchar *body;
 
             body_start = skip_semicolons(then_kw + 4);
-            elif_kw = find_keyword(body_start, "elif");
-            else_kw = find_keyword(body_start, "else");
+            elif_kw = find_keyword_skip_nested_if(body_start, "elif",
+                                                   fi_kw);
+            else_kw = find_keyword_skip_nested_if(body_start, "else",
+                                                   fi_kw);
 
             body_end = fi_kw;
             if (elif_kw != NULL && elif_kw < body_end)
@@ -2590,8 +2679,10 @@ try_if_command(BaconShell  *self,
 
             after_then = skip_semicolons(then_kw + 4);
 
-            elif_kw = find_keyword(after_then, "elif");
-            else_kw = find_keyword(after_then, "else");
+            elif_kw = find_keyword_skip_nested_if(after_then, "elif",
+                                                   fi_kw);
+            else_kw = find_keyword_skip_nested_if(after_then, "else",
+                                                   fi_kw);
 
             /* Skip the body to find elif/else */
             if (elif_kw != NULL && elif_kw < fi_kw &&
@@ -2750,7 +2841,7 @@ try_for_command(BaconShell  *self,
     list_str = extract_between(in_kw + 2, do_kw);
     body = extract_between(skip_semicolons(do_kw + 2), done_kw);
 
-    words = g_strsplit(list_str, " ", -1);
+    words = g_strsplit_set(list_str, " \t\n", -1);
     *exit_code = 0;
 
     for (i = 0; words[i] != NULL; i++) {
@@ -4547,9 +4638,9 @@ bacon_shell_execute_line(BaconShell   *self,
 
     /* Parse */
     pipelines = bacon_parser_parse(priv->parser, var_expanded, &error);
-    g_free(var_expanded);
 
     if (pipelines == NULL) {
+        g_free(var_expanded);
         if (error != NULL) {
             g_warning("Parse error: %s", error->message);
             g_error_free(error);
@@ -4609,8 +4700,46 @@ bacon_shell_execute_line(BaconShell   *self,
                     func_body = g_hash_table_lookup(priv->shell_funcs,
                                                      cmd_name);
                     if (func_body != NULL && stages->len == 1) {
-                        /* Execute shell function body */
+                        /* Execute shell function body.
+                         * Save/restore positional params and $# so
+                         * nested function calls don't clobber them. */
                         guint ai;
+                        guint new_argc;
+                        GPtrArray *saved_params;
+                        const gchar *saved_argc_str;
+                        gchar *saved_argc;
+                        gchar argc_buf[16];
+
+                        new_argc = argv->len - 1;
+
+                        /* Save existing positional params */
+                        saved_params = g_ptr_array_new_with_free_func(
+                                           g_free);
+                        saved_argc_str = bacon_environment_get(
+                                             priv->env, "#");
+                        saved_argc = g_strdup(saved_argc_str);
+                        {
+                            guint old_count;
+
+                            old_count = saved_argc != NULL
+                                        ? (guint)strtoul(saved_argc,
+                                                          NULL, 10)
+                                        : 0;
+                            for (ai = 1; ai <= old_count; ai++) {
+                                gchar k[16];
+                                const gchar *v;
+
+                                g_snprintf(k, sizeof(k), "%u", ai);
+                                v = bacon_environment_get(priv->env, k);
+                                g_ptr_array_add(saved_params,
+                                                g_strdup(v));
+                            }
+                        }
+
+                        /* Set new positional params and $# */
+                        g_snprintf(argc_buf, sizeof(argc_buf), "%u",
+                                   new_argc);
+                        bacon_environment_set(priv->env, "#", argc_buf);
 
                         for (ai = 1; ai < argv->len; ai++) {
                             gchar key[16];
@@ -4619,6 +4748,7 @@ bacon_shell_execute_line(BaconShell   *self,
                             bacon_environment_set(priv->env, key,
                                 g_ptr_array_index(argv, ai));
                         }
+
                         last_exit = bacon_shell_execute_line(self,
                                                               func_body);
                         /* Handle return builtin */
@@ -4626,13 +4756,30 @@ bacon_shell_execute_line(BaconShell   *self,
                             last_exit = bacon_return_get_value();
                             bacon_return_clear();
                         }
-                        /* Clean up positional params */
+
+                        /* Restore positional params */
                         for (ai = 1; ai < argv->len; ai++) {
                             gchar key[16];
 
                             g_snprintf(key, sizeof(key), "%u", ai);
                             bacon_environment_unset(priv->env, key);
                         }
+                        if (saved_argc != NULL) {
+                            bacon_environment_set(priv->env, "#",
+                                                  saved_argc);
+                            for (ai = 0;
+                                 ai < saved_params->len; ai++) {
+                                gchar k[16];
+
+                                g_snprintf(k, sizeof(k), "%u", ai + 1);
+                                bacon_environment_set(priv->env, k,
+                                    g_ptr_array_index(saved_params, ai));
+                            }
+                        } else {
+                            bacon_environment_unset(priv->env, "#");
+                        }
+                        g_free(saved_argc);
+                        g_ptr_array_unref(saved_params);
                         goto pipeline_done;
                     }
                 }
@@ -4756,6 +4903,7 @@ pipeline_done:
     }
 
     g_ptr_array_unref(pipelines);
+    g_free(var_expanded);
 
     /* Reap any finished background jobs */
     bacon_job_manager_reap(priv->job_manager);
@@ -4919,15 +5067,63 @@ bacon_shell_run(BaconShell *self)
                                          g_get_user_name());
                         break;
                     case 'h':
+                        /* Short hostname (up to first dot) */
+                        {
+                            const gchar *hostname;
+                            const gchar *dot;
+
+                            hostname = g_get_host_name();
+                            dot = strchr(hostname, '.');
+                            if (dot != NULL)
+                                g_string_append_len(pbuf, hostname,
+                                    (gssize)(dot - hostname));
+                            else
+                                g_string_append(pbuf, hostname);
+                        }
+                        break;
+                    case 'H':
+                        /* Full hostname */
                         g_string_append(pbuf,
                                          g_get_host_name());
                         break;
                     case 'w':
                         {
                             gchar *cwd;
+                            const gchar *home;
 
                             cwd = g_get_current_dir();
-                            g_string_append(pbuf, cwd);
+                            home = g_get_home_dir();
+                            if (home != NULL &&
+                                g_str_has_prefix(cwd, home))
+                            {
+                                g_string_append_c(pbuf, '~');
+                                g_string_append(pbuf,
+                                    cwd + strlen(home));
+                            } else {
+                                g_string_append(pbuf, cwd);
+                            }
+                            g_free(cwd);
+                        }
+                        break;
+                    case 'W':
+                        /* Basename of CWD, or ~ if home */
+                        {
+                            gchar *cwd;
+                            const gchar *home;
+
+                            cwd = g_get_current_dir();
+                            home = g_get_home_dir();
+                            if (home != NULL &&
+                                g_strcmp0(cwd, home) == 0)
+                            {
+                                g_string_append_c(pbuf, '~');
+                            } else {
+                                gchar *base;
+
+                                base = g_path_get_basename(cwd);
+                                g_string_append(pbuf, base);
+                                g_free(base);
+                            }
                             g_free(cwd);
                         }
                         break;
@@ -4936,6 +5132,21 @@ bacon_shell_run(BaconShell *self)
                             g_string_append_c(pbuf, '#');
                         else
                             g_string_append_c(pbuf, '$');
+                        break;
+                    case 'n':
+                        g_string_append_c(pbuf, '\n');
+                        break;
+                    case 'e':
+                        /* Escape character (for ANSI colors) */
+                        g_string_append_c(pbuf, '\033');
+                        break;
+                    case '[':
+                        /* Begin non-printing sequence (readline) */
+                        g_string_append_c(pbuf, '\001');
+                        break;
+                    case ']':
+                        /* End non-printing sequence (readline) */
+                        g_string_append_c(pbuf, '\002');
                         break;
                     case '\\':
                         g_string_append_c(pbuf, '\\');

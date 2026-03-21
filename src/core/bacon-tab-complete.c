@@ -23,6 +23,24 @@
 
 static BaconShell *_complete_shell = NULL;
 
+/*
+ * Completion source tracking for space-append behavior.
+ * Set by bacon_tab_complete_generate(), read by readline_generator().
+ *
+ * NONE:  commands, variables, keywords — readline appends space
+ * FILES: file/directory completions — readline uses filename behavior
+ *        (appends / for dirs, suppresses trailing space)
+ * BASH:  bash programmable completion — suppress append, results
+ *        already include trailing spaces where appropriate
+ */
+typedef enum {
+    COMPLETE_SOURCE_NONE,
+    COMPLETE_SOURCE_FILES,
+    COMPLETE_SOURCE_BASH
+} CompleteSource;
+
+static CompleteSource _gen_source = COMPLETE_SOURCE_NONE;
+
 /* ---- Shell keyword lists ---- */
 
 static const gchar *bash_keywords[] = {
@@ -1062,6 +1080,7 @@ bacon_tab_complete_generate(const gchar *line,
     g_return_val_if_fail(BACON_IS_SHELL(shell), NULL);
 
     results = g_ptr_array_new_with_free_func(g_free);
+    _gen_source = COMPLETE_SOURCE_NONE;
 
     ctx = bacon_tab_complete_detect_context(line, cursor_pos, &word_start);
     prefix = g_strndup(line + word_start, cursor_pos - word_start);
@@ -1076,6 +1095,7 @@ bacon_tab_complete_generate(const gchar *line,
             prefix[0] == '.')
         {
             complete_files(results, prefix);
+            _gen_source = COMPLETE_SOURCE_FILES;
         }
         break;
 
@@ -1090,6 +1110,7 @@ bacon_tab_complete_generate(const gchar *line,
                 /* CDPATH for any prefix that isn't absolute or ~/ */
                 if (prefix[0] != '/' && prefix[0] != '~')
                     complete_cdpath(results, prefix, shell);
+                _gen_source = COMPLETE_SOURCE_FILES;
             } else {
                 /*
                  * Try bash's programmable completion first —
@@ -1100,14 +1121,18 @@ bacon_tab_complete_generate(const gchar *line,
                     complete_via_bash(results, line, cursor_pos,
                                      cmd_name, prefix);
 
-                /*
-                 * Fall back to file completion only when bash's
-                 * programmable completion didn't produce results.
-                 * Commands with registered completions handle
-                 * file arguments themselves (e.g. git add).
-                 */
-                if (results->len == 0)
+                if (results->len > 0) {
+                    _gen_source = COMPLETE_SOURCE_BASH;
+                } else {
+                    /*
+                     * Fall back to file completion only when bash's
+                     * programmable completion didn't produce results.
+                     * Commands with registered completions handle
+                     * file arguments themselves (e.g. git add).
+                     */
                     complete_files(results, prefix);
+                    _gen_source = COMPLETE_SOURCE_FILES;
+                }
             }
             g_free(cmd_name);
         }
@@ -1124,8 +1149,10 @@ bacon_tab_complete_generate(const gchar *line,
     case BACON_COMPLETE_C_FUNC:
         complete_c_funcs(results, prefix);
         /* Also complete files for #include etc. */
-        if (strchr(prefix, '/') != NULL || prefix[0] == '.')
+        if (strchr(prefix, '/') != NULL || prefix[0] == '.') {
             complete_files(results, prefix);
+            _gen_source = COMPLETE_SOURCE_FILES;
+        }
         break;
     }
 
@@ -1191,6 +1218,43 @@ readline_generator(const char *text,
                            rl_line_buffer,
                            (guint)rl_point,
                            _complete_shell);
+
+        /*
+         * Set space-append behavior based on completion source.
+         * These are checked by readline AFTER rl_completion_matches
+         * returns, so setting them here (inside the generator's
+         * first call) is fine.
+         */
+        switch (_gen_source) {
+        case COMPLETE_SOURCE_FILES:
+            /*
+             * File completions: tell readline these are filenames
+             * so it appends / for directories.  Suppress the
+             * automatic space so paths can be continued.
+             */
+            rl_filename_completion_desired = 1;
+            rl_completion_suppress_append = 1;
+            break;
+
+        case COMPLETE_SOURCE_BASH:
+            /*
+             * Bash programmable completion: results already
+             * include trailing spaces where appropriate.
+             * Suppress readline's own space to avoid doubling.
+             */
+            rl_filename_completion_desired = 0;
+            rl_completion_suppress_append = 1;
+            break;
+
+        case COMPLETE_SOURCE_NONE:
+            /*
+             * Commands, variables, keywords: readline appends
+             * a space after the completed word.
+             */
+            rl_filename_completion_desired = 0;
+            rl_completion_suppress_append = 0;
+            break;
+        }
     }
 
     if (_gen_results == NULL ||
@@ -1217,11 +1281,6 @@ readline_completion(const char *text,
 
     /* Suppress default filename completion when our generator returns NULL */
     rl_attempted_completion_over = 1;
-
-    /* Don't let readline append a space after completions — it breaks
-     * path continuation (e.g. tabbing through ~/.config/nvim/).
-     * Users add their own space when done. */
-    rl_completion_suppress_append = 1;
 
     return rl_completion_matches(text, readline_generator);
 }
