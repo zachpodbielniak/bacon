@@ -530,15 +530,13 @@ handle_to_table(GPtrArray *argv, gint *exit_code)
 }
 
 /*
- * handle_ls_structured:
+ * produce_ls_structured:
  *
- * ls --structured — run ls and produce structured output.
- * Removes --structured from args, runs /usr/bin/ls -la --time-style=long-iso,
- * parses the output into columns: permissions, links, owner, group, size,
- * date, name.
+ * Run ls and return structured data.  Returns NULL on error
+ * (prints diagnostics to stderr and sets *exit_code).
  */
-static gboolean
-handle_ls_structured(GPtrArray *argv, gint *exit_code)
+static BaconStructuredData *
+produce_ls_structured(GPtrArray *argv, gint *exit_code)
 {
 	GPtrArray *ls_argv;
 	gchar **child_argv;
@@ -550,8 +548,6 @@ handle_ls_structured(GPtrArray *argv, gint *exit_code)
 	gchar **line_iter;
 	GVariantBuilder rows_builder;
 	GVariant *rows;
-	BaconStructuredData *sd;
-	gchar *output;
 	guint i;
 	gboolean has_long_flag = FALSE;
 
@@ -582,7 +578,7 @@ handle_ls_structured(GPtrArray *argv, gint *exit_code)
 			        "  ls --structured | to-json --pretty\n");
 			g_ptr_array_free(ls_argv, TRUE);
 			*exit_code = 0;
-			return TRUE;
+			return NULL;
 		}
 		g_ptr_array_add(ls_argv, (gpointer)arg);
 
@@ -612,7 +608,7 @@ handle_ls_structured(GPtrArray *argv, gint *exit_code)
 		g_free(child_out);
 		g_free(child_err);
 		*exit_code = 1;
-		return TRUE;
+		return NULL;
 	}
 
 	g_ptr_array_free(ls_argv, TRUE);
@@ -623,7 +619,7 @@ handle_ls_structured(GPtrArray *argv, gint *exit_code)
 		g_printerr("ls --structured: ls exited with error\n");
 		g_free(child_out);
 		*exit_code = 1;
-		return TRUE;
+		return NULL;
 	}
 
 	/*
@@ -757,7 +753,27 @@ handle_ls_structured(GPtrArray *argv, gint *exit_code)
 	g_strfreev(lines);
 
 	rows = g_variant_builder_end(&rows_builder);
-	sd = bacon_structured_data_new(rows);
+	*exit_code = 0;
+	return bacon_structured_data_new(rows);
+}
+
+/*
+ * handle_ls_structured:
+ *
+ * ls --structured — run ls and produce structured output.
+ * Removes --structured from args, runs /usr/bin/ls -la --time-style=long-iso,
+ * parses the output into columns: permissions, links, owner, group, size,
+ * date, name.
+ */
+static gboolean
+handle_ls_structured(GPtrArray *argv, gint *exit_code)
+{
+	BaconStructuredData *sd;
+	gchar *output;
+
+	sd = produce_ls_structured(argv, exit_code);
+	if (sd == NULL)
+		return TRUE;
 
 	output = bacon_structured_data_to_json(sd, FALSE);
 	bacon_structured_data_free(sd);
@@ -767,6 +783,235 @@ handle_ls_structured(GPtrArray *argv, gint *exit_code)
 
 	*exit_code = 0;
 	return TRUE;
+}
+
+/*
+ * apply_stage_to_data:
+ *
+ * Apply a structured pipeline stage (where, select, sort-by, to-json,
+ * to-table) to existing BaconStructuredData.  Returns a new
+ * BaconStructuredData (caller owns) for chaining stages, or NULL if
+ * this was a terminal stage (to-json, to-table) that already printed
+ * output.  Sets *exit_code on error.  Sets *handled to FALSE if the
+ * command is not a known structured stage.
+ */
+static BaconStructuredData *
+apply_stage_to_data(BaconStructuredData *sd,
+                    GPtrArray           *argv,
+                    gint                *exit_code,
+                    gboolean            *handled,
+                    gboolean            *terminal)
+{
+	const gchar *cmd;
+	BaconStructuredData *result;
+
+	*handled = TRUE;
+	*terminal = FALSE;
+
+	if (argv == NULL || argv->len == 0)
+	{
+		*handled = FALSE;
+		return NULL;
+	}
+
+	cmd = g_ptr_array_index(argv, 0);
+	if (cmd == NULL)
+	{
+		*handled = FALSE;
+		return NULL;
+	}
+
+	/* where COLUMN OP VALUE — filter rows */
+	if (strcmp(cmd, "where") == 0)
+	{
+		const gchar *column;
+		const gchar *op;
+		const gchar *value;
+
+		if (argv->len < 4)
+		{
+			g_printerr("where: expected COLUMN OP VALUE\n");
+			*exit_code = 1;
+			return NULL;
+		}
+
+		column = g_ptr_array_index(argv, 1);
+		op     = g_ptr_array_index(argv, 2);
+		value  = g_ptr_array_index(argv, 3);
+
+		result = bacon_structured_data_filter(sd, column, op, value);
+		*exit_code = 0;
+		return result;
+	}
+
+	/* select COLUMN [COLUMN...] — project columns */
+	if (strcmp(cmd, "select") == 0)
+	{
+		GPtrArray *col_list;
+		const gchar **columns;
+		guint i;
+
+		if (argv->len < 2)
+		{
+			g_printerr("select: expected at least one column name\n");
+			*exit_code = 1;
+			return NULL;
+		}
+
+		col_list = g_ptr_array_new();
+		for (i = 1; i < argv->len; i++)
+			g_ptr_array_add(col_list, g_ptr_array_index(argv, i));
+		g_ptr_array_add(col_list, NULL);
+
+		columns = (const gchar **)col_list->pdata;
+		result = bacon_structured_data_select(sd, columns);
+		g_ptr_array_free(col_list, TRUE);
+
+		*exit_code = 0;
+		return result;
+	}
+
+	/* sort-by COLUMN [--desc] — sort rows */
+	if (strcmp(cmd, "sort-by") == 0)
+	{
+		const gchar *column = NULL;
+		gboolean descending = FALSE;
+		guint i;
+
+		for (i = 1; i < argv->len; i++)
+		{
+			const gchar *arg = g_ptr_array_index(argv, i);
+			if (arg == NULL)
+				continue;
+			if (strcmp(arg, "--desc") == 0)
+				descending = TRUE;
+			else if (column == NULL)
+				column = arg;
+		}
+
+		if (column == NULL)
+		{
+			g_printerr("sort-by: expected a column name\n");
+			*exit_code = 1;
+			return NULL;
+		}
+
+		result = bacon_structured_data_sort(sd, column, descending);
+		*exit_code = 0;
+		return result;
+	}
+
+	/* to-json [--pretty] — terminal: print JSON */
+	if (strcmp(cmd, "to-json") == 0)
+	{
+		gboolean pretty = FALSE;
+		gchar *output;
+		guint i;
+
+		for (i = 1; i < argv->len; i++)
+		{
+			const gchar *arg = g_ptr_array_index(argv, i);
+			if (arg != NULL && strcmp(arg, "--pretty") == 0)
+				pretty = TRUE;
+		}
+
+		output = bacon_structured_data_to_json(sd, pretty);
+		g_print("%s\n", output);
+		g_free(output);
+
+		*exit_code = 0;
+		*terminal = TRUE;
+		return NULL;
+	}
+
+	/* to-table [--no-header] — terminal: print table */
+	if (strcmp(cmd, "to-table") == 0)
+	{
+		gboolean show_header = TRUE;
+		gchar *output;
+		guint i;
+
+		for (i = 1; i < argv->len; i++)
+		{
+			const gchar *arg = g_ptr_array_index(argv, i);
+			if (arg != NULL && strcmp(arg, "--no-header") == 0)
+				show_header = FALSE;
+		}
+
+		output = bacon_structured_data_to_table(sd, show_header);
+		g_print("%s", output);
+		g_free(output);
+
+		*exit_code = 0;
+		*terminal = TRUE;
+		return NULL;
+	}
+
+	/* from-json — terminal: re-parse (identity in pipeline) */
+	if (strcmp(cmd, "from-json") == 0)
+	{
+		/* in a pipeline, from-json on structured data is a no-op */
+		*exit_code = 0;
+		return bacon_structured_data_copy(sd);
+	}
+
+	/* unknown command — not a structured stage */
+	*handled = FALSE;
+	return NULL;
+}
+
+/*
+ * is_structured_command:
+ *
+ * Returns TRUE if the stage's command is a known structured pipeline
+ * command (where, select, sort-by, to-json, to-table, from-json).
+ */
+static gboolean
+is_structured_command(GPtrArray *argv)
+{
+	const gchar *cmd;
+
+	if (argv == NULL || argv->len == 0)
+		return FALSE;
+
+	cmd = g_ptr_array_index(argv, 0);
+	if (cmd == NULL)
+		return FALSE;
+
+	return (strcmp(cmd, "where") == 0 ||
+	        strcmp(cmd, "select") == 0 ||
+	        strcmp(cmd, "sort-by") == 0 ||
+	        strcmp(cmd, "to-json") == 0 ||
+	        strcmp(cmd, "to-table") == 0 ||
+	        strcmp(cmd, "from-json") == 0);
+}
+
+/*
+ * is_ls_structured:
+ *
+ * Returns TRUE if argv represents an "ls --structured" invocation.
+ */
+static gboolean
+is_ls_structured(GPtrArray *argv)
+{
+	const gchar *cmd;
+	guint i;
+
+	if (argv == NULL || argv->len == 0)
+		return FALSE;
+
+	cmd = g_ptr_array_index(argv, 0);
+	if (cmd == NULL || strcmp(cmd, "ls") != 0)
+		return FALSE;
+
+	for (i = 1; i < argv->len; i++)
+	{
+		const gchar *arg = g_ptr_array_index(argv, i);
+		if (arg != NULL && strcmp(arg, "--structured") == 0)
+			return TRUE;
+	}
+
+	return FALSE;
 }
 
 /* ── BaconModule virtual methods ────────────────────────────────────── */
@@ -826,6 +1071,93 @@ bacon_structured_pipeline_module_intercept_command(BaconCommandInterceptor *self
 	cmd = g_ptr_array_index(argv, 0);
 	if (cmd == NULL)
 		return FALSE;
+
+	/*
+	 * Multi-stage structured pipeline:
+	 *   ls --structured | where ... | sort-by ... | to-table
+	 *
+	 * If the first stage is a structured producer and ALL
+	 * subsequent stages are known structured commands, process
+	 * the entire pipeline in-memory.
+	 */
+	if (stages->len > 1 && is_ls_structured(argv))
+	{
+		guint i;
+		gboolean all_structured = TRUE;
+
+		/* verify all downstream stages are structured commands */
+		for (i = 1; i < stages->len; i++)
+		{
+			BaconPipelineStage *st;
+			GPtrArray *st_argv;
+
+			st = g_ptr_array_index(stages, i);
+			st_argv = bacon_pipeline_stage_get_argv(st);
+
+			if (!is_structured_command(st_argv))
+			{
+				all_structured = FALSE;
+				break;
+			}
+		}
+
+		if (all_structured)
+		{
+			BaconStructuredData *sd;
+
+			sd = produce_ls_structured(argv, exit_code);
+			if (sd == NULL)
+				return TRUE;
+
+			/* chain through each subsequent stage */
+			for (i = 1; i < stages->len; i++)
+			{
+				BaconPipelineStage *st;
+				GPtrArray *st_argv;
+				BaconStructuredData *next;
+				gboolean handled;
+				gboolean terminal;
+
+				st = g_ptr_array_index(stages, i);
+				st_argv = bacon_pipeline_stage_get_argv(st);
+
+				next = apply_stage_to_data(sd, st_argv,
+				                           exit_code,
+				                           &handled,
+				                           &terminal);
+				bacon_structured_data_free(sd);
+
+				if (terminal)
+					return TRUE;
+
+				if (!handled || next == NULL)
+				{
+					*exit_code = 1;
+					return TRUE;
+				}
+
+				sd = next;
+			}
+
+			/*
+			 * If we reach here, the last stage was not
+			 * terminal — output JSON by default.
+			 */
+			{
+				gchar *output;
+
+				output = bacon_structured_data_to_json(sd, FALSE);
+				bacon_structured_data_free(sd);
+				g_print("%s\n", output);
+				g_free(output);
+			}
+
+			*exit_code = 0;
+			return TRUE;
+		}
+	}
+
+	/* single-stage commands */
 
 	/* ls --structured: check if argv[0] is "ls" and any arg is "--structured" */
 	if (strcmp(cmd, "ls") == 0)
