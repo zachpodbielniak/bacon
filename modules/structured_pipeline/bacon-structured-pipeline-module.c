@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <boxed/bacon-redirection.h>
 
 /* ── private instance data ─────────────────────────────────────────── */
 
@@ -144,6 +145,13 @@ has_help_flag(GPtrArray *argv)
 	return FALSE;
 }
 
+/* ── forward declarations for helpers defined after handlers ────────── */
+
+static gchar *   expand_size_suffix(const gchar *value);
+static gboolean  parse_where_args(GPtrArray *argv, GPtrArray *redirections,
+                                  gchar **out_column, gchar **out_op,
+                                  gchar **out_value);
+
 /* ── command handlers ──────────────────────────────────────────────── */
 
 /*
@@ -153,14 +161,14 @@ has_help_flag(GPtrArray *argv)
  * Operators: ==, !=, >, <, >=, <=, =~ (regex)
  */
 static gboolean
-handle_where(GPtrArray *argv, gint *exit_code)
+handle_where(GPtrArray *argv, GPtrArray *redirections, gint *exit_code)
 {
 	BaconStructuredData *sd;
 	BaconStructuredData *result;
 	gchar *output;
-	const gchar *column;
-	const gchar *op;
-	const gchar *value;
+	gchar *column;
+	gchar *op;
+	gchar *value;
 
 	if (has_help_flag(argv))
 	{
@@ -168,6 +176,7 @@ handle_where(GPtrArray *argv, gint *exit_code)
 		        "\n"
 		        "Usage:\n"
 		        "  ... | where COLUMN OP VALUE\n"
+		        "  ... | where { .COLUMN OP VALUE }\n"
 		        "\n"
 		        "Operators:\n"
 		        "  ==    equal\n"
@@ -178,35 +187,42 @@ handle_where(GPtrArray *argv, gint *exit_code)
 		        "  <=    less than or equal\n"
 		        "  =~    regex match\n"
 		        "\n"
+		        "Size suffixes: K, M, G, T (e.g. 1M = 1048576)\n"
+		        "\n"
 		        "Examples:\n"
 		        "  ls --structured | where size > 1024\n"
+		        "  ls --structured | where { .size > 1M }\n"
 		        "  from-json < data.json | where name =~ \"^test\"\n");
 		*exit_code = 0;
 		return TRUE;
 	}
 
-	if (argv->len < 4)
+	if (!parse_where_args(argv, redirections, &column, &op, &value))
 	{
 		g_printerr("where: expected COLUMN OP VALUE\n"
 		           "Usage: ... | where COLUMN OP VALUE\n"
+		           "       ... | where { .COLUMN OP VALUE }\n"
 		           "Try 'where --help' for more information.\n");
 		*exit_code = 1;
 		return TRUE;
 	}
 
-	column = g_ptr_array_index(argv, 1);
-	op     = g_ptr_array_index(argv, 2);
-	value  = g_ptr_array_index(argv, 3);
-
 	sd = read_stdin_as_structured_data();
 	if (sd == NULL)
 	{
+		g_free(column);
+		g_free(op);
+		g_free(value);
 		*exit_code = 1;
 		return TRUE;
 	}
 
 	result = bacon_structured_data_filter(sd, column, op, value);
 	bacon_structured_data_free(sd);
+
+	g_free(column);
+	g_free(op);
+	g_free(value);
 
 	output = bacon_structured_data_to_json(result, FALSE);
 	bacon_structured_data_free(result);
@@ -532,6 +548,47 @@ handle_to_table(GPtrArray *argv, gint *exit_code)
 }
 
 /*
+ * handle_builtins:
+ *
+ * builtins — list all structured pipeline builtin commands,
+ * their descriptions, and I/O types.
+ */
+static gboolean
+handle_builtins(GPtrArray *argv, gint *exit_code)
+{
+	(void)argv;
+
+	g_print(
+	    "Structured Pipeline Builtins\n"
+	    "\n"
+	    "  %-20s %-44s %s\n"
+	    "  %-20s %-44s %s\n"
+	    "  %-20s %-44s %s\n"
+	    "  %-20s %-44s %s\n"
+	    "  %-20s %-44s %s\n"
+	    "  %-20s %-44s %s\n"
+	    "  %-20s %-44s %s\n"
+	    "  %-20s %-44s %s\n"
+	    "  %-20s %-44s %s\n"
+	    "\n"
+	    "Output types:\n"
+	    "  GVariant    Structured data (aa{sv}), pipeable to other builtins\n"
+	    "  text        Plain text output\n",
+	    "COMMAND", "DESCRIPTION", "OUTPUT",
+	    "ls --structured",    "Enumerate directory as structured data",     "GVariant",
+	    "where",              "Filter rows by column predicate",            "GVariant",
+	    "select",             "Project (pick) columns",                     "GVariant",
+	    "sort-by / sort",     "Sort rows by column [--desc]",              "GVariant",
+	    "from-json",          "Parse JSON from stdin into structured data", "GVariant",
+	    "to-json",            "Serialize structured data as JSON text",     "text",
+	    "to-table",           "Render structured data as ASCII table",      "text",
+	    "builtins",           "List structured pipeline builtins",          "text");
+
+	*exit_code = 0;
+	return TRUE;
+}
+
+/*
  * mode_to_string:
  *
  * Converts a POSIX file mode to an ls-style permission string
@@ -571,6 +628,178 @@ mode_to_string(guint32 mode)
 	buf[10] = '\0';
 
 	return g_strdup(buf);
+}
+
+/*
+ * expand_size_suffix:
+ *
+ * Expands human-readable size suffixes to byte values.
+ * Supports K (1024), M (1048576), G (1073741824), T (1099511627776).
+ * Returns a newly allocated string with the expanded value,
+ * or a copy of the original if no suffix is found.
+ */
+static gchar *
+expand_size_suffix(const gchar *value)
+{
+	gsize len;
+	gchar suffix;
+	gchar *num_part;
+	gchar *end;
+	gdouble num;
+	gint64 multiplier;
+
+	if (value == NULL)
+		return NULL;
+
+	len = strlen(value);
+	if (len < 2)
+		return g_strdup(value);
+
+	suffix = value[len - 1];
+
+	switch (suffix)
+	{
+	case 'K': case 'k': multiplier = 1024;            break;
+	case 'M': case 'm': multiplier = 1048576;         break;
+	case 'G': case 'g': multiplier = 1073741824;      break;
+	case 'T': case 't': multiplier = 1099511627776LL; break;
+	default:
+		return g_strdup(value);
+	}
+
+	num_part = g_strndup(value, len - 1);
+	num = g_ascii_strtod(num_part, &end);
+
+	if (end == num_part || *end != '\0')
+	{
+		g_free(num_part);
+		return g_strdup(value);
+	}
+
+	g_free(num_part);
+	return g_strdup_printf("%" G_GINT64_FORMAT, (gint64)(num * multiplier));
+}
+
+/*
+ * parse_where_args:
+ *
+ * Extracts column, operator, and value from a 'where' command,
+ * supporting both flat syntax (where col op val) and brace syntax
+ * (where { .col op val }).
+ *
+ * In brace syntax, the shell parser consumes > and < as redirections,
+ * so operators must be reconstructed from the BaconRedirection array.
+ *
+ * Parser behavior for brace syntax:
+ *   where { .size > 1M }  -> argv["{",".size","}"]  redir OUTPUT->"1M"
+ *   where { .size >= 1M } -> argv["{",".size","1M","}"] redir OUTPUT->"="
+ *   where { .size < 1M }  -> argv["{",".size","}"]  redir INPUT->"1M"
+ *   where { .size <= 1M } -> argv["{",".size","1M","}"] redir INPUT->"="
+ *   where { .name == x }  -> argv["{",".name","==","x","}"] no redir
+ *   where { .name != x }  -> argv["{",".name","!=","x","}"] no redir
+ *
+ * Returns TRUE on success, FALSE if args are invalid.
+ * All output strings are owned by the caller and must be freed.
+ */
+static gboolean
+parse_where_args(GPtrArray  *argv,
+                 GPtrArray  *redirections,
+                 gchar     **out_column,
+                 gchar     **out_op,
+                 gchar     **out_value)
+{
+	const gchar *col_raw;
+
+	*out_column = NULL;
+	*out_op = NULL;
+	*out_value = NULL;
+
+	if (argv == NULL || argv->len < 4)
+		return FALSE;
+
+	/* check for brace syntax: where { ... } */
+	if (strcmp((const gchar *)g_ptr_array_index(argv, 1), "{") == 0)
+	{
+		/* extract column, strip leading '.' */
+		col_raw = g_ptr_array_index(argv, 2);
+		if (col_raw[0] == '.')
+			*out_column = g_strdup(col_raw + 1);
+		else
+			*out_column = g_strdup(col_raw);
+
+		/* check redirections for > and < operators */
+		if (redirections != NULL && redirections->len > 0)
+		{
+			guint i;
+
+			for (i = 0; i < redirections->len; i++)
+			{
+				BaconRedirection *redir;
+				BaconRedirectionMode mode;
+				const gchar *target;
+
+				redir = g_ptr_array_index(redirections, i);
+				mode = bacon_redirection_get_mode(redir);
+				target = bacon_redirection_get_target(redir);
+
+				if (mode == BACON_REDIR_OUTPUT)
+				{
+					if (strcmp(target, "=") == 0)
+					{
+						/* >= : "=" is redir target, value is argv[3] */
+						*out_op = g_strdup(">=");
+						if (argv->len >= 5)
+							*out_value = expand_size_suffix(
+							    g_ptr_array_index(argv, 3));
+					}
+					else
+					{
+						/* > : value is the redir target */
+						*out_op = g_strdup(">");
+						*out_value = expand_size_suffix(target);
+					}
+					return (*out_value != NULL);
+				}
+				else if (mode == BACON_REDIR_INPUT)
+				{
+					if (strcmp(target, "=") == 0)
+					{
+						/* <= : "=" is redir target, value is argv[3] */
+						*out_op = g_strdup("<=");
+						if (argv->len >= 5)
+							*out_value = expand_size_suffix(
+							    g_ptr_array_index(argv, 3));
+					}
+					else
+					{
+						/* < : value is the redir target */
+						*out_op = g_strdup("<");
+						*out_value = expand_size_suffix(target);
+					}
+					return (*out_value != NULL);
+				}
+			}
+		}
+
+		/* no redirections — op and value in argv: where { .col op val } */
+		if (argv->len >= 6)
+		{
+			*out_op = g_strdup(g_ptr_array_index(argv, 3));
+			*out_value = expand_size_suffix(g_ptr_array_index(argv, 4));
+			return TRUE;
+		}
+
+		/* not enough args for brace syntax */
+		g_free(*out_column);
+		*out_column = NULL;
+		return FALSE;
+	}
+
+	/* flat syntax: where col op val */
+	*out_column = g_strdup(g_ptr_array_index(argv, 1));
+	*out_op = g_strdup(g_ptr_array_index(argv, 2));
+	*out_value = expand_size_suffix(g_ptr_array_index(argv, 3));
+	return TRUE;
 }
 
 /*
@@ -801,6 +1030,7 @@ handle_ls_structured(GPtrArray *argv, gint *exit_code)
 static BaconStructuredData *
 apply_stage_to_data(BaconStructuredData *sd,
                     GPtrArray           *argv,
+                    GPtrArray           *redirections,
                     gint                *exit_code,
                     gboolean            *handled,
                     gboolean            *terminal)
@@ -827,22 +1057,21 @@ apply_stage_to_data(BaconStructuredData *sd,
 	/* where COLUMN OP VALUE — filter rows */
 	if (strcmp(cmd, "where") == 0)
 	{
-		const gchar *column;
-		const gchar *op;
-		const gchar *value;
+		gchar *column;
+		gchar *op;
+		gchar *value;
 
-		if (argv->len < 4)
+		if (!parse_where_args(argv, redirections, &column, &op, &value))
 		{
 			g_printerr("where: expected COLUMN OP VALUE\n");
 			*exit_code = 1;
 			return NULL;
 		}
 
-		column = g_ptr_array_index(argv, 1);
-		op     = g_ptr_array_index(argv, 2);
-		value  = g_ptr_array_index(argv, 3);
-
 		result = bacon_structured_data_filter(sd, column, op, value);
+		g_free(column);
+		g_free(op);
+		g_free(value);
 		*exit_code = 0;
 		return result;
 	}
@@ -874,8 +1103,8 @@ apply_stage_to_data(BaconStructuredData *sd,
 		return result;
 	}
 
-	/* sort-by COLUMN [--desc] — sort rows */
-	if (strcmp(cmd, "sort-by") == 0)
+	/* sort-by / sort COLUMN [--desc] — sort rows */
+	if (strcmp(cmd, "sort-by") == 0 || strcmp(cmd, "sort") == 0)
 	{
 		const gchar *column = NULL;
 		gboolean descending = FALSE;
@@ -984,6 +1213,7 @@ is_structured_command(GPtrArray *argv)
 	return (strcmp(cmd, "where") == 0 ||
 	        strcmp(cmd, "select") == 0 ||
 	        strcmp(cmd, "sort-by") == 0 ||
+	        strcmp(cmd, "sort") == 0 ||
 	        strcmp(cmd, "to-json") == 0 ||
 	        strcmp(cmd, "to-table") == 0 ||
 	        strcmp(cmd, "from-json") == 0);
@@ -1125,6 +1355,7 @@ bacon_structured_pipeline_module_intercept_command(BaconCommandInterceptor *self
 				st_argv = bacon_pipeline_stage_get_argv(st);
 
 				next = apply_stage_to_data(sd, st_argv,
+				                           bacon_pipeline_stage_get_redirections(st),
 				                           exit_code,
 				                           &handled,
 				                           &terminal);
@@ -1178,12 +1409,14 @@ bacon_structured_pipeline_module_intercept_command(BaconCommandInterceptor *self
 	}
 
 	if (strcmp(cmd, "where") == 0)
-		return handle_where(argv, exit_code);
+		return handle_where(argv,
+		                    bacon_pipeline_stage_get_redirections(stage),
+		                    exit_code);
 
 	if (strcmp(cmd, "select") == 0)
 		return handle_select(argv, exit_code);
 
-	if (strcmp(cmd, "sort-by") == 0)
+	if (strcmp(cmd, "sort-by") == 0 || strcmp(cmd, "sort") == 0)
 		return handle_sort_by(argv, exit_code);
 
 	if (strcmp(cmd, "from-json") == 0)
@@ -1194,6 +1427,9 @@ bacon_structured_pipeline_module_intercept_command(BaconCommandInterceptor *self
 
 	if (strcmp(cmd, "to-table") == 0)
 		return handle_to_table(argv, exit_code);
+
+	if (strcmp(cmd, "builtins") == 0)
+		return handle_builtins(argv, exit_code);
 
 	return FALSE;
 }
@@ -1210,8 +1446,9 @@ bacon_structured_pipeline_module_command_interceptor_init(BaconCommandIntercepto
  * Known command names provided by this module.
  */
 static const gchar *structured_commands[] = {
-	"where", "select", "sort-by",
+	"where", "select", "sort-by", "sort",
 	"from-json", "to-json", "to-table",
+	"builtins",
 	NULL
 };
 
@@ -1313,7 +1550,8 @@ bacon_structured_pipeline_module_complete(BaconCompletionProvider *provider,
 	/*
 	 * After "sort-by " or "sort-by COLUMN ", complete --desc.
 	 */
-	if (g_str_has_prefix(trimmed, "sort-by "))
+	if (g_str_has_prefix(trimmed, "sort-by ") ||
+	    g_str_has_prefix(trimmed, "sort "))
 	{
 		gchar **tokens;
 		guint n_tokens;
@@ -1326,7 +1564,7 @@ bacon_structured_pipeline_module_complete(BaconCompletionProvider *provider,
 				n_tokens++;
 		}
 
-		/* "sort-by COLUMN " -> offer --desc */
+		/* "sort-by COLUMN " or "sort COLUMN " -> offer --desc */
 		if (n_tokens >= 2)
 		{
 			const gchar *last_tok = "";
