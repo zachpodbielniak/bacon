@@ -530,12 +530,14 @@ bacon_pipeline_execute(BaconPipeline  *self,
 
                 /* Wire up pipe input from previous stage */
                 if (i > 0) {
-                    dup2(pipes[i - 1][0], STDIN_FILENO);
+                    if (dup2(pipes[i - 1][0], STDIN_FILENO) == -1)
+                        _exit(126);
                 }
 
                 /* Wire up pipe output to next stage */
                 if (i < n_stages - 1) {
-                    dup2(pipes[i][1], STDOUT_FILENO);
+                    if (dup2(pipes[i][1], STDOUT_FILENO) == -1)
+                        _exit(126);
                 }
 
                 /* Close all pipe fds */

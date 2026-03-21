@@ -263,24 +263,43 @@ eval_primary(TestCtx *ctx)
 	return (tok[0] != '\0');
 }
 
+/*
+ * Recursive descent: -a binds tighter than -o (bash precedence).
+ *   eval_expr  →  eval_or
+ *   eval_or    →  eval_and ( "-o" eval_and )*
+ *   eval_and   →  eval_primary ( "-a" eval_primary )*
+ */
 static gboolean
-eval_expr(TestCtx *ctx)
+eval_and(TestCtx *ctx)
 {
 	gboolean result;
 
 	result = eval_primary(ctx);
 
-	/* Handle -a (and) and -o (or) */
-	while (peek(ctx) != NULL) {
-		if (g_strcmp0(peek(ctx), "-a") == 0) {
-			advance(ctx);
-			result = eval_primary(ctx) && result;
-		} else if (g_strcmp0(peek(ctx), "-o") == 0) {
-			advance(ctx);
-			result = eval_primary(ctx) || result;
-		} else {
-			break;
-		}
+	while (peek(ctx) != NULL && g_strcmp0(peek(ctx), "-a") == 0) {
+		gboolean rhs;
+
+		advance(ctx);
+		rhs = eval_primary(ctx);
+		result = result && rhs;
+	}
+
+	return result;
+}
+
+static gboolean
+eval_expr(TestCtx *ctx)
+{
+	gboolean result;
+
+	result = eval_and(ctx);
+
+	while (peek(ctx) != NULL && g_strcmp0(peek(ctx), "-o") == 0) {
+		gboolean rhs;
+
+		advance(ctx);
+		rhs = eval_and(ctx);
+		result = result || rhs;
 	}
 
 	return result;
