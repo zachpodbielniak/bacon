@@ -2333,10 +2333,16 @@ looks_like_c(const gchar *text)
                 while (*q == ' ' || *q == '\t')
                     q++;
 
-                /* ident++ or ident-- */
+                /* ident++ or ident-- (but NOT ident --flag) */
                 if ((*q == '+' && q[1] == '+') ||
                     (*q == '-' && q[1] == '-'))
-                    return TRUE;
+                {
+                    const gchar *after = q + 2;
+                    if (*after == '\0' || *after == ';' ||
+                        *after == ' ' || *after == '\t' ||
+                        *after == ')' || *after == ',')
+                        return TRUE;
+                }
 
                 /* ident = expr  (space before =, not ==) */
                 if (*q == '=' && q[1] != '=')
