@@ -1308,17 +1308,22 @@ bacon_structured_pipeline_module_intercept_command(BaconCommandInterceptor *self
 	/*
 	 * Multi-stage structured pipeline:
 	 *   ls --structured | where ... | sort-by ... | to-table
+	 *   ls --structured | to-json --pretty | grep permi
 	 *
-	 * If the first stage is a structured producer and ALL
-	 * subsequent stages are known structured commands, process
-	 * the entire pipeline in-memory.
+	 * If the first stage is a structured producer, find the longest
+	 * prefix of structured commands and process them in-memory.
+	 * Any remaining non-structured stages get the text output
+	 * piped through them via popen.
 	 */
 	if (stages->len > 1 && is_ls_structured(argv))
 	{
 		guint i;
-		gboolean all_structured = TRUE;
+		guint structured_end;  /* index past last structured stage */
+		BaconStructuredData *sd;
+		gchar *text_output = NULL;
 
-		/* verify all downstream stages are structured commands */
+		/* find the end of the structured prefix */
+		structured_end = 1;
 		for (i = 1; i < stages->len; i++)
 		{
 			BaconPipelineStage *st;
@@ -1328,38 +1333,92 @@ bacon_structured_pipeline_module_intercept_command(BaconCommandInterceptor *self
 			st_argv = bacon_pipeline_stage_get_argv(st);
 
 			if (!is_structured_command(st_argv))
-			{
-				all_structured = FALSE;
 				break;
-			}
+
+			structured_end = i + 1;
 		}
 
-		if (all_structured)
+		/* process the structured prefix in-memory */
+		sd = produce_ls_structured(argv, exit_code);
+		if (sd == NULL)
+			return TRUE;
+
+		for (i = 1; i < structured_end; i++)
 		{
-			BaconStructuredData *sd;
+			BaconPipelineStage *st;
+			GPtrArray *st_argv;
+			const gchar *st_cmd;
 
-			sd = produce_ls_structured(argv, exit_code);
-			if (sd == NULL)
-				return TRUE;
+			st = g_ptr_array_index(stages, i);
+			st_argv = bacon_pipeline_stage_get_argv(st);
+			st_cmd = g_ptr_array_index(st_argv, 0);
 
-			/* chain through each subsequent stage */
-			for (i = 1; i < stages->len; i++)
+			/*
+			 * If this is a terminal stage (to-json, to-table)
+			 * and there are non-structured stages after it,
+			 * capture the text output as a string instead of
+			 * printing it — so we can pipe it through the
+			 * remaining stages.
+			 */
+			if (structured_end < stages->len &&
+			    (strcmp(st_cmd, "to-json") == 0 ||
+			     strcmp(st_cmd, "to-table") == 0))
 			{
-				BaconPipelineStage *st;
-				GPtrArray *st_argv;
+				if (strcmp(st_cmd, "to-json") == 0)
+				{
+					gboolean pretty = FALSE;
+					guint j;
+
+					for (j = 1; j < st_argv->len; j++)
+					{
+						const gchar *a;
+
+						a = g_ptr_array_index(st_argv, j);
+						if (a != NULL &&
+						    strcmp(a, "--pretty") == 0)
+							pretty = TRUE;
+					}
+
+					text_output =
+					    bacon_structured_data_to_json(
+					        sd, pretty);
+				}
+				else
+				{
+					gboolean show_header = TRUE;
+					guint j;
+
+					for (j = 1; j < st_argv->len; j++)
+					{
+						const gchar *a;
+
+						a = g_ptr_array_index(st_argv, j);
+						if (a != NULL &&
+						    strcmp(a, "--no-header") == 0)
+							show_header = FALSE;
+					}
+
+					text_output =
+					    bacon_structured_data_to_table(
+					        sd, show_header);
+				}
+
+				bacon_structured_data_free(sd);
+				sd = NULL;
+				break;
+			}
+			else
+			{
 				BaconStructuredData *next;
 				gboolean handled;
 				gboolean terminal;
 
-				st = g_ptr_array_index(stages, i);
-				st_argv = bacon_pipeline_stage_get_argv(st);
-
-				next = apply_stage_to_data(sd, st_argv,
-				                           bacon_pipeline_stage_get_redirections(st),
-				                           exit_code,
-				                           &handled,
-				                           &terminal);
+				next = apply_stage_to_data(
+				    sd, st_argv,
+				    bacon_pipeline_stage_get_redirections(st),
+				    exit_code, &handled, &terminal);
 				bacon_structured_data_free(sd);
+				sd = NULL;
 
 				if (terminal)
 					return TRUE;
@@ -1372,23 +1431,96 @@ bacon_structured_pipeline_module_intercept_command(BaconCommandInterceptor *self
 
 				sd = next;
 			}
+		}
 
+		/*
+		 * If there are non-structured stages remaining, we need
+		 * text output to pipe through them.
+		 */
+		if (structured_end < stages->len)
+		{
 			/*
-			 * If we reach here, the last stage was not
-			 * terminal — output JSON by default.
+			 * The structured prefix didn't end with a terminal
+			 * stage, so sd still holds structured data.
+			 * Convert to JSON by default.
 			 */
+			if (sd != NULL)
 			{
-				gchar *output;
-
-				output = bacon_structured_data_to_json(sd, FALSE);
+				text_output = bacon_structured_data_to_json(sd, FALSE);
 				bacon_structured_data_free(sd);
-				g_print("%s\n", output);
-				g_free(output);
+				sd = NULL;
 			}
 
-			*exit_code = 0;
-			return TRUE;
+			if (text_output != NULL)
+			{
+				GString *cmd_str;
+				FILE *fp;
+
+				/* build shell command from remaining stages */
+				cmd_str = g_string_new(NULL);
+
+				for (i = structured_end; i < stages->len; i++)
+				{
+					BaconPipelineStage *st;
+					GPtrArray *st_argv;
+					guint j;
+
+					if (i > structured_end)
+						g_string_append(cmd_str, " | ");
+
+					st = g_ptr_array_index(stages, i);
+					st_argv = bacon_pipeline_stage_get_argv(st);
+
+					for (j = 0; j < st_argv->len; j++)
+					{
+						gchar *quoted;
+
+						if (j > 0)
+							g_string_append_c(cmd_str, ' ');
+
+						quoted = g_shell_quote(
+						    g_ptr_array_index(st_argv, j));
+						g_string_append(cmd_str, quoted);
+						g_free(quoted);
+					}
+				}
+
+				fp = popen(cmd_str->str, "w");
+				g_string_free(cmd_str, TRUE);
+
+				if (fp != NULL)
+				{
+					fputs(text_output, fp);
+					fputc('\n', fp);
+					*exit_code = WEXITSTATUS(pclose(fp));
+				}
+				else
+				{
+					g_print("%s\n", text_output);
+					*exit_code = 0;
+				}
+
+				g_free(text_output);
+				return TRUE;
+			}
 		}
+
+		/*
+		 * All stages were structured and none was terminal —
+		 * output JSON by default.
+		 */
+		if (sd != NULL)
+		{
+			gchar *output;
+
+			output = bacon_structured_data_to_json(sd, FALSE);
+			bacon_structured_data_free(sd);
+			g_print("%s\n", output);
+			g_free(output);
+		}
+
+		*exit_code = 0;
+		return TRUE;
 	}
 
 	/* single-stage commands */
