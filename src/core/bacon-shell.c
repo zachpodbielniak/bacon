@@ -4931,13 +4931,22 @@ sigint_handler(int sig)
 {
     (void)sig;
     _sigint_received = 1;
+
+    /*
+     * Force readline to return immediately from its input loop.
+     * rl_done is not sig_atomic_t, but a simple int write is
+     * atomic on all modern platforms.  readline checks this flag
+     * in its main dispatch loop and returns when it is set.
+     */
+    rl_done = 1;
 }
 
 /**
  * sigint_event_hook:
  *
- * Called by readline when a signal is pending.  Clears the line
- * buffer and redraws the prompt, giving bash-like Ctrl+C behavior.
+ * Called by readline periodically (~10 times/sec) while waiting for
+ * input.  If SIGINT was received, clean up readline state immediately
+ * so isearch, completion, and other modal operations abort cleanly.
  */
 static int
 sigint_event_hook(void)
@@ -4952,8 +4961,14 @@ sigint_event_hook(void)
          */
         rl_free_line_state();
         rl_cleanup_after_signal();
+
+        /* Clear the line buffer */
         rl_replace_line("", 0);
-        rl_point = 0;
+        rl_point = rl_end = 0;
+
+        /* Force readline to return */
+        rl_done = 1;
+
         g_print("\n");
         rl_on_new_line();
         rl_redisplay();
@@ -4964,8 +4979,9 @@ sigint_event_hook(void)
 /**
  * install_sigint_handler:
  *
- * Installs a SIGINT handler that sets a flag.  Readline's default
- * SIGINT handling is disabled so we can clear the line ourselves.
+ * Installs a SIGINT handler that sets a flag and forces readline to
+ * return.  We disable readline's own signal handling and use an event
+ * hook for cleanup during isearch/completion.
  */
 static void
 install_sigint_handler(void)
@@ -4981,8 +4997,12 @@ install_sigint_handler(void)
     /* Tell readline not to install its own SIGINT handler */
     rl_catch_signals = 0;
 
-    /* Hook so readline checks the signal flag during input */
-    rl_signal_event_hook = sigint_event_hook;
+    /*
+     * Use rl_event_hook (called periodically ~10/sec while idle)
+     * rather than rl_signal_event_hook (which requires
+     * rl_catch_signals=1 to ever fire).
+     */
+    rl_event_hook = sigint_event_hook;
 }
 
 /* ---- REPL ---- */
@@ -5206,11 +5226,26 @@ bacon_shell_run(BaconShell *self)
             line = readline(prompt);
         g_free(prompt);
 
-        /* Ctrl+C: discard current line and any accumulation */
+        /* Ctrl+C: full readline + state reset */
         if (_sigint_received) {
             _sigint_received = 0;
+
+            /*
+             * Thorough readline cleanup — abort isearch, macros,
+             * numeric arguments, and any modal readline state.
+             * This is what bash does when SIGINT interrupts input.
+             */
+            rl_free_line_state();
+            rl_cleanup_after_signal();
+            rl_replace_line("", 0);
+            rl_point = rl_end = 0;
+
+            /* Reset tab completion generator state */
+            bacon_tab_complete_reset();
+
             g_print("\n");
 
+            /* Discard any multi-line accumulation */
             if (repl_c_accum != NULL) {
                 g_string_free(repl_c_accum, TRUE);
                 repl_c_accum = NULL;
@@ -5220,6 +5255,7 @@ bacon_shell_run(BaconShell *self)
                 g_string_free(repl_shell_accum, TRUE);
                 repl_shell_accum = NULL;
             }
+
             free(line);
             continue;
         }

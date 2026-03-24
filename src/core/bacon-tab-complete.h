@@ -77,6 +77,15 @@ GPtrArray *bacon_tab_complete_generate (const gchar *line,
                                         guint        cursor_pos,
                                         BaconShell  *shell);
 
+/**
+ * bacon_tab_complete_reset:
+ *
+ * Resets any stale tab-completion generator state.  Call this after
+ * an interrupted readline session (e.g. Ctrl+C) so that the next
+ * completion starts clean.
+ */
+void bacon_tab_complete_reset (void);
+
 G_END_DECLS
 
 #endif /* BACON_TAB_COMPLETE_H */

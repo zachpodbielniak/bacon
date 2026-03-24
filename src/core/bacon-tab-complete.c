@@ -1278,6 +1278,19 @@ readline_completion(const char *text,
     return rl_completion_matches(text, readline_generator);
 }
 
+/* ---- Reset ---- */
+
+void
+bacon_tab_complete_reset(void)
+{
+    if (_gen_results != NULL) {
+        g_ptr_array_unref(_gen_results);
+        _gen_results = NULL;
+    }
+    _gen_index = 0;
+    _gen_source = COMPLETE_SOURCE_NONE;
+}
+
 /* ---- Init ---- */
 
 void
