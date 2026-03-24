@@ -513,8 +513,6 @@ complete_files(GPtrArray   *results,
         struct dirent *ent;
 
         while ((ent = readdir(dir)) != NULL) {
-            struct stat st;
-            gchar *full;
             gchar *completion;
 
             /* Skip . and .. unless user typed a dot */
@@ -525,26 +523,17 @@ complete_files(GPtrArray   *results,
                 strncmp(ent->d_name, file_part, file_part_len) != 0)
                 continue;
 
-            full = g_build_filename(expanded_dir, ent->d_name, NULL);
-
             if (slash != NULL) {
                 completion = g_strconcat(dir_part, ent->d_name, NULL);
             } else {
                 completion = g_strdup(ent->d_name);
             }
 
-            /* Append / for directories */
-            if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
-                gchar *with_slash;
-
-                with_slash = g_strconcat(completion, "/", NULL);
-                g_ptr_array_add(results, with_slash);
-                g_free(completion);
-            } else {
-                g_ptr_array_add(results, completion);
-            }
-
-            g_free(full);
+            /*
+             * Don't append / for directories here — readline
+             * handles that via rl_filename_completion_desired.
+             */
+            g_ptr_array_add(results, completion);
         }
 
         closedir(dir);
@@ -834,10 +823,14 @@ complete_directories_only(GPtrArray   *results,
             if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
                 gchar *completion;
 
+                /*
+                 * Don't append / here — readline handles that
+                 * via rl_filename_completion_desired.
+                 */
                 if (slash != NULL)
-                    completion = g_strconcat(dir_part, ent->d_name, "/", NULL);
+                    completion = g_strconcat(dir_part, ent->d_name, NULL);
                 else
-                    completion = g_strconcat(ent->d_name, "/", NULL);
+                    completion = g_strdup(ent->d_name);
                 g_ptr_array_add(results, completion);
             }
             g_free(full);

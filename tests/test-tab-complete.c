@@ -7,6 +7,7 @@
 
 #define BACON_COMPILATION
 #include <glib.h>
+#include <sys/stat.h>
 #include "src/core/bacon-tab-complete.h"
 #include "src/core/bacon-shell.h"
 #include "src/core/bacon-environment.h"
@@ -492,16 +493,24 @@ test_complete_dir_appends_slash(void)
     results = bacon_tab_complete_generate("ls /", 4, shell);
     g_assert_nonnull(results);
 
-    /* At least one result should end with / (a directory) */
+    /*
+     * At least one result should be a known directory name.
+     * Readline adds the trailing / via rl_filename_completion_desired,
+     * so the raw generator output won't have it.
+     */
     found_dir = FALSE;
     for (i = 0; i < results->len; i++) {
         const gchar *s;
+        gchar *path;
+        struct stat st;
 
         s = g_ptr_array_index(results, i);
-        if (g_str_has_suffix(s, "/")) {
+        path = g_build_filename("/", s, NULL);
+        if (stat(path, &st) == 0 && S_ISDIR(st.st_mode))
             found_dir = TRUE;
+        g_free(path);
+        if (found_dir)
             break;
-        }
     }
     g_assert_true(found_dir);
     g_ptr_array_unref(results);
