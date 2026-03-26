@@ -35,6 +35,8 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/time.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -4698,6 +4700,78 @@ bacon_shell_execute_line(BaconShell   *self,
                                                      priv->history);
         expanded = expand_alias(priv, hist_expanded);
         g_free(hist_expanded);
+    }
+
+    /* Handle 'time' keyword — measure wall, user, and sys time.
+     * Must be checked before compound commands so it can wrap
+     * anything: pipelines, loops, functions, etc. */
+    {
+        const gchar *tp;
+
+        tp = expanded;
+        while (*tp == ' ' || *tp == '\t')
+            tp++;
+
+        if (strncmp(tp, "time", 4) == 0 &&
+            (tp[4] == ' ' || tp[4] == '\t' || tp[4] == '\0')) {
+            struct rusage ru_before;
+            struct rusage ru_after;
+            struct timeval wall_start;
+            struct timeval wall_end;
+            const gchar *rest;
+            gint time_exit;
+            double user_s;
+            double sys_s;
+            double wall_s;
+            gint user_min;
+            gint sys_min;
+            gint wall_min;
+
+            rest = tp + 4;
+            while (*rest == ' ' || *rest == '\t')
+                rest++;
+
+            gettimeofday(&wall_start, NULL);
+            getrusage(RUSAGE_CHILDREN, &ru_before);
+
+            if (*rest != '\0')
+                time_exit = bacon_shell_execute_line(self, rest);
+            else
+                time_exit = 0;
+
+            getrusage(RUSAGE_CHILDREN, &ru_after);
+            gettimeofday(&wall_end, NULL);
+
+            user_s = (double)(ru_after.ru_utime.tv_sec -
+                              ru_before.ru_utime.tv_sec) +
+                     (double)(ru_after.ru_utime.tv_usec -
+                              ru_before.ru_utime.tv_usec) / 1000000.0;
+            sys_s = (double)(ru_after.ru_stime.tv_sec -
+                             ru_before.ru_stime.tv_sec) +
+                    (double)(ru_after.ru_stime.tv_usec -
+                             ru_before.ru_stime.tv_usec) / 1000000.0;
+            wall_s = (double)(wall_end.tv_sec - wall_start.tv_sec) +
+                     (double)(wall_end.tv_usec -
+                              wall_start.tv_usec) / 1000000.0;
+
+            if (user_s < 0.0) user_s = 0.0;
+            if (sys_s < 0.0) sys_s = 0.0;
+
+            wall_min = (gint)(wall_s / 60.0);
+            user_min = (gint)(user_s / 60.0);
+            sys_min = (gint)(sys_s / 60.0);
+
+            g_printerr("\nreal\t%dm%.3fs\n"
+                       "user\t%dm%.3fs\n"
+                       "sys\t%dm%.3fs\n",
+                       wall_min, wall_s - (wall_min * 60.0),
+                       user_min, user_s - (user_min * 60.0),
+                       sys_min, sys_s - (sys_min * 60.0));
+
+            priv->last_exit_code = time_exit;
+            g_free(expanded);
+            return time_exit;
+        }
     }
 
     /* Check for compound commands BEFORE variable expansion.
