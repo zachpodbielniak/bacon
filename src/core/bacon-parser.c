@@ -375,6 +375,32 @@ bacon_parser_tokenize(BaconParser  *self,
                                                 ">>", line, col, 2));
                 p += 2;
                 col += 2;
+            } else if ((p + 1) < end && *(p + 1) == '&' &&
+                       (p + 2) < end && g_ascii_isdigit(*(p + 2))) {
+                /* >&N — redirect stdout to fd N */
+                gchar buf[16];
+                gint len;
+
+                g_ptr_array_add(tokens,
+                                 bacon_token_new(BACON_TOKEN_REDIRECT_OUT,
+                                                ">", line, col, 1));
+                p++;
+                col++;
+
+                len = 0;
+                buf[len++] = '&';
+                p++;
+                col++;
+                while (p < end && g_ascii_isdigit(*p) && len < 15) {
+                    buf[len++] = *p;
+                    p++;
+                    col++;
+                }
+                buf[len] = '\0';
+                g_ptr_array_add(tokens,
+                                 bacon_token_new(BACON_TOKEN_WORD,
+                                                buf, line,
+                                                col - len, (guint)len));
             } else {
                 g_ptr_array_add(tokens,
                                  bacon_token_new(BACON_TOKEN_REDIRECT_OUT,
@@ -416,6 +442,32 @@ bacon_parser_tokenize(BaconParser  *self,
                                                 "2>>", line, col, 3));
                 p += 3;
                 col += 3;
+            } else if ((p + 2) < end && *(p + 2) == '&' &&
+                       (p + 3) < end && g_ascii_isdigit(*(p + 3))) {
+                /* 2>&N — redirect stderr to fd N */
+                gchar buf[16];
+                gint len;
+
+                g_ptr_array_add(tokens,
+                                 bacon_token_new(BACON_TOKEN_REDIRECT_ERR,
+                                                "2>", line, col, 2));
+                p += 2;
+                col += 2;
+
+                len = 0;
+                buf[len++] = '&';
+                p++;
+                col++;
+                while (p < end && g_ascii_isdigit(*p) && len < 15) {
+                    buf[len++] = *p;
+                    p++;
+                    col++;
+                }
+                buf[len] = '\0';
+                g_ptr_array_add(tokens,
+                                 bacon_token_new(BACON_TOKEN_WORD,
+                                                buf, line,
+                                                col - len, (guint)len));
             } else {
                 g_ptr_array_add(tokens,
                                  bacon_token_new(BACON_TOKEN_REDIRECT_ERR,

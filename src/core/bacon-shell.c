@@ -33,6 +33,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -3912,11 +3913,153 @@ try_brace_group(BaconShell  *self,
 }
 
 /**
+ * apply_subshell_redirections:
+ *
+ * Parses and applies I/O redirections from text following a subshell
+ * close paren.  Called in the forked child before executing the body.
+ * Handles: < file, > file, >> file, 2> file, 2>> file, 2>&N, >&N.
+ */
+static void
+apply_subshell_redirections(const gchar *text)
+{
+	const gchar *p;
+
+	p = text;
+	while (*p != '\0') {
+		gchar *file;
+		const gchar *start;
+		int fd;
+		int flags;
+
+		while (*p == ' ' || *p == '\t')
+			p++;
+		if (*p == '\0')
+			break;
+
+		/* 2>&N — redirect stderr to fd N */
+		if (p[0] == '2' && p[1] == '>' && p[2] == '&' &&
+		    g_ascii_isdigit(p[3])) {
+			int target_fd;
+
+			target_fd = p[3] - '0';
+			dup2(target_fd, STDERR_FILENO);
+			p += 4;
+			continue;
+		}
+
+		/* 2>> file — append stderr */
+		if (p[0] == '2' && p[1] == '>' && p[2] == '>') {
+			p += 3;
+			while (*p == ' ' || *p == '\t') p++;
+			start = p;
+			while (*p != '\0' && *p != ' ' && *p != '\t' &&
+			       *p != '<' && *p != '>')
+				p++;
+			file = g_strndup(start, (gsize)(p - start));
+			fd = open(file, O_WRONLY | O_CREAT | O_APPEND, 0644);
+			if (fd >= 0) {
+				dup2(fd, STDERR_FILENO);
+				close(fd);
+			}
+			g_free(file);
+			continue;
+		}
+
+		/* 2> file — redirect stderr */
+		if (p[0] == '2' && p[1] == '>') {
+			p += 2;
+			while (*p == ' ' || *p == '\t') p++;
+			start = p;
+			while (*p != '\0' && *p != ' ' && *p != '\t' &&
+			       *p != '<' && *p != '>')
+				p++;
+			file = g_strndup(start, (gsize)(p - start));
+			fd = open(file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+			if (fd >= 0) {
+				dup2(fd, STDERR_FILENO);
+				close(fd);
+			}
+			g_free(file);
+			continue;
+		}
+
+		/* >> file — append stdout */
+		if (p[0] == '>' && p[1] == '>') {
+			p += 2;
+			while (*p == ' ' || *p == '\t') p++;
+			start = p;
+			while (*p != '\0' && *p != ' ' && *p != '\t' &&
+			       *p != '<' && *p != '>')
+				p++;
+			file = g_strndup(start, (gsize)(p - start));
+			fd = open(file, O_WRONLY | O_CREAT | O_APPEND, 0644);
+			if (fd >= 0) {
+				dup2(fd, STDOUT_FILENO);
+				close(fd);
+			}
+			g_free(file);
+			continue;
+		}
+
+		/* >&N — redirect stdout to fd N */
+		if (p[0] == '>' && p[1] == '&' && g_ascii_isdigit(p[2])) {
+			int target_fd;
+
+			target_fd = p[2] - '0';
+			dup2(target_fd, STDOUT_FILENO);
+			p += 3;
+			continue;
+		}
+
+		/* > file — redirect stdout */
+		if (p[0] == '>') {
+			p += 1;
+			while (*p == ' ' || *p == '\t') p++;
+			start = p;
+			while (*p != '\0' && *p != ' ' && *p != '\t' &&
+			       *p != '<' && *p != '>')
+				p++;
+			file = g_strndup(start, (gsize)(p - start));
+			flags = O_WRONLY | O_CREAT | O_TRUNC;
+			fd = open(file, flags, 0644);
+			if (fd >= 0) {
+				dup2(fd, STDOUT_FILENO);
+				close(fd);
+			}
+			g_free(file);
+			continue;
+		}
+
+		/* < file — redirect stdin */
+		if (p[0] == '<') {
+			p += 1;
+			while (*p == ' ' || *p == '\t') p++;
+			start = p;
+			while (*p != '\0' && *p != ' ' && *p != '\t' &&
+			       *p != '<' && *p != '>')
+				p++;
+			file = g_strndup(start, (gsize)(p - start));
+			fd = open(file, O_RDONLY);
+			if (fd >= 0) {
+				dup2(fd, STDIN_FILENO);
+				close(fd);
+			}
+			g_free(file);
+			continue;
+		}
+
+		/* Skip unknown characters */
+		p++;
+	}
+}
+
+/**
  * try_subshell_group:
  *
  * Handles:  ( cmd1; cmd2; cmd3 )
+ *           ( cmd ) < file > file2 2>&1
  * Subshell group: forks, runs commands in child, returns child's
- * exit status.
+ * exit status.  Redirections after ) are applied to the subshell.
  * Returns TRUE if the text was a subshell group.
  */
 static gboolean
@@ -3926,6 +4069,7 @@ try_subshell_group(BaconShell  *self,
 {
 	const gchar *p;
 	const gchar *close;
+	const gchar *suffix;
 	gchar *body;
 	gchar **cmds;
 	pid_t pid;
@@ -3946,6 +4090,9 @@ try_subshell_group(BaconShell  *self,
 	/* Extract the body between ( and ) */
 	body = g_strndup(p + 1, (gsize)(close - (p + 1)));
 
+	/* Text after ) may contain redirections */
+	suffix = close + 1;
+
 	pid = fork();
 	if (pid < 0) {
 		g_warning("bacon: fork() failed: %s", g_strerror(errno));
@@ -3955,9 +4102,12 @@ try_subshell_group(BaconShell  *self,
 	}
 
 	if (pid == 0) {
-		/* Child: execute commands and exit */
+		/* Child: apply outer redirections, then execute body */
 		gint child_exit;
 		gint i;
+
+		/* Apply redirections from text after ) */
+		apply_subshell_redirections(suffix);
 
 		cmds = g_strsplit(body, ";", -1);
 		g_free(body);
