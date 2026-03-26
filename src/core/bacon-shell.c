@@ -4702,7 +4702,8 @@ bacon_shell_execute_line(BaconShell   *self,
         g_free(hist_expanded);
     }
 
-    /* Handle 'time' keyword — measure wall, user, and sys time.
+    /* Handle 'time' keyword — measure wall/user/sys time plus
+     * resource usage (RSS, page faults, I/O, context switches).
      * Must be checked before compound commands so it can wrap
      * anything: pipelines, loops, functions, etc. */
     {
@@ -4723,9 +4724,17 @@ bacon_shell_execute_line(BaconShell   *self,
             double user_s;
             double sys_s;
             double wall_s;
+            double cpu_pct;
             gint user_min;
             gint sys_min;
             gint wall_min;
+            long maxrss;
+            long minflt;
+            long majflt;
+            long inblock;
+            long oublock;
+            long nvcsw;
+            long nivcsw;
 
             rest = tp + 4;
             while (*rest == ' ' || *rest == '\t')
@@ -4757,16 +4766,42 @@ bacon_shell_execute_line(BaconShell   *self,
             if (user_s < 0.0) user_s = 0.0;
             if (sys_s < 0.0) sys_s = 0.0;
 
+            /* CPU percentage: (user + sys) / wall * 100 */
+            if (wall_s > 0.0)
+                cpu_pct = ((user_s + sys_s) / wall_s) * 100.0;
+            else
+                cpu_pct = 0.0;
+
             wall_min = (gint)(wall_s / 60.0);
             user_min = (gint)(user_s / 60.0);
             sys_min = (gint)(sys_s / 60.0);
 
-            g_printerr("\nreal\t%dm%.3fs\n"
+            /* Resource usage deltas (cumulative fields) */
+            maxrss = ru_after.ru_maxrss;  /* kB, max of any child */
+            minflt = ru_after.ru_minflt - ru_before.ru_minflt;
+            majflt = ru_after.ru_majflt - ru_before.ru_majflt;
+            inblock = ru_after.ru_inblock - ru_before.ru_inblock;
+            oublock = ru_after.ru_oublock - ru_before.ru_oublock;
+            nvcsw = ru_after.ru_nvcsw - ru_before.ru_nvcsw;
+            nivcsw = ru_after.ru_nivcsw - ru_before.ru_nivcsw;
+
+            g_printerr("\n"
+                       "real\t%dm%.3fs\n"
                        "user\t%dm%.3fs\n"
-                       "sys\t%dm%.3fs\n",
+                       "sys\t%dm%.3fs\n"
+                       "cpu\t%.0f%%\n"
+                       "rss\t%ld kB\n"
+                       "faults\t%ld minor / %ld major\n"
+                       "io\t%ld read / %ld write\n"
+                       "csw\t%ld voluntary / %ld involuntary\n",
                        wall_min, wall_s - (wall_min * 60.0),
                        user_min, user_s - (user_min * 60.0),
-                       sys_min, sys_s - (sys_min * 60.0));
+                       sys_min, sys_s - (sys_min * 60.0),
+                       cpu_pct,
+                       maxrss,
+                       minflt, majflt,
+                       inblock, oublock,
+                       nvcsw, nivcsw);
 
             priv->last_exit_code = time_exit;
             g_free(expanded);
