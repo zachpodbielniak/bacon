@@ -1548,7 +1548,7 @@ bacon_structured_pipeline_module_intercept_command(BaconCommandInterceptor *self
 	if (strcmp(cmd, "select") == 0)
 		return handle_select(argv, exit_code);
 
-	if (strcmp(cmd, "sort-by") == 0 || strcmp(cmd, "sort") == 0)
+	if (strcmp(cmd, "sort-by") == 0)
 		return handle_sort_by(argv, exit_code);
 
 	if (strcmp(cmd, "from-json") == 0)
