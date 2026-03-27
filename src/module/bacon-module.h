@@ -13,33 +13,13 @@
 #endif
 
 #include <glib-object.h>
+#include "../bacon-enums.h"
 
 G_BEGIN_DECLS
 
 #define BACON_TYPE_MODULE (bacon_module_get_type())
 
 G_DECLARE_DERIVABLE_TYPE(BaconModule, bacon_module, BACON, MODULE, GObject)
-
-/**
- * BaconModulePriority:
- * @BACON_MODULE_PRIORITY_FIRST: Run before all other modules.
- * @BACON_MODULE_PRIORITY_HIGH: Run early in the hook chain.
- * @BACON_MODULE_PRIORITY_NORMAL: Default priority.
- * @BACON_MODULE_PRIORITY_LOW: Run late in the hook chain.
- * @BACON_MODULE_PRIORITY_LAST: Run after all other modules.
- *
- * Well-known priority values for module ordering.  Lower numeric
- * values run first.  Modules may use any integer, but these
- * constants cover the most common cases.
- */
-typedef enum
-{
-    BACON_MODULE_PRIORITY_FIRST  = -1000,
-    BACON_MODULE_PRIORITY_HIGH   = -500,
-    BACON_MODULE_PRIORITY_NORMAL = 0,
-    BACON_MODULE_PRIORITY_LOW    = 500,
-    BACON_MODULE_PRIORITY_LAST   = 1000
-} BaconModulePriority;
 
 /**
  * BaconModuleClass:

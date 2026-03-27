@@ -48,49 +48,6 @@ typedef enum
 } BaconModuleError;
 
 /**
- * BaconHookType:
- * @BACON_HOOK_INPUT_FILTER: Pre-parse input text transformation.
- * @BACON_HOOK_COMMAND_INTERCEPTOR: Post-parse command interception.
- * @BACON_HOOK_OUTPUT_FILTER: Output text transformation.
- * @BACON_HOOK_PROMPT: Prompt segment generation.
- * @BACON_HOOK_COMPLETION: Tab-completion candidate generation.
- * @BACON_HOOK_DIRECTORY_CHANGED: Working directory change notification.
- * @BACON_HOOK_VARIABLE_CHANGED: Shell variable change notification.
- * @BACON_HOOK_JOB_STARTED: Background job started notification.
- * @BACON_HOOK_JOB_FINISHED: Background job finished notification.
- * @BACON_HOOK_JOB_STOPPED: Background job stopped notification.
- * @BACON_HOOK_ERROR: Command error interception.
- * @BACON_HOOK_PIPELINE_STAGE: Pipeline stage start/complete notification.
- * @BACON_HOOK_SIGNAL: Signal interception.
- * @BACON_HOOK_STARTUP: Shell startup notification.
- * @BACON_HOOK_SHUTDOWN: Shell shutdown notification.
- * @BACON_HOOK_LAST: Sentinel value (not a valid hook type).
- *
- * Enumeration of all hook types that the module manager dispatches.
- * Each hook type corresponds to one or more GInterface types that
- * modules may implement.
- */
-typedef enum
-{
-    BACON_HOOK_INPUT_FILTER = 0,
-    BACON_HOOK_COMMAND_INTERCEPTOR,
-    BACON_HOOK_OUTPUT_FILTER,
-    BACON_HOOK_PROMPT,
-    BACON_HOOK_COMPLETION,
-    BACON_HOOK_DIRECTORY_CHANGED,
-    BACON_HOOK_VARIABLE_CHANGED,
-    BACON_HOOK_JOB_STARTED,
-    BACON_HOOK_JOB_FINISHED,
-    BACON_HOOK_JOB_STOPPED,
-    BACON_HOOK_ERROR,
-    BACON_HOOK_PIPELINE_STAGE,
-    BACON_HOOK_SIGNAL,
-    BACON_HOOK_STARTUP,
-    BACON_HOOK_SHUTDOWN,
-    BACON_HOOK_LAST
-} BaconHookType;
-
-/**
  * BaconModuleRegisterFunc:
  *
  * Function pointer type for the `bacon_module_register` symbol that
