@@ -28,6 +28,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
 #include <termios.h>
 
@@ -217,6 +218,187 @@ bacon_pipeline_set_operator(BaconPipeline         *self,
 }
 
 /**
+ * apply_redir_fd:
+ * @redir: a redirection descriptor
+ *
+ * Opens or duplicates the file descriptor described by @redir and
+ * dup2()s it onto the source fd.  Handles fd-to-fd targets (&N).
+ *
+ * Returns: the opened fd (caller must close), or -1 for fd-dup targets,
+ *          or -2 on error.
+ */
+static int
+apply_redir_fd(BaconRedirection *redir)
+{
+    int fd;
+    int flags;
+
+    /* fd-to-fd duplication: target starts with & */
+    if (redir->target[0] == '&' && g_ascii_isdigit(redir->target[1])) {
+        int dest_fd;
+
+        dest_fd = (int)strtol(redir->target + 1, NULL, 10);
+        if (dup2(dest_fd, redir->source_fd) < 0)
+            return -2;
+        return -1;  /* no fd to close */
+    }
+
+    switch (redir->mode) {
+    case BACON_REDIR_INPUT:
+        fd = open(redir->target, O_RDONLY);
+        break;
+
+    case BACON_REDIR_OUTPUT:
+    case BACON_REDIR_ERR_OUTPUT:
+        flags = O_WRONLY | O_CREAT;
+        if (redir->clobber)
+            flags |= O_TRUNC;
+        else
+            flags |= O_EXCL;
+        fd = open(redir->target, flags, 0644);
+        if (fd < 0 && !redir->clobber && errno == EEXIST) {
+            g_printerr("bacon: %s: cannot overwrite existing file\n",
+                        redir->target);
+            return -2;
+        }
+        break;
+
+    case BACON_REDIR_APPEND:
+    case BACON_REDIR_ERR_APPEND:
+        fd = open(redir->target, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        break;
+
+    default:
+        return -2;
+    }
+
+    if (fd < 0)
+        return -2;
+
+    if (dup2(fd, redir->source_fd) < 0) {
+        close(fd);
+        return -2;
+    }
+
+    return fd;
+}
+
+/**
+ * apply_redirections_inprocess:
+ * @stage: the pipeline stage
+ * @saved_fds: (out): array of saved fd pairs (source_fd, saved_copy)
+ * @n_saved: (out): number of saved pairs
+ *
+ * Saves the current file descriptors that will be redirected, then
+ * applies all redirections.  Call restore_redirections_inprocess()
+ * afterwards to undo the changes.
+ *
+ * Returns: %TRUE on success
+ */
+static gboolean
+apply_redirections_inprocess(BaconPipelineStage *stage,
+                             int               **saved_fds,
+                             guint              *n_saved)
+{
+    GPtrArray *redirs;
+    guint i;
+    int *saves;
+    guint count;
+
+    redirs = bacon_pipeline_stage_get_redirections(stage);
+    if (redirs->len == 0) {
+        *saved_fds = NULL;
+        *n_saved = 0;
+        return TRUE;
+    }
+
+    /* Save each unique source_fd before redirecting */
+    saves = g_new(int, redirs->len * 2);
+    count = 0;
+
+    for (i = 0; i < redirs->len; i++) {
+        BaconRedirection *redir;
+        int saved;
+        int result;
+
+        redir = g_ptr_array_index(redirs, i);
+
+        /* Save the original fd */
+        saved = dup(redir->source_fd);
+        if (saved < 0) {
+            /* Restore what we saved so far */
+            guint j;
+
+            for (j = 0; j < count; j++) {
+                dup2(saves[j * 2 + 1], saves[j * 2]);
+                close(saves[j * 2 + 1]);
+            }
+            g_free(saves);
+            return FALSE;
+        }
+
+        saves[count * 2]     = redir->source_fd;
+        saves[count * 2 + 1] = saved;
+        count++;
+
+        /* Apply the redirection */
+        result = apply_redir_fd(redir);
+        if (result == -2) {
+            /* Error — restore and bail */
+            guint j;
+
+            for (j = 0; j < count; j++) {
+                dup2(saves[j * 2 + 1], saves[j * 2]);
+                close(saves[j * 2 + 1]);
+            }
+            g_free(saves);
+            return FALSE;
+        }
+        if (result >= 0)
+            close(result);
+    }
+
+    /* Flush stdout/stderr so buffered data goes to the original fd */
+    fflush(stdout);
+    fflush(stderr);
+
+    *saved_fds = saves;
+    *n_saved = count;
+    return TRUE;
+}
+
+/**
+ * restore_redirections_inprocess:
+ * @saved_fds: array from apply_redirections_inprocess()
+ * @n_saved: count from apply_redirections_inprocess()
+ *
+ * Restores original file descriptors after in-process execution.
+ */
+static void
+restore_redirections_inprocess(int  *saved_fds,
+                               guint n_saved)
+{
+    guint j;
+
+    /* Flush before restoring so output goes to the redirected targets */
+    fflush(stdout);
+    fflush(stderr);
+
+    /* Restore in reverse order */
+    for (j = n_saved; j > 0; j--) {
+        int src_fd;
+        int saved;
+
+        src_fd = saved_fds[(j - 1) * 2];
+        saved  = saved_fds[(j - 1) * 2 + 1];
+        dup2(saved, src_fd);
+        close(saved);
+    }
+
+    g_free(saved_fds);
+}
+
+/**
  * apply_redirections_child:
  * @stage: the pipeline stage
  *
@@ -230,89 +412,26 @@ apply_redirections_child(BaconPipelineStage *stage)
 {
     GPtrArray *redirs;
     guint i;
-    int fd;
-    int flags;
 
     redirs = bacon_pipeline_stage_get_redirections(stage);
 
     for (i = 0; i < redirs->len; i++) {
         BaconRedirection *redir;
+        int result;
 
         redir = g_ptr_array_index(redirs, i);
 
         switch (redir->mode) {
         case BACON_REDIR_INPUT:
-            fd = open(redir->target, O_RDONLY);
-            if (fd < 0)
-                return FALSE;
-            if (dup2(fd, redir->source_fd) < 0) {
-                close(fd);
-                return FALSE;
-            }
-            close(fd);
-            break;
-
         case BACON_REDIR_OUTPUT:
-            flags = O_WRONLY | O_CREAT;
-            if (redir->clobber)
-                flags |= O_TRUNC;
-            else
-                flags |= O_EXCL;  /* noclobber: fail if file exists */
-            fd = open(redir->target, flags, 0644);
-            if (fd < 0 && !redir->clobber && errno == EEXIST) {
-                g_printerr("bash: %s: cannot overwrite existing file\n",
-                            redir->target);
-                return FALSE;
-            }
-            if (fd < 0)
-                return FALSE;
-            if (dup2(fd, redir->source_fd) < 0) {
-                close(fd);
-                return FALSE;
-            }
-            close(fd);
-            break;
-
         case BACON_REDIR_APPEND:
-            fd = open(redir->target, O_WRONLY | O_CREAT | O_APPEND, 0644);
-            if (fd < 0)
-                return FALSE;
-            if (dup2(fd, redir->source_fd) < 0) {
-                close(fd);
-                return FALSE;
-            }
-            close(fd);
-            break;
-
         case BACON_REDIR_ERR_OUTPUT:
-            /* Handle fd-to-fd redirect: 2>&1 */
-            if (redir->target[0] == '&' && g_ascii_isdigit(redir->target[1])) {
-                int dest_fd;
-
-                dest_fd = (int)strtol(redir->target + 1, NULL, 10);
-                if (dup2(dest_fd, redir->source_fd) < 0)
-                    return FALSE;
-            } else {
-                fd = open(redir->target, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-                if (fd < 0)
-                    return FALSE;
-                if (dup2(fd, redir->source_fd) < 0) {
-                    close(fd);
-                    return FALSE;
-                }
-                close(fd);
-            }
-            break;
-
         case BACON_REDIR_ERR_APPEND:
-            fd = open(redir->target, O_WRONLY | O_CREAT | O_APPEND, 0644);
-            if (fd < 0)
+            result = apply_redir_fd(redir);
+            if (result == -2)
                 return FALSE;
-            if (dup2(fd, redir->source_fd) < 0) {
-                close(fd);
-                return FALSE;
-            }
-            close(fd);
+            if (result >= 0)
+                close(result);
             break;
 
         case BACON_REDIR_HEREDOC:
@@ -461,27 +580,39 @@ bacon_pipeline_execute(BaconPipeline  *self,
             gint argc;
             gchar **argv_strv;
             gint ret;
+            int *saved_fds = NULL;
+            guint n_saved = 0;
 
             argv = bacon_pipeline_stage_get_argv(stage);
             argc = (gint)argv->len;
             argv_strv = build_argv_strv(stage);
 
-            /*
-             * If the executable is a BaconCommand (builtin), call
-             * bacon_command_run() directly so it receives the shell
-             * reference.  The BaconExecutable interface doesn't
-             * carry a shell pointer, so builtins that need the
-             * shell (export, cd, etc.) would get NULL otherwise.
-             */
-            if (BACON_IS_COMMAND(exec)) {
-                ret = bacon_command_run(BACON_COMMAND(exec), argc,
-                                       argv_strv, shell, error);
+            /* Apply redirections in-process (save/restore fds) */
+            if (!apply_redirections_inprocess(stage, &saved_fds, &n_saved)) {
+                g_strfreev(argv_strv);
+                ret = 1;
             } else {
-                ret = bacon_executable_execute(exec, argc, argv_strv,
-                                               NULL, NULL, NULL, error);
-            }
+                /*
+                 * If the executable is a BaconCommand (builtin), call
+                 * bacon_command_run() directly so it receives the shell
+                 * reference.  The BaconExecutable interface doesn't
+                 * carry a shell pointer, so builtins that need the
+                 * shell (export, cd, etc.) would get NULL otherwise.
+                 */
+                if (BACON_IS_COMMAND(exec)) {
+                    ret = bacon_command_run(BACON_COMMAND(exec), argc,
+                                           argv_strv, shell, error);
+                } else {
+                    ret = bacon_executable_execute(exec, argc, argv_strv,
+                                                   NULL, NULL, NULL, error);
+                }
 
-            g_strfreev(argv_strv);
+                g_strfreev(argv_strv);
+
+                /* Restore original fds */
+                if (n_saved > 0)
+                    restore_redirections_inprocess(saved_fds, n_saved);
+            }
 
             {
                 gint code;

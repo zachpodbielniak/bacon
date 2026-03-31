@@ -394,8 +394,11 @@ bacon_module_manager_load_module(
     g_return_val_if_fail(path != NULL, NULL);
     g_return_val_if_fail(error == NULL || *error == NULL, NULL);
 
-    /* step 1: open the shared library */
-    gmod = g_module_open(path, G_MODULE_BIND_LAZY);
+    /* step 1: open the shared library.
+     * G_MODULE_BIND_LOCAL keeps each module's symbols (especially the
+     * common bacon_module_register entry point) out of the global scope
+     * so that dlsym resolves the correct function per handle. */
+    gmod = g_module_open(path, G_MODULE_BIND_LAZY | G_MODULE_BIND_LOCAL);
     if (gmod == NULL)
     {
         g_set_error(error,

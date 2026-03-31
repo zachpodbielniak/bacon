@@ -467,10 +467,26 @@ create_shell(guint flags)
             bacon_module_manager_load_from_directory(mm, BACON_DEV_MODULE_DIR);
 #endif
 
-        /* Load from installed location */
+        /* Load from installed location (skip if same as dev dir) */
 #ifdef BACON_MODULEDIR
-        if (g_file_test(BACON_MODULEDIR, G_FILE_TEST_IS_DIR))
-            bacon_module_manager_load_from_directory(mm, BACON_MODULEDIR);
+        {
+            gboolean skip_sys = FALSE;
+
+#ifdef BACON_DEV_MODULE_DIR
+            {
+                g_autofree gchar *dev_real =
+                    realpath(BACON_DEV_MODULE_DIR, NULL);
+                g_autofree gchar *sys_real =
+                    realpath(BACON_MODULEDIR, NULL);
+                if (dev_real && sys_real &&
+                    g_strcmp0(dev_real, sys_real) == 0)
+                    skip_sys = TRUE;
+            }
+#endif
+            if (!skip_sys &&
+                g_file_test(BACON_MODULEDIR, G_FILE_TEST_IS_DIR))
+                bacon_module_manager_load_from_directory(mm, BACON_MODULEDIR);
+        }
 #endif
 
         /* Load from user-specified directory (skip if same as a
