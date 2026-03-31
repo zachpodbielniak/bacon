@@ -94,6 +94,7 @@ static gchar   *opt_dump_ast      = NULL;
 static gchar   *opt_module_dir    = NULL;
 static gboolean opt_version       = FALSE;
 static gboolean opt_license       = FALSE;
+static gboolean opt_banner        = FALSE;
 
 static GOptionEntry option_entries[] = {
     {
@@ -159,6 +160,10 @@ static GOptionEntry option_entries[] = {
     {
         "license", 0, 0, G_OPTION_ARG_NONE, &opt_license,
         "Show license", NULL
+    },
+    {
+        "banner", 0, 0, G_OPTION_ARG_NONE, &opt_banner,
+        "Print startup banner", NULL
     },
     { NULL }
 };
@@ -1289,7 +1294,8 @@ main(int argc, char **argv)
     }
 
     /* Interactive REPL */
-    g_print("bacon %s -- Bourne-Ascended C Orchestration in a Nutshell\n", BACON_VERSION);
+    if (opt_banner)
+        g_print("bacon %s -- Bourne-Ascended C Orchestration in a Nutshell\n", BACON_VERSION);
     bacon_shell_run(shell);
 
     ret = bacon_shell_get_last_exit_code(shell);
