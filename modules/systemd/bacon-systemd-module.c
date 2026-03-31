@@ -224,7 +224,7 @@ bacon_systemd_module_complete(BaconCompletionProvider *provider,
 	words = g_strsplit(line, " ", -1);
 	n_words = g_strv_length(words);
 
-	results = g_ptr_array_new_with_free_func((GDestroyNotify)bacon_completion_free);
+	results = g_ptr_array_new_with_free_func(g_free);
 
 	if (n_words <= 2)
 	{
@@ -237,13 +237,7 @@ bacon_systemd_module_complete(BaconCompletionProvider *provider,
 		for (subcmd = systemctl_subcommands; *subcmd != NULL; subcmd++)
 		{
 			if (prefix_len == 0 || g_str_has_prefix(*subcmd, prefix))
-			{
-				BaconCompletion *comp;
-				comp = bacon_completion_new(*subcmd, *subcmd,
-				                            "systemctl command",
-				                            BACON_COMPLETION_CUSTOM);
-				g_ptr_array_add(results, comp);
-			}
+				g_ptr_array_add(results, g_strdup(*subcmd));
 		}
 	}
 	else
@@ -265,13 +259,7 @@ bacon_systemd_module_complete(BaconCompletionProvider *provider,
 				unit = g_ptr_array_index(self->unit_cache, i);
 
 				if (prefix_len == 0 || g_str_has_prefix(unit, prefix))
-				{
-					BaconCompletion *comp;
-					comp = bacon_completion_new(unit, unit,
-					                            "systemd unit",
-					                            BACON_COMPLETION_CUSTOM);
-					g_ptr_array_add(results, comp);
-				}
+					g_ptr_array_add(results, g_strdup(unit));
 			}
 		}
 	}

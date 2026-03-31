@@ -178,7 +178,6 @@ bacon_autosuggestions_module_complete(BaconCompletionProvider *provider,
 {
 	BaconAutosuggestionsModule *self = BACON_AUTOSUGGESTIONS_MODULE(provider);
 	GPtrArray *results;
-	BaconCompletion *comp;
 
 	(void)cursor_pos;
 
@@ -189,13 +188,8 @@ bacon_autosuggestions_module_complete(BaconCompletionProvider *provider,
 	if (!g_str_has_prefix(self->last_suggestion, line))
 		return NULL;
 
-	results = g_ptr_array_new_with_free_func((GDestroyNotify)bacon_completion_free);
-
-	comp = bacon_completion_new(self->last_suggestion,
-	                            self->last_suggestion,
-	                            "history suggestion",
-	                            BACON_COMPLETION_CUSTOM);
-	g_ptr_array_add(results, comp);
+	results = g_ptr_array_new_with_free_func(g_free);
+	g_ptr_array_add(results, g_strdup(self->last_suggestion));
 
 	return results;
 }

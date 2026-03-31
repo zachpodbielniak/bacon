@@ -270,7 +270,7 @@ bacon_git_module_complete(BaconCompletionProvider *provider,
     branches = g_strsplit(out, "\n", -1);
     g_free(out);
 
-    results = g_ptr_array_new_with_free_func((GDestroyNotify)bacon_completion_free);
+    results = g_ptr_array_new_with_free_func(g_free);
 
     for (iter = branches; *iter != NULL; iter++)
     {
@@ -279,14 +279,7 @@ bacon_git_module_complete(BaconCompletionProvider *provider,
             continue;
 
         if (prefix_len == 0 || g_str_has_prefix(*iter, prefix))
-        {
-            BaconCompletion *comp;
-
-            comp = bacon_completion_new(*iter, *iter,
-                                       "git branch",
-                                       BACON_COMPLETION_CUSTOM);
-            g_ptr_array_add(results, comp);
-        }
+            g_ptr_array_add(results, g_strdup(*iter));
     }
 
     g_strfreev(branches);
