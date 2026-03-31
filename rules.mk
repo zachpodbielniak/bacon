@@ -80,8 +80,10 @@ $(OUTDIR)/$(LIB_SHARED_FULL): $(LIB_OBJS) $(YAMLGLIB_OBJS) $(CRISPY_OBJS)
 
 # ── Executable ───────────────────────────────────────────────────────
 
-$(OUTDIR)/bacon: $(OBJDIR)/main.o $(OUTDIR)/$(LIB_SHARED_FULL)
-	$(CC) -o $@ $(OBJDIR)/main.o -L$(OUTDIR) -l$(LIB_NAME) $(LDFLAGS) -Wl,-rpath,'$$ORIGIN'
+$(OUTDIR)/bacon: $(OBJDIR)/main.o $(OUTDIR)/$(LIB_STATIC)
+	$(CC) -o $@ $(OBJDIR)/main.o \
+		-Wl,--whole-archive $(OUTDIR)/$(LIB_STATIC) -Wl,--no-whole-archive \
+		$(LDFLAGS) -Wl,-export-dynamic
 
 # ── LSP Server target ─────────────────────────────────────────────
 
@@ -199,10 +201,11 @@ ifeq ($(BUILD_MODULES),1)
 install: install-modules
 endif
 
-install-bin: $(OBJDIR)/main.o $(OUTDIR)/$(LIB_SHARED_FULL)
+install-bin: $(OBJDIR)/main.o $(OUTDIR)/$(LIB_STATIC)
 	$(MKDIR_P) $(DESTDIR)$(BINDIR)
 	$(CC) -o $(DESTDIR)$(BINDIR)/bacon $(OBJDIR)/main.o \
-		-L$(OUTDIR) -l$(LIB_NAME) $(LDFLAGS) -Wl,-rpath,$(LIBDIR)
+		-Wl,--whole-archive $(OUTDIR)/$(LIB_STATIC) -Wl,--no-whole-archive \
+		$(LDFLAGS) -Wl,-export-dynamic
 	chmod 755 $(DESTDIR)$(BINDIR)/bacon
 
 install-lsp: $(LSP_BIN)
