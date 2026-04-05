@@ -112,6 +112,7 @@ LIB_SRCS := \
 	src/boxed/bacon-pipeline-result.c \
 	src/boxed/bacon-bash-result.c \
 	src/boxed/bacon-structured-data.c \
+	src/core/bacon-builtins.c \
 	src/core/bacon-c-detect.c \
 	src/core/bacon-tab-complete.c
 

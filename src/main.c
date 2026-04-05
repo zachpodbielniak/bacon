@@ -453,7 +453,7 @@ create_shell(guint flags)
     BaconShell *shell;
 
     shell = bacon_shell_new((BaconFlags)flags);
-    register_builtins(shell);
+    bacon_shell_register_default_builtins(shell);
 
     /* Load modules from default and user-specified directories */
     {

@@ -51,6 +51,7 @@
 
 /* Core types */
 #include "core/bacon-shell.h"
+#include "core/bacon-builtins.h"
 #include "core/bacon-parser.h"
 #include "core/bacon-pipeline.h"
 #include "core/bacon-pipeline-stage.h"
