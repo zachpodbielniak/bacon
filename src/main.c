@@ -1233,6 +1233,17 @@ main(int argc, char **argv)
     /* Create the shell with all builtins and modules */
     shell = create_shell(flags);
 
+    /* Dispatch startup hooks early so module-provided builtins are
+     * available in all modes (interactive, -c, scripts, piped stdin).
+     * For interactive mode, bacon_shell_run() dispatches again after
+     * readline init — this is safe because register_builtin uses
+     * g_hash_table_replace (idempotent). */
+    {
+        BaconModuleManager *mm = bacon_shell_get_module_manager(shell);
+        if (mm != NULL)
+            bacon_module_manager_dispatch_startup(mm, shell);
+    }
+
     /* Handle --dump-tokens */
     if (opt_dump_tokens != NULL) {
         dump_tokens(shell, opt_dump_tokens);
