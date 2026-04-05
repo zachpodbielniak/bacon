@@ -200,6 +200,12 @@ lib: src/bacon-version.h deps/crispy/src/crispy-version.h \
      $(OUTDIR)/$(LIB_STATIC) $(OUTDIR)/$(LIB_SHARED_FULL) \
      $(OUTDIR)/bacon-$(API_VERSION).pc
 
+# ── Build only the static library (for embedding in CMacs) ──────────
+
+.PHONY: lib-static
+lib-static: src/bacon-version.h deps/crispy/src/crispy-version.h \
+            $(OUTDIR)/$(LIB_STATIC)
+
 # ── Build the executable ─────────────────────────────────────────────
 
 bacon: lib $(OUTDIR)/bacon
