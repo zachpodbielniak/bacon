@@ -827,8 +827,10 @@ test_return_sets_flag(void)
 	bacon_return_clear();
 	g_assert_false(bacon_return_is_requested());
 
-	/* return with no explicit value uses shell's last exit code */
+	/* return with no explicit value uses shell's last exit code, which
+	 * is 0 on a freshly made shell. */
 	ret = run_cmd(BACON_COMMAND(ret_cmd), shell, "return", NULL);
+	g_assert_cmpint(ret, ==, 0);
 	g_assert_true(bacon_return_is_requested());
 
 	bacon_return_clear();
