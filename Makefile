@@ -244,29 +244,31 @@ test: lib lsp $(TEST_BINS)
 	@echo "Running tests..."
 	@failed_suites=0; total_suites=0; passed_suites=0; \
 	total_cases=0; passed_cases=0; failed_cases=0; \
+	tap=$$(mktemp); \
+	trap 'rm -f "$$tap"' EXIT INT TERM; \
 	for test in $(TEST_BINS); do \
 		total_suites=$$((total_suites + 1)); \
 		name=$$(basename $$test); \
-		out=$$(LD_LIBRARY_PATH=$(OUTDIR) $$test --tap 2>&1); \
+		LD_LIBRARY_PATH=$(OUTDIR) $$test --tap </dev/null >"$$tap" 2>&1; \
 		rc=$$?; \
-		cases=$$(printf '%s\n' "$$out" | sed -n 's/^1\.\.\([0-9][0-9]*\)/\1/p' | head -1); \
+		cases=$$(sed -n 's/^1\.\.\([0-9][0-9]*\)/\1/p' "$$tap" | head -1); \
 		cases=$${cases:-0}; \
 		total_cases=$$((total_cases + cases)); \
 		if [ -n "$(VERBOSE)" ]; then \
-			printf '%s\n' "$$out" | sed 's/^/    /'; \
+			sed 's/^/    /' "$$tap"; \
 		fi; \
 		if [ $$rc -eq 0 ]; then \
 			passed_suites=$$((passed_suites + 1)); \
 			passed_cases=$$((passed_cases + cases)); \
 			echo "  PASS  $$name  ($$cases/$$cases cases)"; \
 		else \
-			nfail=$$(printf '%s\n' "$$out" | grep -cE 'not ok ' || true); \
+			nfail=$$(grep -cE 'not ok ' "$$tap" || true); \
 			[ $$nfail -gt $$cases ] && nfail=$$cases; \
 			failed_suites=$$((failed_suites + 1)); \
 			failed_cases=$$((failed_cases + nfail)); \
 			passed_cases=$$((passed_cases + cases - nfail)); \
 			echo "  FAIL  $$name  ($$((cases - nfail))/$$cases cases)"; \
-			printf '%s\n' "$$out" | grep -E 'not ok ' | sed 's/^/        /'; \
+			grep -E 'not ok ' "$$tap" | sed 's/^/        /'; \
 		fi; \
 	done; \
 	echo ""; \
