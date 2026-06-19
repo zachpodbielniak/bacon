@@ -242,24 +242,37 @@ $(OUTDIR)/test-%: $(OBJDIR)/tests/test-%.o $(OUTDIR)/$(LIB_SHARED_FULL)
 
 test: lib lsp $(TEST_BINS)
 	@echo "Running tests..."
-	@failed=0; \
-	total=0; \
-	passed=0; \
+	@failed_suites=0; total_suites=0; passed_suites=0; \
+	total_cases=0; passed_cases=0; failed_cases=0; \
 	for test in $(TEST_BINS); do \
-		total=$$((total + 1)); \
-		echo "  Running $$(basename $$test)..."; \
-		if LD_LIBRARY_PATH=$(OUTDIR) $$test; then \
-			echo "    PASS"; \
-			passed=$$((passed + 1)); \
+		total_suites=$$((total_suites + 1)); \
+		name=$$(basename $$test); \
+		out=$$(LD_LIBRARY_PATH=$(OUTDIR) $$test --tap 2>&1); \
+		rc=$$?; \
+		cases=$$(printf '%s\n' "$$out" | sed -n 's/^1\.\.\([0-9][0-9]*\)/\1/p' | head -1); \
+		cases=$${cases:-0}; \
+		total_cases=$$((total_cases + cases)); \
+		if [ -n "$(VERBOSE)" ]; then \
+			printf '%s\n' "$$out" | sed 's/^/    /'; \
+		fi; \
+		if [ $$rc -eq 0 ]; then \
+			passed_suites=$$((passed_suites + 1)); \
+			passed_cases=$$((passed_cases + cases)); \
+			echo "  PASS  $$name  ($$cases/$$cases cases)"; \
 		else \
-			echo "    FAIL"; \
-			failed=$$((failed + 1)); \
+			nfail=$$(printf '%s\n' "$$out" | grep -cE 'not ok ' || true); \
+			[ $$nfail -gt $$cases ] && nfail=$$cases; \
+			failed_suites=$$((failed_suites + 1)); \
+			failed_cases=$$((failed_cases + nfail)); \
+			passed_cases=$$((passed_cases + cases - nfail)); \
+			echo "  FAIL  $$name  ($$((cases - nfail))/$$cases cases)"; \
+			printf '%s\n' "$$out" | grep -E 'not ok ' | sed 's/^/        /'; \
 		fi; \
 	done; \
 	echo ""; \
-	echo "Results: $$passed/$$total passed"; \
-	if [ $$failed -gt 0 ]; then \
-		echo "$$failed test(s) failed"; \
+	echo "Results: $$passed_suites/$$total_suites suites passed, $$passed_cases/$$total_cases cases passed"; \
+	if [ $$failed_suites -gt 0 ]; then \
+		echo "$$failed_suites suite(s) failed, $$failed_cases case(s) failed"; \
 		exit 1; \
 	else \
 		echo "All tests passed"; \

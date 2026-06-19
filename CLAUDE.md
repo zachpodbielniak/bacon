@@ -149,6 +149,12 @@ Implemented in `merge_bacon_args()` in `src/main.c`.
 
 GLib GTest framework. Tests in `tests/`. Run with `make test`.
 
+`make test` runs each binary in TAP mode and aggregates per-case results:
+each suite prints `PASS name (N/N cases)` or `FAIL name (X/N cases)` with
+the failing `not ok /case/path` lines indented underneath, then a final
+`Results: S/S suites passed, C/C cases passed` line. `make test VERBOSE=1`
+dumps the full per-case TAP output for every suite.
+
 Test files:
 - `test-parser.c` — tokenizer, tilde/variable expansion basics
 - `test-parser-expansion.c` — brace expansion, history expansion, ANSI-C quoting, variable string manipulation, glob-based `${var/pat/rep}` with `#`/`%` anchors
