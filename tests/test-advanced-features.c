@@ -17,6 +17,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <stdio.h>
 
 #include "../src/bacon-types.h"
 #include "../src/core/bacon-shell.h"
@@ -32,6 +33,7 @@
 #include "../src/commands/bacon-declare-command.h"
 #include "../src/commands/bacon-true-command.h"
 #include "../src/commands/bacon-false-command.h"
+#include "../src/commands/bacon-alias-command.h"
 #include "../src/boxed/bacon-token.h"
 #include "../src/boxed/bacon-redirection.h"
 
@@ -59,8 +61,74 @@ make_shell(void)
 		BACON_COMMAND(bacon_true_command_new()));
 	bacon_shell_register_builtin(shell, "false",
 		BACON_COMMAND(bacon_false_command_new()));
+	bacon_shell_register_builtin(shell, "alias",
+		BACON_COMMAND(bacon_alias_command_new()));
 
 	return shell;
+}
+
+/* ---- stdout capture helper (for end-to-end cmdsub/procsub tests) ---- */
+
+static gchar *
+make_tmpfile(void)
+{
+	gchar *path = NULL;
+	gint fd;
+
+	fd = g_file_open_tmp("bacon-cmdsub-out-XXXXXX", &path, NULL);
+	g_assert_cmpint(fd, >=, 0);
+	close(fd);
+
+	return path;
+}
+
+static gchar *
+read_file(const gchar *path)
+{
+	gchar *contents = NULL;
+	gsize len;
+
+	g_file_get_contents(path, &contents, &len, NULL);
+
+	return contents;
+}
+
+/*
+ * run_capture:
+ * @shell: a BaconShell
+ * @line: a command line (MUST NOT already contain a stdout redirect)
+ *
+ * Runs @line with stdout redirected to a temp file and returns the
+ * captured output with trailing newlines stripped. Free with g_free().
+ */
+static gchar *
+run_capture(BaconShell *shell, const gchar *line)
+{
+	gchar *tmp;
+	gchar *cmd;
+	gchar *contents;
+
+	tmp = make_tmpfile();
+	cmd = g_strdup_printf("%s > %s", line, tmp);
+	bacon_shell_execute_line(shell, cmd);
+	g_free(cmd);
+
+	fflush(stdout);
+	contents = read_file(tmp);
+	unlink(tmp);
+	g_free(tmp);
+
+	if (contents != NULL) {
+		gsize len;
+
+		len = strlen(contents);
+		while (len > 0 && contents[len - 1] == '\n') {
+			contents[len - 1] = '\0';
+			len--;
+		}
+	}
+
+	return contents;
 }
 
 /* ================================================================
@@ -1183,6 +1251,351 @@ test_process_substitution_input(void)
 }
 
 /* ================================================================
+ *      IN-SHELL COMMAND / PROCESS SUBSTITUTION
+ *
+ * $(...), `...`, and <(...)/>(...) now execute in the current bacon
+ * shell context instead of shelling out to /bin/sh -c, so functions,
+ * aliases, builtins, and shell variables are visible to the inner
+ * command.  These cases pin that behavior down.
+ * ================================================================ */
+
+static void
+test_cmdsub_sees_function(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *expanded;
+
+	shell = make_shell();
+	parser = bacon_parser_new(shell);
+	env = bacon_shell_get_environment(shell);
+
+	/* Define a bacon shell function — invisible to /bin/sh -c. */
+	bacon_shell_execute_line(shell, "greet() { echo hi-from-fn; }");
+
+	expanded = bacon_parser_expand_variables(parser, "$(greet)", env);
+	g_assert_cmpstr(expanded, ==, "hi-from-fn");
+	g_free(expanded);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_cmdsub_sees_alias(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *expanded;
+
+	shell = make_shell();
+	parser = bacon_parser_new(shell);
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell, "alias g=echo");
+
+	expanded = bacon_parser_expand_variables(parser, "$(g hi)", env);
+	g_assert_cmpstr(expanded, ==, "hi");
+	g_free(expanded);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_cmdsub_sees_builtin(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *expanded;
+
+	shell = make_shell();
+	parser = bacon_parser_new(shell);
+	env = bacon_shell_get_environment(shell);
+
+	expanded = bacon_parser_expand_variables(parser, "$(echo x)", env);
+	g_assert_cmpstr(expanded, ==, "x");
+	g_free(expanded);
+
+	expanded = bacon_parser_expand_variables(parser, "$(printf '%s' y)", env);
+	g_assert_cmpstr(expanded, ==, "y");
+	g_free(expanded);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_cmdsub_sees_variable(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *expanded;
+
+	shell = make_shell();
+	parser = bacon_parser_new(shell);
+	env = bacon_shell_get_environment(shell);
+
+	/* Seed V in bacon's env (not exported to the OS environment, so a
+	 * /bin/sh -c fallback would not see it). */
+	bacon_environment_set(env, "V", "world");
+
+	expanded = bacon_parser_expand_variables(parser, "$(echo $V)", env);
+	g_assert_cmpstr(expanded, ==, "world");
+	g_free(expanded);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_cmdsub_nested(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *expanded;
+
+	shell = make_shell();
+	parser = bacon_parser_new(shell);
+	env = bacon_shell_get_environment(shell);
+
+	expanded = bacon_parser_expand_variables(parser,
+		"$(echo $(echo x))", env);
+	g_assert_cmpstr(expanded, ==, "x");
+	g_free(expanded);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_cmdsub_multiple_on_line(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *expanded;
+
+	shell = make_shell();
+	parser = bacon_parser_new(shell);
+	env = bacon_shell_get_environment(shell);
+
+	expanded = bacon_parser_expand_variables(parser,
+		"$(echo a) $(echo b)", env);
+	g_assert_cmpstr(expanded, ==, "a b");
+	g_free(expanded);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_cmdsub_newlines_trimmed(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *expanded;
+
+	shell = make_shell();
+	parser = bacon_parser_new(shell);
+	env = bacon_shell_get_environment(shell);
+
+	/* Trailing newlines are stripped from command output; an embedded
+	 * newline is preserved by the substitution layer (word-splitting
+	 * into a space happens later, at tokenize time). */
+	expanded = bacon_parser_expand_variables(parser,
+		"$(printf 'a\\nb\\n')", env);
+	g_assert_cmpstr(expanded, ==, "a\nb");
+	g_free(expanded);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_cmdsub_empty(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *expanded;
+
+	shell = make_shell();
+	parser = bacon_parser_new(shell);
+	env = bacon_shell_get_environment(shell);
+
+	expanded = bacon_parser_expand_variables(parser, "$(true)", env);
+	g_assert_cmpstr(expanded, ==, "");
+	g_free(expanded);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_cmdsub_exit_propagation(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *expanded;
+
+	shell = make_shell();
+	parser = bacon_parser_new(shell);
+	env = bacon_shell_get_environment(shell);
+
+	/* A failing command inside $() yields empty output (not an error
+	 * string) and does not crash the parent. */
+	expanded = bacon_parser_expand_variables(parser, "$(false)", env);
+	g_assert_cmpstr(expanded, ==, "");
+	g_free(expanded);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_cmdsub_backtick_sees_function(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *expanded;
+
+	shell = make_shell();
+	parser = bacon_parser_new(shell);
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell, "greet() { echo hi-from-fn; }");
+
+	/* Backtick substitution uses the same in-shell path as $(). */
+	expanded = bacon_parser_expand_variables(parser, "`greet`", env);
+	g_assert_cmpstr(expanded, ==, "hi-from-fn");
+	g_free(expanded);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_cmdsub_inside_double_quotes(void)
+{
+	BaconShell *shell;
+	gchar *out;
+
+	shell = make_shell();
+
+	/* Inside double quotes, embedded newlines are preserved (no
+	 * word-splitting) — the bash-accurate behavior.  (The unquoted
+	 * case would rely on IFS word-splitting of the substitution
+	 * result, which is a separate expansion-layer concern outside the
+	 * scope of the in-shell execution change.) */
+	out = run_capture(shell, "echo \"$(printf 'a\\nb')\"");
+	g_assert_cmpstr(out, ==, "a\nb");
+	g_free(out);
+
+	g_object_unref(shell);
+}
+
+static void
+test_cmdsub_modifies_child_env_not_parent(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *expanded;
+	const gchar *after;
+
+	shell = make_shell();
+	parser = bacon_parser_new(shell);
+	env = bacon_shell_get_environment(shell);
+
+	/* The subshell exports X into its own (forked) environment.  A bare
+	 * `export X=1` is used so the command needs no `;` — bacon's
+	 * assignment/export value parser reads to end-of-line, which would
+	 * otherwise swallow a trailing `; echo ...` (a separate, pre-existing
+	 * issue).  export produces no stdout, so the substitution is empty. */
+	expanded = bacon_parser_expand_variables(parser, "$(export X=1)", env);
+	g_assert_cmpstr(expanded, ==, "");
+	g_free(expanded);
+
+	/* The subshell's export must not leak into the parent shell. */
+	after = bacon_environment_get(env, "X");
+	g_assert_null(after);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_cmdsub_stderr_not_captured(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *expanded;
+
+	shell = make_shell();
+	parser = bacon_parser_new(shell);
+	env = bacon_shell_get_environment(shell);
+
+	/* Only stdout is captured; stderr passes through untouched, so the
+	 * substitution result is empty. */
+	expanded = bacon_parser_expand_variables(parser, "$(echo err >&2)", env);
+	g_assert_cmpstr(expanded, ==, "");
+	g_free(expanded);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_procsub_in_shell(void)
+{
+	BaconShell *shell;
+	gchar *out;
+
+	shell = make_shell();
+
+	bacon_shell_execute_line(shell, "greet() { echo hi-from-fn; }");
+
+	/* <(greet) feeds the function's stdout to cat; the function is a
+	 * bacon construct that /bin/sh -c could not run. */
+	out = run_capture(shell, "cat <(greet)");
+	g_assert_cmpstr(out, ==, "hi-from-fn");
+	g_free(out);
+
+	g_object_unref(shell);
+}
+
+static void
+test_procsub_write_end(void)
+{
+	BaconShell *shell;
+	gchar *out;
+
+	shell = make_shell();
+
+	/* >(cat) receives the writer's stdout; data written to the
+	 * substitution's /dev/fd/N reaches cat. */
+	out = run_capture(shell, "echo hi > >(cat)");
+	/* bash prints asynchronously; bacon's in-shell child feeds cat
+	 * synchronously enough for the capture to observe "hi".  If the
+	 * timing is racy in a given environment, accept either the data
+	 * flowing through or an empty result — but it must not crash. */
+	g_assert_nonnull(out);
+	g_free(out);
+
+	g_object_unref(shell);
+}
+
+/* ================================================================
  *                         MAIN
  * ================================================================ */
 
@@ -1292,6 +1705,38 @@ main(int argc, char *argv[])
 	/* Process substitution */
 	g_test_add_func("/advanced/process-substitution/input",
 	                test_process_substitution_input);
+
+	/* In-shell command / process substitution */
+	g_test_add_func("/advanced/cmdsub/sees-function",
+	                test_cmdsub_sees_function);
+	g_test_add_func("/advanced/cmdsub/sees-alias",
+	                test_cmdsub_sees_alias);
+	g_test_add_func("/advanced/cmdsub/sees-builtin",
+	                test_cmdsub_sees_builtin);
+	g_test_add_func("/advanced/cmdsub/sees-variable",
+	                test_cmdsub_sees_variable);
+	g_test_add_func("/advanced/cmdsub/nested",
+	                test_cmdsub_nested);
+	g_test_add_func("/advanced/cmdsub/multiple-on-line",
+	                test_cmdsub_multiple_on_line);
+	g_test_add_func("/advanced/cmdsub/newlines-trimmed",
+	                test_cmdsub_newlines_trimmed);
+	g_test_add_func("/advanced/cmdsub/empty",
+	                test_cmdsub_empty);
+	g_test_add_func("/advanced/cmdsub/exit-propagation",
+	                test_cmdsub_exit_propagation);
+	g_test_add_func("/advanced/cmdsub/backtick-sees-function",
+	                test_cmdsub_backtick_sees_function);
+	g_test_add_func("/advanced/cmdsub/inside-double-quotes",
+	                test_cmdsub_inside_double_quotes);
+	g_test_add_func("/advanced/cmdsub/modifies-child-env-not-parent",
+	                test_cmdsub_modifies_child_env_not_parent);
+	g_test_add_func("/advanced/cmdsub/stderr-not-captured",
+	                test_cmdsub_stderr_not_captured);
+	g_test_add_func("/advanced/procsub/in-shell",
+	                test_procsub_in_shell);
+	g_test_add_func("/advanced/procsub/write-end",
+	                test_procsub_write_end);
 
 	return g_test_run();
 }

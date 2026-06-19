@@ -102,6 +102,7 @@ LIB_SRCS := \
 	src/commands/bacon-break-command.c \
 	src/commands/bacon-continue-command.c \
 	src/commands/bacon-bind-command.c \
+	src/commands/bacon-mapfile-command.c \
 	src/executables/bacon-external-command.c \
 	src/executables/bacon-crispy-command.c \
 	src/executables/bacon-bash-eval.c \

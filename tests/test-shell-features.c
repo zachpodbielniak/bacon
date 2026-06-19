@@ -70,6 +70,46 @@ make_shell(void)
 	return shell;
 }
 
+/*
+ * run_capture:
+ * @shell: a BaconShell
+ * @line: a command line (MUST NOT already contain a stdout redirect)
+ *
+ * Runs @line with stdout redirected to a temp file and returns the
+ * captured output with trailing newlines stripped. Free with g_free().
+ */
+static gchar *
+run_capture(BaconShell *shell, const gchar *line)
+{
+	gchar *tmpfile = NULL;
+	gint fd;
+	gchar *cmd;
+	gchar *contents = NULL;
+	gsize len;
+
+	fd = g_file_open_tmp("bacon-subshell-out-XXXXXX", &tmpfile, NULL);
+	g_assert_cmpint(fd, >=, 0);
+	close(fd);
+
+	cmd = g_strdup_printf("%s > %s", line, tmpfile);
+	bacon_shell_execute_line(shell, cmd);
+	g_free(cmd);
+
+	g_file_get_contents(tmpfile, &contents, &len, NULL);
+	unlink(tmpfile);
+	g_free(tmpfile);
+
+	if (contents != NULL) {
+		len = strlen(contents);
+		while (len > 0 && contents[len - 1] == '\n') {
+			contents[len - 1] = '\0';
+			len--;
+		}
+	}
+
+	return contents;
+}
+
 /* ================================================================
  *             SET OPTION BEHAVIORAL TESTS
  * ================================================================ */
@@ -460,6 +500,179 @@ test_subshell_group_multiple_commands(void)
 	g_object_unref(shell);
 }
 
+/* ---- Nesting-aware subshell split ---- */
+
+static void
+test_subshell_quoted_semicolon(void)
+{
+	BaconShell *shell;
+	gchar *out;
+
+	shell = make_shell();
+
+	/* The ";" inside double quotes must not split the subshell body.
+	 * The old g_strsplit(body, ";", -1) broke this into `echo "a` and
+	 * `b"` and produced no "a;b" output. */
+	out = run_capture(shell, "( echo \"a;b\" )");
+	g_assert_cmpstr(out, ==, "a;b");
+	g_free(out);
+
+	g_object_unref(shell);
+}
+
+static void
+test_subshell_single_quoted_semicolon(void)
+{
+	BaconShell *shell;
+	gchar *out;
+
+	shell = make_shell();
+
+	out = run_capture(shell, "( echo 'a;b' )");
+	g_assert_cmpstr(out, ==, "a;b");
+	g_free(out);
+
+	g_object_unref(shell);
+}
+
+static void
+test_subshell_multiple_commands(void)
+{
+	BaconShell *shell;
+	gchar *out;
+
+	shell = make_shell();
+
+	/* Top-level ";" between commands still splits inside the subshell. */
+	out = run_capture(shell, "( cd /; pwd )");
+	g_assert_cmpstr(out, ==, "/");
+	g_free(out);
+
+	g_object_unref(shell);
+}
+
+static void
+test_subshell_cmdsub_with_semicolon(void)
+{
+	BaconShell *shell;
+	gchar *out;
+
+	shell = make_shell();
+
+	/* A ";" inside $(...) must not split the subshell body.  The
+	 * discriminator: the old splitter produced a stray `b)` token;
+	 * the nesting-aware splitter keeps the body intact, so the output
+	 * contains "a" and never the broken "b)" fragment. */
+	out = run_capture(shell, "( echo $(echo a; echo b) )");
+	g_assert_nonnull(out);
+	g_assert_null(strstr(out, "b)"));
+	g_assert_nonnull(strstr(out, "a"));
+	g_free(out);
+
+	g_object_unref(shell);
+}
+
+static void
+test_subshell_nested_subshell(void)
+{
+	BaconShell *shell;
+	gchar *out;
+
+	shell = make_shell();
+
+	/* The ";" inside the inner ( ... ) must not split the outer body;
+	 * only the top-level ";" before "echo c" splits. */
+	out = run_capture(shell, "( ( echo a; echo b ); echo c )");
+	g_assert_nonnull(out);
+	g_assert_nonnull(strstr(out, "a"));
+	g_assert_nonnull(strstr(out, "b"));
+	g_assert_nonnull(strstr(out, "c"));
+	g_free(out);
+
+	g_object_unref(shell);
+}
+
+static void
+test_subshell_brace_group_inside(void)
+{
+	BaconShell *shell;
+	gchar *out;
+
+	shell = make_shell();
+
+	out = run_capture(shell, "( { echo a; echo b; } )");
+	g_assert_nonnull(out);
+	g_assert_nonnull(strstr(out, "a"));
+	g_assert_nonnull(strstr(out, "b"));
+	g_free(out);
+
+	g_object_unref(shell);
+}
+
+static void
+test_subshell_case_with_semicolons(void)
+{
+	BaconShell *shell;
+	gchar *out;
+
+	shell = make_shell();
+
+	/* ";;" is the case terminator and must not be treated as two
+	 * top-level ";" splits, and the pattern's ")" must not close the
+	 * subshell.  (Word "a" matches pattern "a".) */
+	out = run_capture(shell, "( case a in a) echo a;; esac )");
+	g_assert_cmpstr(out, ==, "a");
+	g_free(out);
+
+	g_object_unref(shell);
+}
+
+static void
+test_subshell_trailing_semicolon(void)
+{
+	BaconShell *shell;
+	gchar *out;
+
+	shell = make_shell();
+
+	out = run_capture(shell, "( echo a; )");
+	g_assert_cmpstr(out, ==, "a");
+	g_free(out);
+
+	g_object_unref(shell);
+}
+
+static void
+test_subshell_empty(void)
+{
+	BaconShell *shell;
+	gint ret;
+
+	shell = make_shell();
+
+	/* An empty subshell is a no-op that exits 0. */
+	ret = bacon_shell_execute_line(shell, "( )");
+	g_assert_cmpint(ret, ==, 0);
+
+	g_object_unref(shell);
+}
+
+static void
+test_subshell_heredoc_body_semicolon(void)
+{
+	BaconShell *shell;
+	gchar *out;
+
+	shell = make_shell();
+
+	/* A ";" inside a here-string body must not split the subshell. */
+	out = run_capture(shell, "( cat <<< \"a;b\" )");
+	g_assert_cmpstr(out, ==, "a;b");
+	g_free(out);
+
+	g_object_unref(shell);
+}
+
 /* ================================================================
  *                    COPROC TESTS
  * ================================================================ */
@@ -717,6 +930,166 @@ test_heredoc_with_redirect(void)
 	g_object_unref(shell);
 }
 
+/* Multiple heredocs on one line.  Each <<DELIM gets a body from the
+ * following lines, consumed in document order; only the last redirect
+ * that targets stdin is read by the command (matching bash). */
+
+static void
+test_heredoc_multiple(void)
+{
+	BaconShell *shell;
+	gchar *tmpfile;
+	gint fd;
+	gchar *cmd;
+	gchar *contents;
+	gsize len;
+
+	shell = make_shell();
+
+	fd = g_file_open_tmp("bacon-multi-hd-XXXXXX", &tmpfile, NULL);
+	g_assert_cmpint(fd, >=, 0);
+	close(fd);
+
+	/* cat reads the last redirect's body (B). */
+	cmd = g_strdup_printf("cat > %s <<A <<B", tmpfile);
+	{
+		const gchar *src[] = { cmd, "AAA", "A", "BBB", "B", NULL };
+		gchar **lines;
+
+		lines = dup_lines(src);
+		bacon_shell_execute_lines(shell, lines);
+		free_lines(lines);
+	}
+	g_free(cmd);
+
+	g_assert_true(g_file_get_contents(tmpfile, &contents, &len, NULL));
+	g_assert_cmpstr(contents, ==, "BBB\n");
+	g_free(contents);
+
+	unlink(tmpfile);
+	g_free(tmpfile);
+	g_object_unref(shell);
+}
+
+static void
+test_heredoc_strip_dash_multiple(void)
+{
+	BaconShell *shell;
+	gchar *tmpfile;
+	gint fd;
+	gchar *cmd;
+	gchar *contents;
+	gsize len;
+
+	shell = make_shell();
+
+	fd = g_file_open_tmp("bacon-multi-hd-XXXXXX", &tmpfile, NULL);
+	g_assert_cmpint(fd, >=, 0);
+	close(fd);
+
+	/* Both heredocs use <<-, so leading tabs are stripped from bodies and
+	 * the delimiter lines may be tab-indented too. */
+	cmd = g_strdup_printf("cat > %s <<-A <<-B", tmpfile);
+	{
+		const gchar *src[] = {
+			cmd, "\tAAA", "A", "\tBBB", "B", NULL
+		};
+		gchar **lines;
+
+		lines = dup_lines(src);
+		bacon_shell_execute_lines(shell, lines);
+		free_lines(lines);
+	}
+	g_free(cmd);
+
+	g_assert_true(g_file_get_contents(tmpfile, &contents, &len, NULL));
+	g_assert_cmpstr(contents, ==, "BBB\n");
+	g_free(contents);
+
+	unlink(tmpfile);
+	g_free(tmpfile);
+	g_object_unref(shell);
+}
+
+static void
+test_heredoc_quoted_delim_multiple(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gchar *tmpfile;
+	gint fd;
+	gchar *cmd;
+	gchar *contents;
+	gsize len;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+	bacon_environment_set(env, "VAR", "expanded");
+
+	fd = g_file_open_tmp("bacon-multi-hd-XXXXXX", &tmpfile, NULL);
+	g_assert_cmpint(fd, >=, 0);
+	close(fd);
+
+	/* Quoted delimiters => literal bodies (no $VAR expansion). */
+	cmd = g_strdup_printf("cat > %s <<'A' <<'B'", tmpfile);
+	{
+		const gchar *src[] = {
+			cmd, "$VAR bodyA", "A", "$VAR bodyB", "B", NULL
+		};
+		gchar **lines;
+
+		lines = dup_lines(src);
+		bacon_shell_execute_lines(shell, lines);
+		free_lines(lines);
+	}
+	g_free(cmd);
+
+	g_assert_true(g_file_get_contents(tmpfile, &contents, &len, NULL));
+	g_assert_cmpstr(contents, ==, "$VAR bodyB\n");
+	g_free(contents);
+
+	unlink(tmpfile);
+	g_free(tmpfile);
+	g_object_unref(shell);
+}
+
+static void
+test_heredoc_single_content(void)
+{
+	BaconShell *shell;
+	gchar *tmpfile;
+	gint fd;
+	gchar *cmd;
+	gchar *contents;
+	gsize len;
+
+	shell = make_shell();
+
+	fd = g_file_open_tmp("bacon-single-hd-XXXXXX", &tmpfile, NULL);
+	g_assert_cmpint(fd, >=, 0);
+	close(fd);
+
+	/* Regression guard: a single heredoc still feeds its body through. */
+	cmd = g_strdup_printf("cat > %s <<EOF", tmpfile);
+	{
+		const gchar *src[] = { cmd, "hello", "world", "EOF", NULL };
+		gchar **lines;
+
+		lines = dup_lines(src);
+		bacon_shell_execute_lines(shell, lines);
+		free_lines(lines);
+	}
+	g_free(cmd);
+
+	g_assert_true(g_file_get_contents(tmpfile, &contents, &len, NULL));
+	g_assert_cmpstr(contents, ==, "hello\nworld\n");
+	g_free(contents);
+
+	unlink(tmpfile);
+	g_free(tmpfile);
+	g_object_unref(shell);
+}
+
 /* ================================================================
  *                    INTEGRATION TESTS
  * ================================================================ */
@@ -830,6 +1203,26 @@ main(int argc, char **argv)
 	                test_subshell_group_isolation);
 	g_test_add_func("/shell/subshell/multiple-commands",
 	                test_subshell_group_multiple_commands);
+	g_test_add_func("/shell/subshell/quoted-semicolon",
+	                test_subshell_quoted_semicolon);
+	g_test_add_func("/shell/subshell/single-quoted-semicolon",
+	                test_subshell_single_quoted_semicolon);
+	g_test_add_func("/shell/subshell/multiple-commands-cd-pwd",
+	                test_subshell_multiple_commands);
+	g_test_add_func("/shell/subshell/cmdsub-with-semicolon",
+	                test_subshell_cmdsub_with_semicolon);
+	g_test_add_func("/shell/subshell/nested-subshell",
+	                test_subshell_nested_subshell);
+	g_test_add_func("/shell/subshell/brace-group-inside",
+	                test_subshell_brace_group_inside);
+	g_test_add_func("/shell/subshell/case-with-semicolons",
+	                test_subshell_case_with_semicolons);
+	g_test_add_func("/shell/subshell/trailing-semicolon",
+	                test_subshell_trailing_semicolon);
+	g_test_add_func("/shell/subshell/empty",
+	                test_subshell_empty);
+	g_test_add_func("/shell/subshell/heredoc-body-semicolon",
+	                test_subshell_heredoc_body_semicolon);
 
 	/* Coproc */
 	g_test_add_func("/shell/coproc/basic",
@@ -850,6 +1243,14 @@ main(int argc, char **argv)
 	                test_heredoc_quoted_delimiter);
 	g_test_add_func("/shell/heredoc/with-redirect",
 	                test_heredoc_with_redirect);
+	g_test_add_func("/shell/heredoc/multiple",
+	                test_heredoc_multiple);
+	g_test_add_func("/shell/heredoc/strip-dash-multiple",
+	                test_heredoc_strip_dash_multiple);
+	g_test_add_func("/shell/heredoc/quoted-delim-multiple",
+	                test_heredoc_quoted_delim_multiple);
+	g_test_add_func("/shell/heredoc/single-content",
+	                test_heredoc_single_content);
 
 	/* Integration tests */
 	g_test_add_func("/shell/integration/brace-group-errexit",

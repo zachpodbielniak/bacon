@@ -3,7 +3,7 @@
 ## Build
 
 - `make` for release, `make DEBUG=1` for debug
-- `make test` to run tests (282 tests across 15 suites)
+- `make test` to run tests (652 tests across 28 suites)
 - `make modules` to build plugins
 - `make clean` to clean
 - `make install-deps` to install system dependencies
@@ -14,7 +14,20 @@
 - Library: libbacon-1.0 (static + shared)
 - Binary: bacon (entry point: src/main.c)
 - Modules: .so plugins in modules/
-- Tests: tests/test-*.c, compiled and linked against libbacon-1.0
+- Tests: tests/test-*.c, auto-discovered via Makefile wildcard, linked against libbacon-1.0
+
+## Shell Features (implemented)
+
+- Arithmetic: `$(( ))` integer expansion
+- Command substitution: `$(...)` and `` `...` ``, evaluated in the current shell (functions/aliases/builtins/vars visible)
+- Process substitution: `<(cmd)` and `>(cmd)`
+- Here-strings `<<<`, heredocs `<<`/`<<-` (tab-stripped) with quoted-delimiter literal mode
+- Conditional expression: `[[ ]]` with file tests (`-e -f -d -r -w -x -s -L -h -p -S -b -c`), string ops, `=~` regex with `BASH_REMATCH`, `&&`/`||`/`!`
+- Arrays (indexed) via `declare -a`/`arr=(...)`, `${arr[i]}`, `${#arr[@]}`, `${arr[@]}`
+- Glob expansion of unquoted words (per-token quote flag suppresses globbing of quoted metachars)
+- `${var/pat/rep}` glob replacement with `#`/`%` anchors; full `${var...}` form set
+- Redirection: `> >> < 2> &> |&`, `noclobber` (`set -C`) protection
+- Module hook dispatch: error, signal, input/output filter, command interceptor, prompt, completion, directory, variable, job, pipeline observer, startup/shutdown
 
 ## Code Style
 
@@ -39,10 +52,15 @@
 
 ## Built-in Commands
 
-All builtins are GObject subclasses of BaconCommand with `run()`, `get_name()`, `get_usage()`, `get_help()`:
+All builtins are GObject subclasses of BaconCommand with `run()`, `get_name()`, `get_usage()`, `get_help()`, registered by `bacon_shell_register_default_builtins()` in `src/core/bacon-builtins.c`:
 
 `cd`, `export`, `alias`, `unalias`, `source`/`.`, `history`, `jobs`, `type`, `set`, `exit`,
-`echo`, `printf`, `read`, `test`/`[`, `eval`, `trap`, `wait`, `umask`
+`echo`, `printf`, `read`, `test`/`[`, `eval`, `trap`, `wait`, `umask`, `pwd`, `pushd`, `popd`,
+`dirs`, `unset`, `command`, `true`/`:`, `false`, `shift`, `exec`, `hash`, `let`, `help`, `bg`,
+`fg`, `kill`, `disown`, `declare`/`typeset`, `readonly`, `local`, `return`, `break`, `continue`,
+`bind`, `builtin`, `getopts`, `mapfile`/`readarray`
+
+The documented set is kept in sync with the code by `tests/test-docs-consistency.c` (`/docs/builtins-registered`).
 
 ### `cd` specifics
 
@@ -57,6 +75,13 @@ All builtins are GObject subclasses of BaconCommand with `run()`, `get_name()`, 
 - Long options via `-o NAME`: pipefail, errexit, nounset, noexec, verbose, xtrace, vi, emacs
 - `+` prefix unsets: `set +e`, `set +o vi`
 - vi/emacs mode sets `rl_variable_bind("editing-mode", ...)` and reads `rl_editing_mode` (0=vi, 1=emacs)
+
+### `wait` specifics
+
+- Without arguments, waits for all background jobs tracked by the job manager
+- Accepts `%N` job specs (resolved via `bacon_job_manager_get_job`) and plain numeric PIDs
+- Returns the last waited job's exit status (`128 + signum` for signal termination)
+- Finished jobs are removed from the job table (bash semantics); an unknown `%N` or non-child PID yields status `127`
 
 ## Shell Language Features
 
@@ -108,7 +133,7 @@ Lines starting with `#` (after optional whitespace) are silently ignored. Exit c
 
 ## Positional Parameters
 
-Shell functions receive arguments as `$1`, `$2`, etc. (single-digit, stored as env vars with keys `"1"`, `"2"`). The variable expansion engine handles `$N` for digit N. Multi-digit positional params require `${10}` etc. (not yet supported).
+Shell functions receive arguments as `$1`, `$2`, etc. (single-digit, stored as env vars with keys `"1"`, `"2"`). The variable expansion engine handles `$N` for digit N. Multi-digit positional params work via `${10}` etc.; bare `$10` is parsed as `$1` followed by a literal `0` (bash-compatible).
 
 ## $BACON_ARGS
 
@@ -126,17 +151,29 @@ GLib GTest framework. Tests in `tests/`. Run with `make test`.
 
 Test files:
 - `test-parser.c` — tokenizer, tilde/variable expansion basics
-- `test-parser-expansion.c` — brace expansion, history expansion, ANSI-C quoting, variable string manipulation (51 tests)
+- `test-parser-expansion.c` — brace expansion, history expansion, ANSI-C quoting, variable string manipulation, glob-based `${var/pat/rep}` with `#`/`%` anchors
 - `test-builtins.c` — cd, export, alias
-- `test-new-builtins.c` — echo, test/[, unalias, umask (29 tests)
-- `test-cdpath.c` — cd CDPATH support, CDPATH tab completion (14 tests)
-- `test-set-command.c` — set short flags, long -o options, vi/emacs mode (21 tests)
-- `test-control-flow.c` — if/elif/else, for loops, while/until, case, shell functions, variable assignment (24 tests)
-- `test-tab-complete.c` — tab completion engine, CDPATH completion (43 tests)
+- `test-new-builtins.c` — echo, test/[, unalias, umask
+- `test-new-builtins-2.c`, `test-new-builtins-3.c` — additional builtins (declare, readonly, local, return, break, continue, bind, `declare -n` namerefs, etc.)
+- `test-mapfile.c` — `mapfile`/`readarray` line-to-array builtin (`-t`, `-n`, `-O`, `-s`, `-d`, `-u`, default array name)
+- `test-cdpath.c` — cd CDPATH support, CDPATH tab completion
+- `test-set-command.c` — set short flags, long -o options, vi/emacs mode
+- `test-control-flow.c` — if/elif/else, for loops (incl. empty-list edge cases), while/until, case, shell functions, variable assignment
+- `test-shell-features.c` — subshells, brace groups, heredocs (incl. multiple per line), nesting-aware semicolon splitting
+- `test-advanced-features.c` — command/process substitution (in-shell `$()`, `` ` ``, `<()`/`>()`), aliases in substitution
+- `test-double-bracket.c` — `[[ ]]` file-test parity with the `test` builtin (`-L -h -p -S -b -c` etc.), string/regex/and-or-not
+- `test-glob.c` — pathname glob expansion (per-token quote flag, no-match-literal, bracket/`?` classes, dot-rule)
+- `test-pipeline-exec.c` — end-to-end pipeline execution (multi-stage, `wc`, pipefail, `|&` merge, SIGPIPE, stdin-redir+pipe)
+- `test-job-runtime.c` — real background jobs (`&`, `wait`/`wait %N`, `kill %N`, `disown`, numbering, reaping)
+- `test-redirections.c` — I/O redirection, fd duplication, heredocs
+- `test-tab-complete.c` — tab completion engine, CDPATH completion
 - `test-environment.c` — environment variable operations
 - `test-history.c` — history add/get/search
+- `test-structured-data.c` — structured data (YAML/JSON) boxing
 - `test-module.c` — module loading and interfaces
-- `test-lsp-analysis.c` — language server analysis
+- `test-module-dispatch.c` — hook dispatch to implementing modules (error, signal, input filter, prompt, variable; first-claim and priority order)
+- `test-docs-consistency.c` — guards CLAUDE.md builtin list against code drift
+- `test-lsp-analysis.c`, `test-lsp-document.c`, `test-lsp-region.c`, `test-lsp-region-analyzer.c` — language server analysis
 
 ## Commits
 
@@ -164,7 +201,7 @@ Or with a shebang (`#!/usr/bin/env bacon`) and `chmod +x`.
 ## Known Issues / Gotchas
 
 - `${VAR:-N}` is default-value, NOT negative substring offset (bash syntax `${VAR: -N}` with space not supported)
-- Single-digit positional params only (`$1`–`$9`); multi-digit needs `${10}` which is not yet implemented
-- `for x in ;` (empty list with leading semicolon) is not parsed correctly — the `;` is treated as a list item. Use `for x in; do` or simply omit the empty-list case.
+- `${VAR/pat/rep}` uses glob (fnmatch) patterns, like bash: `a*` is greedy. To match literally, escape metacharacters.
+- Bare `$10` is `$1` + literal `0`; use `${10}` for the tenth positional parameter (supported).
 - Ctrl+C discards the current line in interactive mode (expected behavior)
 - Module CFLAGS must use single-quoted paths in Makefiles to avoid make variable expansion

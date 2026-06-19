@@ -17,6 +17,8 @@
 #include "../interfaces/bacon-directory-hook.h"
 #include "../interfaces/bacon-variable-hook.h"
 #include "../interfaces/bacon-job-hook.h"
+#include "../interfaces/bacon-error-handler.h"
+#include "../interfaces/bacon-signal-handler.h"
 #include "../interfaces/bacon-startup-shutdown.h"
 
 #include <gmodule.h>
@@ -86,11 +88,6 @@ typedef struct
  * The static mapping table.  Each interface may appear multiple times
  * if it covers more than one hook type (BaconJobHook has three vfuncs
  * that map to three distinct hook chains).
- *
- * Interfaces that do not yet have header files (error hook, pipeline
- * stage hook, signal hook, lifecycle hook) are not listed here.  When
- * those interfaces are defined, add entries to this table and the
- * corresponding dispatch functions will begin auto-detecting them.
  */
 static const InterfaceHookMapping interface_hook_map[] =
 {
@@ -104,6 +101,8 @@ static const InterfaceHookMapping interface_hook_map[] =
     { bacon_job_hook_get_type,            BACON_HOOK_JOB_STARTED         },
     { bacon_job_hook_get_type,            BACON_HOOK_JOB_FINISHED        },
     { bacon_job_hook_get_type,            BACON_HOOK_JOB_STOPPED         },
+    { bacon_error_handler_get_type,       BACON_HOOK_ERROR               },
+    { bacon_signal_handler_get_type,      BACON_HOOK_SIGNAL              },
     { bacon_startup_shutdown_get_type,    BACON_HOOK_STARTUP             },
     { bacon_startup_shutdown_get_type,    BACON_HOOK_SHUTDOWN            },
     { NULL,                              BACON_HOOK_LAST                }
@@ -878,17 +877,22 @@ bacon_module_manager_dispatch_error(
     for (i = 0; i < list->len; i++)
     {
         BaconHookEntry *entry;
+        gboolean claimed;
 
         entry = (BaconHookEntry *)g_ptr_array_index(list, i);
         if (!bacon_module_is_active(entry->module))
             continue;
 
         /*
-         * The error hook interface is not yet defined.  When it is,
-         * this will call the interface vfunc.  For now the hook list
-         * will always be empty since no module can implement an
-         * interface that does not exist.
+         * Error dispatch is first-claim: the first active handler
+         * that returns TRUE owns the error and short-circuits the
+         * chain (matching input-filter/command-interceptor semantics).
          */
+        claimed = bacon_error_handler_handle_error(
+                      BACON_ERROR_HANDLER(entry->module),
+                      pipeline, error, exit_code);
+        if (claimed)
+            return TRUE;
     }
 
     return FALSE;
@@ -908,17 +912,24 @@ bacon_module_manager_dispatch_signal(
     for (i = 0; i < list->len; i++)
     {
         BaconHookEntry *entry;
+        gboolean claimed;
 
         entry = (BaconHookEntry *)g_ptr_array_index(list, i);
         if (!bacon_module_is_active(entry->module))
             continue;
 
         /*
-         * The signal hook interface is not yet defined.  When it is,
-         * this will call the interface vfunc.  For now the hook list
-         * will always be empty since no module can implement an
-         * interface that does not exist.
+         * Signal dispatch is first-claim, like error dispatch: the
+         * first active handler that accepts the signal consumes it.
+         * Note that this entry point is normally reached from a safe
+         * context (the self-pipe drain), not directly from a signal
+         * handler, so implementations may use ordinary GLib/GObject
+         * calls.
          */
+        claimed = bacon_signal_handler_handle_signal(
+                      BACON_SIGNAL_HANDLER(entry->module), signum);
+        if (claimed)
+            return TRUE;
     }
 
     return FALSE;

@@ -355,14 +355,26 @@ bacon has a GInterface-based plugin architecture with 13 hook interfaces and 20+
 *** First-Party Modules
 - *autosuggestions* --- fish-style autosuggestions
 - *bookmarks* --- directory bookmarks
+- *clipboard* --- pipeline clipboard integration (Wayland/X11)
+- *command_not_found* --- package-manager suggestions for unknown commands
 - *dbus* --- D-Bus integration
 - *direnv* --- automatic environment switching
 - *fzf* --- fuzzy finder integration
 - *git* --- git status in prompt, branch info
 - *gobject_inspector* --- introspect GObjects at runtime
+- *http_client* --- built-in HTTP client (libsoup3)
+- *inotify_watch* --- enhanced file-watcher builtin with glob filtering
 - *notify* --- desktop notifications for long-running commands
+- *pipelog* --- pipeline logging and analytics
+- *sandbox* --- sandboxed command execution via Linux namespaces
+- *smart_paste* --- multi-line paste detection
+- *starship* --- Starship cross-shell prompt integration
+- *structured_pipeline* --- typed GVariant pipeline builtins
+- *sudo_bang* --- Escape+Escape to prepend/toggle =sudo=
 - *syntax_highlight* --- real-time syntax highlighting
 - *systemd* --- systemd unit helpers
+- *timer* --- command execution timer with prompt display
+- *typo_correction* --- "Did you mean...?" typo suggestions (Damerau-Levenshtein)
 
 *** Writing a Module
 A module is a GObject that implements one or more hook interfaces. The module manager discovers, loads, and dispatches hooks by priority.
@@ -438,11 +450,9 @@ bacon/
 │   ├── module/                 # Module base class and manager
 │   └── boxed/                  # GBoxed types (tokens, completions, redirections, ...)
 ├── modules/                    # First-party plugin modules
-├── tests/                      # GLib GTest suite (282 tests across 15 suites)
+├── tests/                      # GLib GTest suite (652 tests across 28 suites)
 ├── deps/                       # Bundled submodules (crispy, yaml-glib)
-├── examples/                   # Example functions and configs
 ├── data/                       # Desktop files, shell registration
-├── docs/                       # Documentation
 ├── config.mk                   # Build configuration
 ├── rules.mk                    # Build rules
 ├── Makefile                    # Top-level makefile

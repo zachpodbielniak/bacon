@@ -128,6 +128,7 @@ bacon_declare_command_run(BaconCommand  *cmd,
 	gboolean flag_integer = FALSE;
 	gboolean flag_array = FALSE;
 	gboolean flag_assoc = FALSE;
+	gboolean flag_nameref = FALSE;
 	gint i;
 	gint ret = 0;
 
@@ -167,6 +168,9 @@ bacon_declare_command_run(BaconCommand  *cmd,
 				break;
 			case 'A':
 				flag_assoc = TRUE;
+				break;
+			case 'n':
+				flag_nameref = TRUE;
 				break;
 			default:
 				g_set_error(error, BACON_ERROR, BACON_ERROR_EXEC,
@@ -239,6 +243,20 @@ bacon_declare_command_run(BaconCommand  *cmd,
 		if (bacon_declare_is_readonly(name)) {
 			g_printerr("declare: %s: readonly variable\n", name);
 			ret = 1;
+			g_free(name);
+			continue;
+		}
+
+		/*
+		 * -n: nameref.  `declare -n r=v` makes r a reference to v:
+		 * reads of $r resolve to $v and writes to r mutate v.  The
+		 * nameref itself holds no value, so do not set it as a plain
+		 * variable.  Without a value operand (`declare -n r`) the
+		 * reference target is empty (resolves to unset).
+		 */
+		if (flag_nameref && env != NULL) {
+			bacon_environment_set_nameref(env, name,
+			                             value != NULL ? value : "");
 			g_free(name);
 			continue;
 		}

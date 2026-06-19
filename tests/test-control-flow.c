@@ -196,6 +196,136 @@ test_for_multiple_words(void)
 	g_object_unref(shell);
 }
 
+/* ==== For Loop — empty list & edge cases ==== */
+
+static void
+test_for_empty_list_semicolon(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gint ret;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	/* `for x in ; do ...; done` — the documented gotcha: the ";" before
+	 * "do" used to become a spurious iteration with x=";".  Now the loop
+	 * body must not run at all. */
+	ret = bacon_shell_execute_line(shell,
+		"for x in ; do export BACON_FOR_EMPTY=\"$BACON_FOR_EMPTY<$x>\"; done");
+	g_assert_cmpint(ret, ==, 0);
+	g_assert_null(bacon_environment_get(env, "BACON_FOR_EMPTY"));
+
+	g_object_unref(shell);
+}
+
+static void
+test_for_empty_list_no_space(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell,
+		"for x in; do export BACON_FOR_EMPTY2=\"$BACON_FOR_EMPTY2<$x>\"; done");
+	g_assert_null(bacon_environment_get(env, "BACON_FOR_EMPTY2"));
+
+	g_object_unref(shell);
+}
+
+static void
+test_for_empty_list_multi_semicolon(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	/* Defensive: stacked separators still produce no iterations. */
+	bacon_shell_execute_line(shell,
+		"for x in ; ; do export BACON_FOR_EMPTY3=ran; done");
+	g_assert_null(bacon_environment_get(env, "BACON_FOR_EMPTY3"));
+
+	g_object_unref(shell);
+}
+
+static void
+test_for_leading_semicolon(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	/* A leading ";" before the items is stripped; the items iterate. */
+	bacon_shell_execute_line(shell,
+		"for x in ; a b; do export BACON_FOR_LEAD=\"$BACON_FOR_LEAD<$x>\"; done");
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_FOR_LEAD"),
+	                ==, "<a><b>");
+
+	g_object_unref(shell);
+}
+
+static void
+test_for_whitespace_only_list(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell,
+		"for x in    ; do export BACON_FOR_WS=ran; done");
+	g_assert_null(bacon_environment_get(env, "BACON_FOR_WS"));
+
+	g_object_unref(shell);
+}
+
+static void
+test_for_normal_still_works(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gint ret;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	/* Regression guard: the trailing ";" separator must not cling to
+	 * the last word, and all three items iterate. */
+	ret = bacon_shell_execute_line(shell,
+		"for x in a b c; do export BACON_FOR_NORM=\"$BACON_FOR_NORM<$x>\"; done");
+	g_assert_cmpint(ret, ==, 0);
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_FOR_NORM"),
+	                ==, "<a><b><c>");
+
+	g_object_unref(shell);
+}
+
+static void
+test_for_item_containing_semicolon_in_quotes(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	/* A quoted ";" is part of an item, not a separator; surrounding
+	 * quotes are stripped so the value is a;b, not "a;b". */
+	bacon_shell_execute_line(shell,
+		"for x in \"a;b\" \"c\"; do export BACON_FOR_Q=\"$BACON_FOR_Q<$x>\"; done");
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_FOR_Q"),
+	                ==, "<a;b><c>");
+
+	g_object_unref(shell);
+}
+
 /* ==== While Loop ==== */
 
 static void
@@ -570,6 +700,20 @@ main(int argc, char **argv)
 	                test_for_single_item);
 	g_test_add_func("/control/for/multiple-words",
 	                test_for_multiple_words);
+	g_test_add_func("/control/for/empty-list-semicolon",
+	                test_for_empty_list_semicolon);
+	g_test_add_func("/control/for/empty-list-no-space",
+	                test_for_empty_list_no_space);
+	g_test_add_func("/control/for/empty-list-multi-semicolon",
+	                test_for_empty_list_multi_semicolon);
+	g_test_add_func("/control/for/leading-semicolon",
+	                test_for_leading_semicolon);
+	g_test_add_func("/control/for/whitespace-only-list",
+	                test_for_whitespace_only_list);
+	g_test_add_func("/control/for/normal-still-works",
+	                test_for_normal_still_works);
+	g_test_add_func("/control/for/item-containing-semicolon-in-quotes",
+	                test_for_item_containing_semicolon_in_quotes);
 
 	/* While/until */
 	g_test_add_func("/control/while/basic",

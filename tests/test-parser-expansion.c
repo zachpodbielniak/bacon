@@ -1036,6 +1036,322 @@ test_var_replace_all(void)
 	g_object_unref(shell);
 }
 
+/* ---- Glob-based replacement and #/% anchors ---- */
+
+static void
+test_var_replace_glob(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *result;
+
+	shell = make_shell();
+	parser = make_parser(shell);
+	env = bacon_shell_get_environment(shell);
+	bacon_environment_set(env, "GV", "axc");
+
+	/* `a?c` is a glob pattern matching "axc" → replaced wholesale. */
+	result = bacon_parser_expand_variables(parser, "${GV/a?c/X}", env);
+	g_assert_cmpstr(result, ==, "X");
+	g_free(result);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_var_replace_first_glob(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *result;
+
+	shell = make_shell();
+	parser = make_parser(shell);
+	env = bacon_shell_get_environment(shell);
+	bacon_environment_set(env, "FG", "aXaYa");
+
+	/* `a*` greedily matches "aXaYa" from the start, so the whole
+	 * string is replaced (bash yields "Z" here). */
+	result = bacon_parser_expand_variables(parser, "${FG/a*/Z}", env);
+	g_assert_cmpstr(result, ==, "Z");
+	g_free(result);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_var_replace_all_glob(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *result;
+
+	shell = make_shell();
+	parser = make_parser(shell);
+	env = bacon_shell_get_environment(shell);
+	bacon_environment_set(env, "AG", "aXaYa");
+
+	result = bacon_parser_expand_variables(parser, "${AG//a*/Z}", env);
+	g_assert_cmpstr(result, ==, "Z");
+	g_free(result);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_var_replace_anchor_start(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *result;
+
+	shell = make_shell();
+	parser = make_parser(shell);
+	env = bacon_shell_get_environment(shell);
+	bacon_environment_set(env, "AS", "foofoo");
+
+	/* `#` anchors to the start: only the leading "foo" is replaced. */
+	result = bacon_parser_expand_variables(parser, "${AS/#foo/X}", env);
+	g_assert_cmpstr(result, ==, "Xfoo");
+	g_free(result);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_var_replace_anchor_end(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *result;
+
+	shell = make_shell();
+	parser = make_parser(shell);
+	env = bacon_shell_get_environment(shell);
+	bacon_environment_set(env, "AE", "foofoo");
+
+	/* `%` anchors to the end: only the trailing "foo" is replaced. */
+	result = bacon_parser_expand_variables(parser, "${AE/%foo/X}", env);
+	g_assert_cmpstr(result, ==, "fooX");
+	g_free(result);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_var_replace_anchor_no_match(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *result;
+
+	shell = make_shell();
+	parser = make_parser(shell);
+	env = bacon_shell_get_environment(shell);
+	bacon_environment_set(env, "AN", "foofoo");
+
+	/* Anchored pattern that does not match leaves the value unchanged. */
+	result = bacon_parser_expand_variables(parser, "${AN/#bar/X}", env);
+	g_assert_cmpstr(result, ==, "foofoo");
+	g_free(result);
+
+	result = bacon_parser_expand_variables(parser, "${AN/%bar/X}", env);
+	g_assert_cmpstr(result, ==, "foofoo");
+	g_free(result);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_var_replace_empty_replacement(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *result;
+
+	shell = make_shell();
+	parser = make_parser(shell);
+	env = bacon_shell_get_environment(shell);
+	bacon_environment_set(env, "ER", "axc");
+
+	/* Omitting the replacement deletes the first glob match. */
+	result = bacon_parser_expand_variables(parser, "${ER/a?c/}", env);
+	g_assert_cmpstr(result, ==, "");
+	g_free(result);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_var_replace_literal_still_works(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *result;
+
+	shell = make_shell();
+	parser = make_parser(shell);
+	env = bacon_shell_get_environment(shell);
+	bacon_environment_set(env, "LR", "abcabc");
+
+	/* A literal (non-glob) pattern still does exact replacement. */
+	result = bacon_parser_expand_variables(parser, "${LR/abc/X}", env);
+	g_assert_cmpstr(result, ==, "Xabc");
+	g_free(result);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_var_replace_special_chars(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *result;
+
+	shell = make_shell();
+	parser = make_parser(shell);
+	env = bacon_shell_get_environment(shell);
+
+	bacon_environment_set(env, "SC1", "abc");
+	result = bacon_parser_expand_variables(parser, "${SC1/[abc]/X}", env);
+	g_assert_cmpstr(result, ==, "Xbc");
+	g_free(result);
+
+	bacon_environment_set(env, "SC2", "a1b2");
+	result = bacon_parser_expand_variables(parser, "${SC2/[0-9]/N}", env);
+	g_assert_cmpstr(result, ==, "aNb2");
+	g_free(result);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_var_strip_still_works(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *result;
+
+	shell = make_shell();
+	parser = make_parser(shell);
+	env = bacon_shell_get_environment(shell);
+	bacon_environment_set(env, "ST", "archive.tar.gz");
+
+	/* ${var#*.} strips the shortest leading *. match. */
+	result = bacon_parser_expand_variables(parser, "${ST#*.}", env);
+	g_assert_cmpstr(result, ==, "tar.gz");
+	g_free(result);
+
+	/* ${var%%.*} strips the longest leading *. match. */
+	result = bacon_parser_expand_variables(parser, "${ST%%.*}", env);
+	g_assert_cmpstr(result, ==, "archive");
+	g_free(result);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_var_indirect_scalar(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *result;
+
+	shell = make_shell();
+	parser = make_parser(shell);
+	env = bacon_shell_get_environment(shell);
+
+	/* ref=x; x=value; ${!ref} -> value (one level, bash semantics). */
+	bacon_environment_set(env, "x", "value");
+	bacon_environment_set(env, "ref", "x");
+	result = bacon_parser_expand_variables(parser, "${!ref}", env);
+	g_assert_cmpstr(result, ==, "value");
+	g_free(result);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_var_indirect_undefined(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *result;
+
+	shell = make_shell();
+	parser = make_parser(shell);
+	env = bacon_shell_get_environment(shell);
+
+	/* ${!nope} where nope is unset -> empty, no crash. */
+	result = bacon_parser_expand_variables(parser, "${!nope}", env);
+	g_assert_cmpstr(result, ==, "");
+	g_free(result);
+
+	/* ref points at an unset target -> empty. */
+	bacon_environment_set(env, "ref2", "missing");
+	result = bacon_parser_expand_variables(parser, "${!ref2}", env);
+	g_assert_cmpstr(result, ==, "");
+	g_free(result);
+
+	/* ref itself is empty -> empty. */
+	bacon_environment_set(env, "ref3", "");
+	result = bacon_parser_expand_variables(parser, "${!ref3}", env);
+	g_assert_cmpstr(result, ==, "");
+	g_free(result);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_var_indirect_one_level_only(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *result;
+
+	shell = make_shell();
+	parser = make_parser(shell);
+	env = bacon_shell_get_environment(shell);
+
+	/* a=b; b=c; c=d; ${!a} -> c (one hop: a's value is "b", expand b -> "c").
+	 * bash does exactly one level of indirection for scalar ${!var}. */
+	bacon_environment_set(env, "a", "b");
+	bacon_environment_set(env, "b", "c");
+	bacon_environment_set(env, "c", "d");
+	result = bacon_parser_expand_variables(parser, "${!a}", env);
+	g_assert_cmpstr(result, ==, "c");
+	g_free(result);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
 static void
 test_var_uppercase_first(void)
 {
@@ -1292,6 +1608,32 @@ main(int argc, char **argv)
 	                test_var_replace_first);
 	g_test_add_func("/parser/var/replace-all",
 	                test_var_replace_all);
+	g_test_add_func("/parser/var/replace-glob",
+	                test_var_replace_glob);
+	g_test_add_func("/parser/var/replace-first-glob",
+	                test_var_replace_first_glob);
+	g_test_add_func("/parser/var/replace-all-glob",
+	                test_var_replace_all_glob);
+	g_test_add_func("/parser/var/replace-anchor-start",
+	                test_var_replace_anchor_start);
+	g_test_add_func("/parser/var/replace-anchor-end",
+	                test_var_replace_anchor_end);
+	g_test_add_func("/parser/var/replace-anchor-no-match",
+	                test_var_replace_anchor_no_match);
+	g_test_add_func("/parser/var/replace-empty-replacement",
+	                test_var_replace_empty_replacement);
+	g_test_add_func("/parser/var/replace-literal-still-works",
+	                test_var_replace_literal_still_works);
+	g_test_add_func("/parser/var/replace-special-chars",
+	                test_var_replace_special_chars);
+	g_test_add_func("/parser/var/strip-still-works",
+	                test_var_strip_still_works);
+	g_test_add_func("/parser/var/indirect-scalar",
+	                test_var_indirect_scalar);
+	g_test_add_func("/parser/var/indirect-undefined",
+	                test_var_indirect_undefined);
+	g_test_add_func("/parser/var/indirect-one-level-only",
+	                test_var_indirect_one_level_only);
 	g_test_add_func("/parser/var/uppercase-first",
 	                test_var_uppercase_first);
 	g_test_add_func("/parser/var/uppercase-all",

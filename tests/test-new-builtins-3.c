@@ -391,6 +391,99 @@ test_declare_set_variable(void)
 }
 
 static void
+test_declare_nameref_basic(void)
+{
+	BaconDeclareCommand *decl;
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gint ret;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+	decl = bacon_declare_command_new();
+
+	bacon_environment_set(env, "v", "hello");
+	ret = run_cmd(BACON_COMMAND(decl), shell,
+	              "declare", "-n", "r=v", NULL);
+	g_assert_cmpint(ret, ==, 0);
+	g_assert_true(bacon_environment_is_nameref(env, "r"));
+	/* Reading the nameref resolves to the target's value. */
+	g_assert_cmpstr(bacon_environment_get(env, "r"), ==, "hello");
+
+	g_object_unref(decl);
+	g_object_unref(shell);
+}
+
+static void
+test_declare_nameref_writeback(void)
+{
+	BaconDeclareCommand *decl;
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gint ret;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+	decl = bacon_declare_command_new();
+
+	ret = run_cmd(BACON_COMMAND(decl), shell,
+	              "declare", "-n", "r=v", NULL);
+	g_assert_cmpint(ret, ==, 0);
+	/* Writing through the nameref mutates the target variable. */
+	bacon_environment_set(env, "r", "world");
+	g_assert_cmpstr(bacon_environment_get(env, "v"), ==, "world");
+	g_assert_cmpstr(bacon_environment_get(env, "r"), ==, "world");
+
+	g_object_unref(decl);
+	g_object_unref(shell);
+}
+
+static void
+test_declare_nameref_undefined_target(void)
+{
+	BaconDeclareCommand *decl;
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gint ret;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+	decl = bacon_declare_command_new();
+
+	ret = run_cmd(BACON_COMMAND(decl), shell,
+	              "declare", "-n", "r=missing", NULL);
+	g_assert_cmpint(ret, ==, 0);
+	/* An undefined target resolves to unset (NULL), no crash. */
+	g_assert_null(bacon_environment_get(env, "r"));
+
+	g_object_unref(decl);
+	g_object_unref(shell);
+}
+
+static void
+test_declare_nameref_chain(void)
+{
+	BaconDeclareCommand *decl;
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gint ret;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+	decl = bacon_declare_command_new();
+
+	bacon_environment_set(env, "c", "x");
+	ret = run_cmd(BACON_COMMAND(decl), shell,
+	              "declare", "-n", "a=b", "-n", "b=c", NULL);
+	g_assert_cmpint(ret, ==, 0);
+	/* Chain a->b->c resolves fully to c's value. */
+	g_assert_cmpstr(bacon_environment_get(env, "a"), ==, "x");
+
+	g_object_unref(decl);
+	g_object_unref(shell);
+}
+
+static void
 test_declare_export(void)
 {
 	BaconDeclareCommand *decl;
@@ -1344,6 +1437,10 @@ main(int argc, char **argv)
 	g_test_add_func("/builtins3/declare/print-var",     test_declare_print_var);
 	g_test_add_func("/builtins3/declare/typeset-name",  test_declare_typeset_name);
 	g_test_add_func("/builtins3/declare/metadata",      test_declare_metadata);
+	g_test_add_func("/builtins3/declare/nameref-basic",          test_declare_nameref_basic);
+	g_test_add_func("/builtins3/declare/nameref-writeback",      test_declare_nameref_writeback);
+	g_test_add_func("/builtins3/declare/nameref-undefined-target", test_declare_nameref_undefined_target);
+	g_test_add_func("/builtins3/declare/nameref-chain",          test_declare_nameref_chain);
 
 	/* readonly */
 	g_test_add_func("/builtins3/readonly/print",          test_readonly_print);

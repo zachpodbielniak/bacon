@@ -44,6 +44,18 @@ BaconShell *bacon_shell_new (BaconFlags flags);
 void bacon_shell_run (BaconShell *self);
 
 /**
+ * bacon_shell_dispatch_pending_signals:
+ * @self: a #BaconShell
+ *
+ * Drains any Unix signals queued by the module-signal self-pipe and
+ * forwards each to the module manager's #BaconSignalHandler chain.
+ * Safe to call only from normal (non-signal) context; the interactive
+ * REPL invokes it from the readline event hook.  Tests may call it to
+ * exercise signal dispatch without raising a real signal.
+ */
+void bacon_shell_dispatch_pending_signals (BaconShell *self);
+
+/**
  * bacon_shell_execute_line:
  * @self: a #BaconShell
  * @text: a command line to execute

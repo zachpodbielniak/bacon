@@ -40,6 +40,11 @@ struct _BaconEnvironmentPrivate
 
     /* Associative arrays: name -> GHashTable of gchar*->gchar* */
     GHashTable *assoc_arrays;
+
+    /* Namerefs (declare -n): name -> target variable name (both gchar*,
+     * owned).  A nameref does not hold a value of its own; reads and
+     * writes through it are redirected to its target. */
+    GHashTable *namerefs;
 };
 
 struct _BaconEnvironment
@@ -84,6 +89,7 @@ bacon_environment_finalize(GObject *object)
     g_hash_table_destroy(priv->exports);
     g_hash_table_destroy(priv->arrays);
     g_hash_table_destroy(priv->assoc_arrays);
+    g_hash_table_destroy(priv->namerefs);
 
     G_OBJECT_CLASS(bacon_environment_parent_class)->finalize(object);
 }
@@ -130,6 +136,8 @@ bacon_environment_init(BaconEnvironment *self)
                                           g_free, destroy_array_value);
     priv->assoc_arrays = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                 g_free, destroy_assoc_value);
+    priv->namerefs = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                           g_free, g_free);
 
     /* Import the current process environment */
     envp = g_get_environ();
@@ -161,13 +169,33 @@ bacon_environment_get(BaconEnvironment *self,
                       const gchar     *name)
 {
     BaconEnvironmentPrivate *priv;
+    const gchar *resolved;
 
     g_return_val_if_fail(BACON_IS_ENVIRONMENT(self), NULL);
     g_return_val_if_fail(name != NULL, NULL);
 
     priv = bacon_environment_get_instance_private(self);
 
-    return g_hash_table_lookup(priv->vars, name);
+    /*
+     * Resolve nameref chains: if @name is a nameref, follow its target
+     * (and any further namerefs) until a non-nameref variable is reached.
+     * A cycle (r->s, s->r) is bounded by a hard iteration cap so it
+     * cannot loop forever; the last reachable name is looked up.
+     */
+    resolved = name;
+    {
+        gint hops;
+        const gchar *target;
+
+        for (hops = 0; hops < 64; hops++) {
+            target = g_hash_table_lookup(priv->namerefs, resolved);
+            if (target == NULL)
+                break;
+            resolved = target;
+        }
+    }
+
+    return g_hash_table_lookup(priv->vars, resolved);
 }
 
 void
@@ -177,6 +205,7 @@ bacon_environment_set(BaconEnvironment *self,
 {
     BaconEnvironmentPrivate *priv;
     gchar *old_value;
+    const gchar *resolved;
 
     g_return_if_fail(BACON_IS_ENVIRONMENT(self));
     g_return_if_fail(name != NULL);
@@ -184,13 +213,70 @@ bacon_environment_set(BaconEnvironment *self,
 
     priv = bacon_environment_get_instance_private(self);
 
-    old_value = g_strdup(g_hash_table_lookup(priv->vars, name));
-    g_hash_table_replace(priv->vars, g_strdup(name), g_strdup(value));
+    /* Writes through a nameref redirect to the target variable. */
+    resolved = name;
+    {
+        gint hops;
+        const gchar *target;
+
+        for (hops = 0; hops < 64; hops++) {
+            target = g_hash_table_lookup(priv->namerefs, resolved);
+            if (target == NULL)
+                break;
+            resolved = target;
+        }
+    }
+
+    old_value = g_strdup(g_hash_table_lookup(priv->vars, resolved));
+    g_hash_table_replace(priv->vars, g_strdup(resolved), g_strdup(value));
 
     g_signal_emit(self, signals[SIGNAL_VARIABLE_CHANGED], 0,
-                  name, old_value, value);
+                  resolved, old_value, value);
 
     g_free(old_value);
+}
+
+/* ---- Nameref (declare -n) API ---- */
+
+gboolean
+bacon_environment_is_nameref(BaconEnvironment *self,
+                             const gchar     *name)
+{
+    BaconEnvironmentPrivate *priv;
+
+    g_return_val_if_fail(BACON_IS_ENVIRONMENT(self), FALSE);
+    g_return_val_if_fail(name != NULL, FALSE);
+
+    priv = bacon_environment_get_instance_private(self);
+    return g_hash_table_contains(priv->namerefs, name);
+}
+
+const gchar *
+bacon_environment_get_nameref_target(BaconEnvironment *self,
+                                     const gchar     *name)
+{
+    BaconEnvironmentPrivate *priv;
+
+    g_return_val_if_fail(BACON_IS_ENVIRONMENT(self), NULL);
+    g_return_val_if_fail(name != NULL, NULL);
+
+    priv = bacon_environment_get_instance_private(self);
+    return g_hash_table_lookup(priv->namerefs, name);
+}
+
+void
+bacon_environment_set_nameref(BaconEnvironment *self,
+                              const gchar     *name,
+                              const gchar     *target)
+{
+    BaconEnvironmentPrivate *priv;
+
+    g_return_if_fail(BACON_IS_ENVIRONMENT(self));
+    g_return_if_fail(name != NULL);
+    g_return_if_fail(target != NULL);
+
+    priv = bacon_environment_get_instance_private(self);
+    g_hash_table_replace(priv->namerefs, g_strdup(name), g_strdup(target));
 }
 
 void

@@ -265,6 +265,31 @@ bacon_glob_expand(const gchar *pattern)
         return results;
     }
 
+    /*
+     * Preserve an explicit "./" prefix.  The recursive expander descends
+     * a leading "." segment as the current directory and yields bare
+     * names (e.g. "script.sh" for "./scr*.sh"), but bash keeps the
+     * literal "./" in the result so that the path still refers to the
+     * current directory rather than being looked up via PATH.  Re-prefix
+     * each relative match with "./" when the pattern began with "./".
+     */
+    if (g_str_has_prefix(pattern, "./")) {
+        guint r;
+
+        for (r = 0; r < results->len; r++) {
+            gchar *match;
+            gchar *prefixed;
+
+            match = g_ptr_array_index(results, r);
+            if (match[0] == '/' || g_str_has_prefix(match, "./"))
+                continue;
+
+            prefixed = g_strconcat("./", match, NULL);
+            g_ptr_array_index(results, r) = prefixed;
+            g_free(match);
+        }
+    }
+
     /* Sort results alphabetically */
     g_ptr_array_sort(results, compare_strings);
 

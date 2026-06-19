@@ -24,6 +24,8 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/wait.h>
+#include <stdio.h>
+#include <fnmatch.h>
 
 /**
  * SECTION:bacon-parser
@@ -482,31 +484,35 @@ bacon_parser_tokenize(BaconParser  *self,
         {
             GString *word;
             guint start_col;
+            gboolean word_globbable;
 
             word = g_string_new(NULL);
             start_col = col;
+            word_globbable = FALSE;
 
             while (p < end && *p != ' ' && *p != '\t' && *p != '\n' &&
                    !is_operator_start(*p)) {
                 if (*p == '\\' && (p + 1) < end) {
-                    /* Escaped character */
+                    /* Escaped character — never counts as a glob char */
                     if (*(p + 1) != '\n') {
                         g_string_append_c(word, *(p + 1));
                     }
                     p += 2;
                     col += 2;
                 } else if (*p == '$' && (p + 1) < end && *(p + 1) == '\'') {
-                    /* $'...' ANSI-C quoting */
+                    /* $'...' ANSI-C quoting — contents are literal */
                     p += 2;
                     col += 2;
                     p = read_ansi_c_quoted(p, end, word);
                     col++;  /* closing quote */
                 } else if (*p == '\'') {
+                    /* Single-quoted — contents are literal */
                     p++;
                     col++;
                     p = read_single_quoted(p, end, word);
                     col++;  /* closing quote */
                 } else if (*p == '"') {
+                    /* Double-quoted — glob chars inside are literal */
                     p++;
                     col++;
                     p = read_double_quoted(p, end, word);
@@ -515,6 +521,11 @@ bacon_parser_tokenize(BaconParser  *self,
                     /* Check for 2> in the middle of a word */
                     if (*p == '2' && (p + 1) < end && *(p + 1) == '>')
                         break;
+                    /* Bare (unquoted) glob metacharacter marks the word
+                     * eligible for filename expansion, matching bash:
+                     * only unquoted *, ?, and [ trigger globbing. */
+                    if (*p == '*' || *p == '?' || *p == '[')
+                        word_globbable = TRUE;
                     g_string_append_c(word, *p);
                     p++;
                     col++;
@@ -523,9 +534,11 @@ bacon_parser_tokenize(BaconParser  *self,
 
             if (word->len > 0) {
                 g_ptr_array_add(tokens,
-                                 bacon_token_new(BACON_TOKEN_WORD, word->str,
-                                                line, start_col,
-                                                (guint)word->len));
+                                 bacon_token_new_full(BACON_TOKEN_WORD,
+                                                      word->str,
+                                                      line, start_col,
+                                                      (guint)word->len,
+                                                      word_globbable));
             }
 
             g_string_free(word, TRUE);
@@ -1055,6 +1068,270 @@ bacon_parser_eval_arithmetic(BaconParser      *self,
 
 /* ---- Variable expansion ---- */
 
+/*
+ * run_cmdsub_in_shell:
+ * @self: the parser (used to reach the attached #BaconShell)
+ * @cmd: the command string to execute
+ *
+ * Executes @cmd in the current bacon shell context — so shell
+ * functions, aliases, builtins, and shell variables are all visible,
+ * matching bash semantics for $() and `` substitution — and captures
+ * the command's stdout.
+ *
+ * This is done by forking a child that redirects its stdout to a pipe
+ * and calls bacon_shell_execute_line() on @cmd, then exits with the
+ * last status.  The parent reads the pipe and trims trailing newlines.
+ *
+ * If the parser has no attached shell (e.g. standalone use for
+ * analysis), it falls back to /bin/sh -c, preserving the previous
+ * behavior.
+ *
+ * Returns: a newly allocated string (trailing newlines trimmed, never
+ *   %NULL).  Free with g_free().
+ */
+static gchar *
+run_cmdsub_in_shell(BaconParser *self, const gchar *cmd)
+{
+    BaconParserPrivate *pp;
+    gchar *output;
+
+    g_return_val_if_fail(cmd != NULL, g_strdup(""));
+
+    pp = bacon_parser_get_instance_private(self);
+
+    /* No attached shell: fall back to /bin/sh -c (previous behavior). */
+    if (pp->shell == NULL) {
+        gchar *std_out;
+        gint exit_status;
+        gchar *argv[4];
+        GError *err;
+
+        std_out = NULL;
+        exit_status = 0;
+        err = NULL;
+        argv[0] = "/bin/sh";
+        argv[1] = "-c";
+        argv[2] = (gchar *)cmd;
+        argv[3] = NULL;
+
+        if (g_spawn_sync(NULL, argv, NULL, G_SPAWN_STDERR_TO_DEV_NULL,
+                         NULL, NULL, &std_out, NULL, &exit_status, &err)) {
+            output = std_out != NULL ? std_out : g_strdup("");
+        } else {
+            g_clear_error(&err);
+            output = g_strdup("");
+        }
+    } else {
+        int pipefd[2];
+        pid_t pid;
+
+        if (pipe(pipefd) < 0)
+            return g_strdup("");
+
+        pid = fork();
+        if (pid < 0) {
+            close(pipefd[0]);
+            close(pipefd[1]);
+            return g_strdup("");
+        }
+
+        if (pid == 0) {
+            /* Child: flush any inherited stdout buffer to the original
+             * fd (so it is not re-emitted into the capture pipe), then
+             * redirect stdout to the pipe and run @cmd in-shell. */
+            gint child_exit;
+
+            fflush(stdout);
+            close(pipefd[0]);
+            dup2(pipefd[1], STDOUT_FILENO);
+            close(pipefd[1]);
+
+            signal(SIGPIPE, SIG_DFL);
+
+            child_exit = bacon_shell_execute_line(pp->shell, cmd);
+            fflush(stdout);
+            _exit(child_exit);
+        }
+
+        /* Parent: read everything the child wrote. */
+        {
+            GString *buf;
+            gchar tmp[4096];
+            ssize_t n;
+            int status;
+            pid_t w;
+
+            close(pipefd[1]);
+            buf = g_string_new(NULL);
+            n = 0;
+            while ((n = read(pipefd[0], tmp, sizeof(tmp))) > 0)
+                g_string_append_len(buf, tmp, (gsize)n);
+            close(pipefd[0]);
+
+            do {
+                w = waitpid(pid, &status, 0);
+            } while (w == -1 && errno == EINTR);
+
+            output = g_string_free(buf, FALSE);
+        }
+    }
+
+    /* Trim trailing newlines (bash strips them from command output). */
+    {
+        gsize len;
+
+        len = strlen(output);
+        while (len > 0 && output[len - 1] == '\n') {
+            output[len - 1] = '\0';
+            len--;
+        }
+    }
+
+    return output;
+}
+
+/*
+ * glob_match_substr:
+ * @pattern: a shell glob pattern (supports *, ?, [...] via fnmatch)
+ * @substr: the candidate substring to test
+ *
+ * Returns %TRUE if @pattern matches @substr in full.
+ */
+static gboolean
+glob_match_substr(const gchar *pattern,
+                  const gchar *substr)
+{
+    return (fnmatch(pattern, substr, 0) == 0);
+}
+
+/*
+ * glob_replace:
+ * @value: the string to operate on
+ * @pattern: a shell glob pattern
+ * @replacement: the string to substitute for each match
+ * @global: %TRUE for ${var//pat/rep} (all matches), %FALSE for first
+ * @anchor: 0 = no anchor, '#' = match at start, '%' = match at end
+ *
+ * Replaces matches of @pattern in @value with @replacement, using glob
+ * (fnmatch) semantics so patterns like `a?c`, `[abc]`, and `[^0-9]` work
+ * as in bash.  Matches are non-empty and leftmost-longest; `#` anchors
+ * the match to the start of @value, `%` to the end.  An empty pattern
+ * with an anchor inserts @replacement at that end (bash behavior).
+ *
+ * Returns: a newly allocated result string.  Free with g_free().
+ */
+static gchar *
+glob_replace(const gchar *value,
+             const gchar *pattern,
+             const gchar *replacement,
+             gboolean     global,
+             gchar        anchor)
+{
+    gsize len;
+    gsize start;
+    GString *out;
+
+    g_return_val_if_fail(value != NULL, g_strdup(""));
+    g_return_val_if_fail(pattern != NULL, g_strdup(value));
+    g_return_val_if_fail(replacement != NULL, g_strdup(value));
+
+    len = strlen(value);
+    out = g_string_new(NULL);
+
+    if (pattern[0] == '\0') {
+        /* Empty pattern: anchored forms insert at the end; otherwise
+         * leave the value unchanged (matches bash). */
+        if (anchor == '#') {
+            g_string_append(out, replacement);
+            g_string_append(out, value);
+        } else if (anchor == '%') {
+            g_string_append(out, value);
+            g_string_append(out, replacement);
+        } else {
+            g_string_append(out, value);
+        }
+        return g_string_free(out, FALSE);
+    }
+
+    if (anchor == '#') {
+        /* Longest prefix match. */
+        gsize j;
+        gboolean matched = FALSE;
+
+        for (j = len; j > 0; j--) {
+            gchar *sub = g_strndup(value, j);
+            gboolean m = glob_match_substr(pattern, sub);
+            g_free(sub);
+            if (m) {
+                g_string_append(out, replacement);
+                g_string_append(out, value + j);
+                matched = TRUE;
+                break;
+            }
+        }
+        if (!matched)
+            g_string_append(out, value);
+        return g_string_free(out, FALSE);
+    }
+
+    if (anchor == '%') {
+        /* Longest suffix match: scan the start index upward and take
+         * the first (smallest start = longest) non-empty suffix that
+         * matches. */
+        gsize i;
+        gboolean matched = FALSE;
+
+        for (i = 0; i < len; i++) {
+            gchar *sub = g_strndup(value + i, len - i);
+            gboolean m = glob_match_substr(pattern, sub);
+            g_free(sub);
+            if (m) {
+                g_string_append_len(out, value, (gssize)i);
+                g_string_append(out, replacement);
+                matched = TRUE;
+                break;
+            }
+        }
+        if (!matched)
+            g_string_append(out, value);
+        return g_string_free(out, FALSE);
+    }
+
+    /* Unanchored: leftmost start with a non-empty match; longest match
+     * at that start.  For global, repeat non-overlappingly. */
+    start = 0;
+    while (start <= len) {
+        gsize j;
+        gboolean matched = FALSE;
+
+        for (j = len; j > start; j--) {
+            gchar *sub = g_strndup(value + start, j - start);
+            gboolean m = glob_match_substr(pattern, sub);
+            g_free(sub);
+            if (m) {
+                g_string_append(out, replacement);
+                start = j;
+                matched = TRUE;
+                break;
+            }
+        }
+        if (matched) {
+            if (!global) {
+                /* Append the unmatched tail and finish. */
+                g_string_append(out, value + start);
+                break;
+            }
+            /* global: continue scanning after the replaced region. */
+            continue;
+        }
+        if (start < len)
+            g_string_append_c(out, value[start]);
+        start++;
+    }
+
+    return g_string_free(out, FALSE);
+}
+
 gchar *
 bacon_parser_expand_variables(BaconParser      *self,
                               const gchar     *text,
@@ -1250,6 +1527,30 @@ bacon_parser_expand_variables(BaconParser      *self,
 
                         g_free(aname);
                         g_free(subscript);
+                        p = close_brace + 1;
+                        continue;
+                    }
+
+                    /*
+                     * ${!var} — scalar indirect: look up @var, treat its
+                     * value as the name of another variable, and expand
+                     * that variable (one level, matching bash).  Unset
+                     * @var or an unset target yields the empty string.
+                     */
+                    {
+                        g_autofree gchar *iname = NULL;
+                        const gchar *ref_val;
+
+                        iname = g_strndup(start + 1,
+                                          (gsize)(close_brace - start - 1));
+                        ref_val = bacon_environment_get(env, iname);
+                        if (ref_val != NULL && ref_val[0] != '\0') {
+                            const gchar *target;
+
+                            target = bacon_environment_get(env, ref_val);
+                            if (target != NULL)
+                                g_string_append(result, target);
+                        }
                         p = close_brace + 1;
                         continue;
                     }
@@ -1628,12 +1929,15 @@ bacon_parser_expand_variables(BaconParser      *self,
                         g_free(pattern);
                     } else if (op_char == '/') {
                         /* ${var/pattern/replacement}
-                         * ${var//pattern/replacement} */
+                         * ${var//pattern/replacement}
+                         * ${var/#pattern/replacement}  (anchor to start)
+                         * ${var/%pattern/replacement}  (anchor to end) */
                         gchar *spec;
                         gchar *slash;
                         gchar *pattern;
                         gchar *replacement;
                         gboolean global;
+                        gchar anchor;
 
                         var_name = g_strndup(start,
                                              (gsize)(op_pos - start));
@@ -1641,6 +1945,21 @@ bacon_parser_expand_variables(BaconParser      *self,
                         spec = g_strndup(
                             op_pos + (global ? 2 : 1),
                             (gsize)(close_brace - op_pos - (global ? 2 : 1)));
+
+                        /*
+                         * A leading '#' or '%' in the pattern anchors
+                         * the match to the start or end of the value,
+                         * matching bash ${var/#pat/rep} / ${var/%pat/rep}.
+                         */
+                        anchor = 0;
+                        if (spec[0] == '#' || spec[0] == '%') {
+                            gchar *shifted;
+
+                            anchor = spec[0];
+                            shifted = g_strdup(spec + 1);
+                            g_free(spec);
+                            spec = shifted;
+                        }
 
                         slash = strchr(spec, '/');
                         if (slash != NULL) {
@@ -1654,34 +1973,12 @@ bacon_parser_expand_variables(BaconParser      *self,
 
                         value = bacon_environment_get(env, var_name);
                         if (value != NULL) {
-                            if (global) {
-                                /* Replace all occurrences */
-                                gchar **parts;
+                            gchar *res;
 
-                                parts = g_strsplit(value, pattern, -1);
-                                if (parts != NULL) {
-                                    gchar *joined;
-
-                                    joined = g_strjoinv(replacement, parts);
-                                    g_string_append(result, joined);
-                                    g_free(joined);
-                                    g_strfreev(parts);
-                                }
-                            } else {
-                                /* Replace first occurrence */
-                                const gchar *found;
-
-                                found = strstr(value, pattern);
-                                if (found != NULL) {
-                                    g_string_append_len(result, value,
-                                                        (gssize)(found - value));
-                                    g_string_append(result, replacement);
-                                    g_string_append(result,
-                                                    found + strlen(pattern));
-                                } else {
-                                    g_string_append(result, value);
-                                }
-                            }
+                            res = glob_replace(value, pattern,
+                                               replacement, global, anchor);
+                            g_string_append(result, res);
+                            g_free(res);
                         }
                         g_free(var_name);
                         g_free(spec);
@@ -1792,8 +2089,6 @@ bacon_parser_expand_variables(BaconParser      *self,
                 gint depth;
                 gchar *cmd;
                 gchar *output;
-                gchar *trimmed;
-                GError *err = NULL;
 
                 p++;
                 start = p;
@@ -1812,43 +2107,12 @@ bacon_parser_expand_variables(BaconParser      *self,
                 if (p < end_ptr)
                     p++;  /* skip closing ) */
 
-                /* Execute via /bin/sh -c */
-                {
-                    gchar *std_out = NULL;
-                    gint exit_status;
-                    gchar *argv[4];
+                /* Execute in the current shell context so functions,
+                 * aliases, builtins, and variables are visible. */
+                output = run_cmdsub_in_shell(self, cmd);
 
-                    argv[0] = "/bin/sh";
-                    argv[1] = "-c";
-                    argv[2] = cmd;
-                    argv[3] = NULL;
-
-                    if (g_spawn_sync(NULL, argv, NULL,
-                                     G_SPAWN_STDERR_TO_DEV_NULL,
-                                     NULL, NULL,
-                                     &std_out, NULL,
-                                     &exit_status, &err)) {
-                        output = std_out;
-                    } else {
-                        g_clear_error(&err);
-                        output = g_strdup("");
-                    }
-                }
-
-                /* Trim trailing newlines */
-                if (output != NULL) {
-                    gsize len;
-
-                    len = strlen(output);
-                    while (len > 0 && output[len - 1] == '\n') {
-                        output[len - 1] = '\0';
-                        len--;
-                    }
-                }
-
-                trimmed = (output != NULL) ? output : g_strdup("");
-                g_string_append(result, trimmed);
-                g_free(trimmed);
+                g_string_append(result, output);
+                g_free(output);
                 g_free(cmd);
                 continue;
             }
@@ -2040,14 +2304,13 @@ bacon_parser_expand_variables(BaconParser      *self,
             continue;
         }
 
-        /* `command` — backtick command substitution */
+        /* `command` — backtick command substitution.
+         * Same in-shell evaluation path as $(...) above, so functions,
+         * aliases, builtins, and variables remain visible. */
         if (*p == '`') {
             const gchar *start;
             gchar *cmd;
-            gchar *std_out = NULL;
-            gint exit_status;
-            gchar *argv_bt[4];
-            GError *err = NULL;
+            gchar *output;
 
             p++;
             start = p;
@@ -2064,31 +2327,9 @@ bacon_parser_expand_variables(BaconParser      *self,
             if (p < end_ptr)
                 p++;  /* skip closing ` */
 
-            argv_bt[0] = "/bin/sh";
-            argv_bt[1] = "-c";
-            argv_bt[2] = cmd;
-            argv_bt[3] = NULL;
-
-            if (g_spawn_sync(NULL, argv_bt, NULL,
-                             G_SPAWN_STDERR_TO_DEV_NULL,
-                             NULL, NULL,
-                             &std_out, NULL,
-                             &exit_status, &err))
-            {
-                if (std_out != NULL) {
-                    gsize len;
-
-                    len = strlen(std_out);
-                    while (len > 0 && std_out[len - 1] == '\n') {
-                        std_out[len - 1] = '\0';
-                        len--;
-                    }
-                    g_string_append(result, std_out);
-                    g_free(std_out);
-                }
-            } else {
-                g_clear_error(&err);
-            }
+            output = run_cmdsub_in_shell(self, cmd);
+            g_string_append(result, output);
+            g_free(output);
             g_free(cmd);
             continue;
         }
@@ -2157,6 +2398,22 @@ bacon_parser_expand_variables(BaconParser      *self,
                 /* Reset signal dispositions */
                 signal(SIGPIPE, SIG_DFL);
 
+                {
+                    BaconParserPrivate *pp;
+
+                    pp = bacon_parser_get_instance_private(self);
+                    if (pp->shell != NULL) {
+                        gint child_exit;
+
+                        fflush(stdout);
+                        child_exit = bacon_shell_execute_line(pp->shell,
+                                                               cmd);
+                        fflush(stdout);
+                        _exit(child_exit);
+                    }
+                }
+
+                /* No attached shell: fall back to /bin/sh -c. */
                 execlp("/bin/sh", "/bin/sh", "-c", cmd, NULL);
                 _exit(127);
             }
@@ -2972,7 +3229,31 @@ bacon_parser_parse(BaconParser   *self,
                 bacon_pipeline_set_negate(current_pipeline, TRUE);
                 continue;
             }
-            g_ptr_array_add(current_argv, g_strdup(tok->text));
+
+            /*
+             * Filename expansion (globbing). Only words that contain
+             * unquoted glob metacharacters are eligible; quoted patterns
+             * carry globbable == FALSE and are kept literally. On no
+             * match, bacon_glob_expand() returns the original pattern,
+             * which matches bash's default (non-nullglob) behavior.
+             */
+            if (tok->globbable) {
+                GPtrArray *matches;
+                guint m;
+
+                matches = bacon_glob_expand(tok->text);
+                if (matches != NULL) {
+                    for (m = 0; m < matches->len; m++) {
+                        g_ptr_array_add(current_argv,
+                                        g_ptr_array_index(matches, m));
+                    }
+                    g_ptr_array_free(matches, FALSE);
+                } else {
+                    g_ptr_array_add(current_argv, g_strdup(tok->text));
+                }
+            } else {
+                g_ptr_array_add(current_argv, g_strdup(tok->text));
+            }
             continue;
         }
 

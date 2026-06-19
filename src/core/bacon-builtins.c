@@ -51,6 +51,7 @@
 #include "../commands/bacon-break-command.h"
 #include "../commands/bacon-continue-command.h"
 #include "../commands/bacon-bind-command.h"
+#include "../commands/bacon-mapfile-command.h"
 
 void
 bacon_shell_register_default_builtins (BaconShell *shell)
@@ -244,5 +245,11 @@ bacon_shell_register_default_builtins (BaconShell *shell)
 
     cmd = BACON_COMMAND (bacon_getopts_command_new ());
     bacon_shell_register_builtin (shell, "getopts", cmd);
+    g_object_unref (cmd);
+
+    /* Line-to-array (readarray is an alias for mapfile) */
+    cmd = BACON_COMMAND (bacon_mapfile_command_new ());
+    bacon_shell_register_builtin (shell, "mapfile", cmd);
+    bacon_shell_register_builtin (shell, "readarray", cmd);
     g_object_unref (cmd);
 }

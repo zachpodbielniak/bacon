@@ -127,6 +127,16 @@ gchar **bacon_environment_get_environ (BaconEnvironment *self);
  */
 gchar **bacon_environment_to_strv (BaconEnvironment *self);
 
+/* ---- Nameref (declare -n) API ---- */
+
+gboolean     bacon_environment_is_nameref         (BaconEnvironment *self,
+                                                   const gchar     *name);
+const gchar *bacon_environment_get_nameref_target (BaconEnvironment *self,
+                                                   const gchar     *name);
+void         bacon_environment_set_nameref        (BaconEnvironment *self,
+                                                   const gchar     *name,
+                                                   const gchar     *target);
+
 /* ---- Indexed array API ---- */
 
 /**
