@@ -92,7 +92,7 @@ CFLAGS_BASE += -DG_LOG_DOMAIN=\"Bacon\"
 ifeq ($(DEBUG),1)
     CFLAGS_BUILD := -g -O0 -DDEBUG
 else
-    CFLAGS_BUILD := -O2 -DNDEBUG
+    CFLAGS_BUILD := -Og -g -DNDEBUG
 endif
 
 # AddressSanitizer (requires DEBUG=1)
