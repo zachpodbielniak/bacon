@@ -123,7 +123,18 @@ $(OUTDIR)/$(TYPELIB_FILE): $(OUTDIR)/$(GIR_FILE)
 # ── Generated files ──────────────────────────────────────────────────
 
 # Version header
-src/bacon-version.h: src/bacon-version.h.in
+#
+# Generated, and therefore not tracked -- crispy and ai-glib already
+# gitignore theirs.  While this one was in git, `make clean` deleting it
+# left the working tree dirty, so cleaning a checkout looked like
+# editing it.
+#
+# config.mk is a prerequisite because VERSION_MAJOR and its siblings live
+# there: with only the .in named, a version bump relinks the library
+# under the new soname while this header goes on reporting the old
+# numbers, and BACON_CHECK_VERSION answers FALSE for a version the
+# library genuinely is.
+src/bacon-version.h: src/bacon-version.h.in config.mk
 	sed \
 		-e 's|@BACON_VERSION_MAJOR@|$(VERSION_MAJOR)|g' \
 		-e 's|@BACON_VERSION_MINOR@|$(VERSION_MINOR)|g' \
