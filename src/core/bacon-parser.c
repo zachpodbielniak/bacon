@@ -1340,6 +1340,8 @@ bacon_parser_expand_variables(BaconParser      *self,
     GString *result;
     const gchar *p;
     const gchar *end_ptr;
+    gboolean in_single_quote;
+    gboolean in_double_quote;
 
     g_return_val_if_fail(BACON_IS_PARSER(self), NULL);
     g_return_val_if_fail(text != NULL, NULL);
@@ -1348,8 +1350,47 @@ bacon_parser_expand_variables(BaconParser      *self,
     result = g_string_new(NULL);
     p = text;
     end_ptr = text + strlen(text);
+    in_single_quote = FALSE;
+    in_double_quote = FALSE;
 
     while (p < end_ptr) {
+        /*
+         * Quote state, tracked the way expand_tilde() and the history
+         * expander in this same file already track it.  This function
+         * tracked none, and it runs *before* tokenisation -- so $VAR,
+         * $(...), $((...)), backticks and process substitution all fired
+         * inside '...', where POSIX says nothing expands and where every
+         * caller that hands untrusted data to a shell is relying on that.
+         *
+         * bacon is documented for use as $SHELL, so a tool that
+         * carefully single-quoted a filename or a commit message and ran
+         * it through `$SHELL -c` was handing over arbitrary command
+         * execution.  bash prints the same line literally.
+         *
+         * Double quotes are deliberately not suppressed: expansion
+         * inside "..." is correct, and only the single-quoted case is
+         * the literal one.
+         */
+        if (*p == '\'' && !in_double_quote) {
+            in_single_quote = !in_single_quote;
+            g_string_append_c(result, *p);
+            p++;
+            continue;
+        }
+
+        if (*p == '"' && !in_single_quote) {
+            in_double_quote = !in_double_quote;
+            g_string_append_c(result, *p);
+            p++;
+            continue;
+        }
+
+        if (in_single_quote) {
+            g_string_append_c(result, *p);
+            p++;
+            continue;
+        }
+
         if (*p == '\\' && (p + 1) < end_ptr && *(p + 1) == '$') {
             /* Escaped dollar sign */
             g_string_append_c(result, '$');

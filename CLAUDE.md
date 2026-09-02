@@ -204,6 +204,35 @@ Or with a shebang (`#!/usr/bin/env bacon`) and `chmod +x`.
 - crispy (bundled submodule)
 - yaml-glib (bundled submodule)
 
+## Quoting
+
+`bacon_parser_expand_variables()` runs **before** tokenisation, so it is
+the one place that decides whether an expansion happens — and it has to
+track quote state itself.
+
+- Inside `'...'` **nothing** expands: not `$VAR`, `${VAR}`, `$(...)`,
+  `$((...))`, backticks or process substitution. This is what POSIX says
+  and it is what every tool that hands untrusted data to a shell relies
+  on. bacon is documented for use as `$SHELL`, so a caller that carefully
+  single-quotes a filename or a commit message and runs it through
+  `$SHELL -c` is trusting exactly this.
+- Inside `"..."` expansion **does** happen — a fix that suppressed both
+  would break every ordinary script.
+- A `'` inside `"..."` is an ordinary character and does not open a
+  quoted region, or `"it's $HOME"` would stop interpolating.
+
+The three expanders — variables, tilde, history — all track this the
+same way. Variables did not, for a long time, and `$SHELL -c` on a
+single-quoted string was arbitrary command execution.
+
+A consequence worth knowing when reading `quote_heredoc_body()`: a
+literal heredoc is wrapped in single quotes and that is the *whole* of
+the suppression. It used to also backslash-escape `$`, `` ` `` and `\`,
+compensating for the missing quote tracking; with real quotes that
+second mechanism made `$VAR` arrive as `\$VAR`, because a backslash
+inside single quotes is an ordinary character. Only an embedded `'`
+needs the close-escape-reopen dance.
+
 ## Known Issues / Gotchas
 
 - `${VAR:-N}` is default-value, NOT negative substring offset (bash syntax `${VAR: -N}` with space not supported)
@@ -211,3 +240,10 @@ Or with a shebang (`#!/usr/bin/env bacon`) and `chmod +x`.
 - Bare `$10` is `$1` + literal `0`; use `${10}` for the tenth positional parameter (supported).
 - Ctrl+C discards the current line in interactive mode (expected behavior)
 - Module CFLAGS must use single-quoted paths in Makefiles to avoid make variable expansion
+- `FOO=bar cmd` is misread as a plain assignment whose value is the rest
+  of the line, so the command never runs and `$FOO` holds `bar cmd`.
+  `PATH=... make` and `DEBUG=1 ./run.sh` are silent no-ops with exit 0
+- `make -j` can race the shared library against `bacon-language-server`,
+  which links against it: `file format not recognized`, or undefined
+  `bacon_c_detect_*`. Re-running succeeds; the LSP target is missing a
+  dependency on `libbacon-1.0.so`

@@ -1599,6 +1599,163 @@ test_procsub_write_end(void)
  *                         MAIN
  * ================================================================ */
 
+/* ── Single quotes suppress every expansion ──────────────────────── */
+
+/*
+ * Nothing expands inside single quotes.  POSIX is unambiguous about it,
+ * bash implements it, and every tool that passes untrusted data to a
+ * shell relies on it: single-quoting is *the* way to make a string
+ * literal.
+ *
+ * bacon_parser_expand_variables() tracked no quote state at all and runs
+ * before tokenisation, so `$VAR`, `$(...)`, `$((...))`, backticks and
+ * process substitution all fired inside '...'.  bacon is documented for
+ * use as $SHELL, so anything that carefully single-quoted a filename or
+ * a commit message and ran it through `$SHELL -c` was handing over
+ * arbitrary command execution.
+ *
+ * Its two sibling expanders in this same file -- tilde and history --
+ * both track quotes.  Only this one did not.
+ */
+static void
+test_single_quotes_suppress_command_substitution(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *expanded;
+
+	shell = make_shell();
+	parser = bacon_parser_new(shell);
+	env = bacon_shell_get_environment(shell);
+
+	expanded = bacon_parser_expand_variables(parser,
+		"echo '$(echo pwned)'", env);
+	g_assert_cmpstr(expanded, ==, "echo '$(echo pwned)'");
+	g_free(expanded);
+
+	expanded = bacon_parser_expand_variables(parser,
+		"echo '`echo pwned`'", env);
+	g_assert_cmpstr(expanded, ==, "echo '`echo pwned`'");
+	g_free(expanded);
+
+	expanded = bacon_parser_expand_variables(parser,
+		"echo '$((6*7))'", env);
+	g_assert_cmpstr(expanded, ==, "echo '$((6*7))'");
+	g_free(expanded);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_single_quotes_suppress_variables(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *expanded;
+
+	shell = make_shell();
+	parser = bacon_parser_new(shell);
+	env = bacon_shell_get_environment(shell);
+
+	bacon_environment_set(env, "SECRET", "leaked");
+
+	expanded = bacon_parser_expand_variables(parser, "'$SECRET'", env);
+	g_assert_cmpstr(expanded, ==, "'$SECRET'");
+	g_free(expanded);
+
+	expanded = bacon_parser_expand_variables(parser, "'${SECRET}'", env);
+	g_assert_cmpstr(expanded, ==, "'${SECRET}'");
+	g_free(expanded);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+/*
+ * Double quotes are not single quotes.  Expansion inside "..." is
+ * correct and must keep working -- a fix that suppressed both would
+ * break every ordinary script.
+ */
+static void
+test_double_quotes_still_expand(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *expanded;
+
+	shell = make_shell();
+	parser = bacon_parser_new(shell);
+	env = bacon_shell_get_environment(shell);
+
+	bacon_environment_set(env, "GREETING", "hello");
+
+	expanded = bacon_parser_expand_variables(parser, "\"$GREETING\"", env);
+	g_assert_cmpstr(expanded, ==, "\"hello\"");
+	g_free(expanded);
+
+	expanded = bacon_parser_expand_variables(parser,
+		"\"`echo hello`\"", env);
+	g_assert_cmpstr(expanded, ==, "\"hello\"");
+	g_free(expanded);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+/*
+ * And an apostrophe inside double quotes does not open a quoted region.
+ * Reading it as one would silence expansion for the rest of the line,
+ * which is the same defect in the other direction: "it's $HOME" would
+ * stop interpolating.
+ */
+static void
+test_an_apostrophe_in_double_quotes_is_literal(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *expanded;
+
+	shell = make_shell();
+	parser = bacon_parser_new(shell);
+	env = bacon_shell_get_environment(shell);
+
+	bacon_environment_set(env, "WHO", "world");
+
+	expanded = bacon_parser_expand_variables(parser,
+		"\"it's $WHO\"", env);
+	g_assert_cmpstr(expanded, ==, "\"it's world\"");
+	g_free(expanded);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+/* Unbalanced quotes must not swallow the rest of the line silently. */
+static void
+test_an_unclosed_single_quote_still_terminates(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *expanded;
+
+	shell = make_shell();
+	parser = bacon_parser_new(shell);
+	env = bacon_shell_get_environment(shell);
+
+	expanded = bacon_parser_expand_variables(parser, "'$(echo pwned)", env);
+	g_assert_cmpstr(expanded, ==, "'$(echo pwned)");
+	g_free(expanded);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -1737,6 +1894,17 @@ main(int argc, char *argv[])
 	                test_procsub_in_shell);
 	g_test_add_func("/advanced/procsub/write-end",
 	                test_procsub_write_end);
+
+	g_test_add_func("/advanced/quoting/single-suppresses-cmdsub",
+	                test_single_quotes_suppress_command_substitution);
+	g_test_add_func("/advanced/quoting/single-suppresses-variables",
+	                test_single_quotes_suppress_variables);
+	g_test_add_func("/advanced/quoting/double-still-expands",
+	                test_double_quotes_still_expand);
+	g_test_add_func("/advanced/quoting/apostrophe-in-double-quotes",
+	                test_an_apostrophe_in_double_quotes_is_literal);
+	g_test_add_func("/advanced/quoting/unclosed-single-quote",
+	                test_an_unclosed_single_quote_still_terminates);
 
 	return g_test_run();
 }

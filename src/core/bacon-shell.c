@@ -4855,12 +4855,23 @@ quote_heredoc_body(const gchar *content, gboolean literal)
 	for (c = content; *c != '\0'; c++) {
 		if (literal) {
 			/*
-			 * Literal mode: escape $ and ` to prevent variable
-			 * and command substitution; escape \ so backslashes
-			 * pass through.
+			 * Literal mode: the single quotes below are the whole
+			 * of the suppression, which is what they mean in
+			 * POSIX -- nothing expands inside '...'.
+			 *
+			 * This used also to backslash-escape $, ` and \,
+			 * because bacon_parser_expand_variables() tracked no
+			 * quote state and would otherwise have expanded them
+			 * anyway.  Now that it does, the escape is not
+			 * belt-and-braces but a second mechanism doing the
+			 * same job -- and inside single quotes a backslash is
+			 * an ordinary character, so it survived into the body
+			 * and `$VAR` arrived as `\$VAR`.
+			 *
+			 * An embedded ' still has to be closed, escaped and
+			 * reopened; that is the one thing single quotes
+			 * cannot carry themselves.
 			 */
-			if (*c == '$' || *c == '`' || *c == '\\')
-				g_string_append_c(escaped, '\\');
 			if (*c == '\'')
 				g_string_append(escaped, "'\\''");
 			else
