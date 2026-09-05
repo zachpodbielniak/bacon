@@ -92,7 +92,7 @@ is_builtin(BaconShell *shell, const gchar *name)
  * Determines the type of the first word and returns the
  * appropriate ANSI color escape.
  */
-static const gchar *
+static G_GNUC_UNUSED const gchar *
 classify_command(BaconShell *shell, const gchar *cmd)
 {
 	gchar *path;
@@ -203,62 +203,31 @@ bacon_syntax_highlight_module_filter_input(BaconInputFilter *filter,
                                            gsize            len,
                                            gsize           *out_len)
 {
-	BaconSyntaxHighlightModule *self = BACON_SYNTAX_HIGHLIGHT_MODULE(filter);
-	const gchar *color;
-	gchar *input;
-	gchar *first_space;
-	gchar *cmd;
-	gchar *result;
-	gsize  cmd_len;
+	(void)filter;
+	(void)text;
+	(void)len;
 
-	if (text == NULL || text[0] == '\0')
-		return g_strdup("");
-
-	input = (len > 0) ? g_strndup(text, len) : g_strdup(text);
-
-	/* skip leading whitespace */
-	cmd = input;
-	while (*cmd == ' ' || *cmd == '\t')
-		cmd++;
-
-	if (*cmd == '\0')
-	{
-		if (out_len != NULL)
-			*out_len = strlen(input);
-		return input;
-	}
-
-	/* find end of first word */
-	first_space = cmd;
-	while (*first_space != '\0' && *first_space != ' ' && *first_space != '\t')
-		first_space++;
-
-	cmd_len = (gsize)(first_space - cmd);
-
-	/* extract command name for classification */
-	{
-		gchar *cmd_name = g_strndup(cmd, cmd_len);
-		color = classify_command(self->shell, cmd_name);
-		g_free(cmd_name);
-	}
-
-	/* build colored output: leading ws + color(cmd) + rest */
-	{
-		gsize leading = (gsize)(cmd - input);
-		result = g_strdup_printf("%.*s%s%.*s%s%s",
-		                         (int)leading, input,
-		                         color,
-		                         (int)cmd_len, cmd,
-		                         COLOR_RESET,
-		                         first_space);
-	}
-
-	g_free(input);
-
+	/*
+	 * Deliberately a no-op: return NULL to leave the line untouched.
+	 *
+	 * BaconInputFilter is not a redisplay hook.  Whatever it returns
+	 * *replaces the line the shell parses and executes*, so wrapping the
+	 * command name in ANSI escapes does not colour the prompt -- it
+	 * corrupts the command, and the shell reports "command not found"
+	 * for "\033[36mecho\033[0m".  That stayed hidden for as long as this
+	 * interface was never dispatched and self->shell was never assigned;
+	 * with both fixed, the module broke every command typed at it.
+	 *
+	 * Colouring input as it is typed needs a readline redisplay hook
+	 * (rl_redisplay_function), which bacon does not expose.  Until it
+	 * does, this module is inert by construction rather than by
+	 * accident.  classify_command() above is what such a hook would
+	 * call and is kept for that purpose.
+	 */
 	if (out_len != NULL)
-		*out_len = strlen(result);
+		*out_len = 0;
 
-	return result;
+	return NULL;
 }
 
 static void

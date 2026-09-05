@@ -629,14 +629,18 @@ not found, cyan = builtin, yellow = alias (colors and codes:
 - *Implements:* =BaconInputFilter= only.
 - *Requirements:* none — uses =g_find_program_in_path()= and the shell's
   own alias/builtin lookups, no subprocess spawning.
-- *Formerly inert (fixed):* =classify_command()= returns "no color"
-  whenever =self->shell= is =NULL=, and nothing ever assigned that field
-  — the module had no =BaconStartupShutdown= implementation to capture
-  the shell, so it always took the no-shell branch and highlighted
-  nothing. It now implements =BaconStartupShutdown=. This was doubly
-  dead: =BaconInputFilter= itself was never dispatched by the core
-  either. The same missing-shell bug affected =direnv= and
-  =autosuggestions=, and was fixed in all three.
+- *Inert by construction:* this module cannot work through the interface
+  it uses. =BaconInputFilter= is not a redisplay hook --- whatever a
+  filter returns *replaces the line the shell parses and executes*, so
+  wrapping the command name in ANSI escapes does not colour the prompt,
+  it corrupts the command (the shell tries to run
+  ="\033[36mecho\033[0m"= and reports "command not found"). That stayed
+  hidden while the interface was never dispatched and =self->shell= was
+  never assigned; once both were fixed, the module broke every command
+  typed at it. Its filter now returns NULL unchanged. Colouring input as
+  it is typed needs a readline redisplay hook
+  (=rl_redisplay_function=), which bacon does not expose --- that is the
+  missing feature, not a bug in this module's logic.
 - *Builtins / keybindings / variables:* none.
 
 ** systemd
