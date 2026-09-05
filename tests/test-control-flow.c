@@ -924,6 +924,100 @@ test_singleline_compound_still_works(void)
 	g_object_unref(shell);
 }
 
+
+/* ==== command-not-found reporting and errexit ==== */
+
+/*
+ * An unknown command used to print nothing and leave $? at 0, so the
+ * failure was invisible and `set -e` could not see it either.
+ */
+static void
+test_unknown_command_returns_127(void)
+{
+	BaconShell *shell;
+	gint ret;
+
+	shell = make_shell();
+
+	ret = bacon_shell_execute_line(shell, "zz-no-such-command-anywhere");
+	g_assert_cmpint(ret, ==, 127);
+
+	g_object_unref(shell);
+}
+
+/*
+ * The errexit check used to sit above the pipeline_done label, so every
+ * goto that finished a pipeline early -- including command-not-found --
+ * escaped it.
+ */
+static void
+test_errexit_catches_unknown_command(void)
+{
+	static const gchar * const src[] = {
+		"set -e",
+		"zz-no-such-command-anywhere",
+		"export BACON_ERREXIT_AFTER=ran",
+		NULL
+	};
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	run_lines(shell, src);
+
+	/* set -e must stop before the following line runs. */
+	g_assert_null(bacon_environment_get(env, "BACON_ERREXIT_AFTER"));
+
+	g_object_unref(shell);
+}
+
+static void
+test_errexit_still_catches_false(void)
+{
+	static const gchar * const src[] = {
+		"set -e",
+		"false",
+		"export BACON_ERREXIT_FALSE_AFTER=ran",
+		NULL
+	};
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	run_lines(shell, src);
+
+	g_assert_null(bacon_environment_get(env, "BACON_ERREXIT_FALSE_AFTER"));
+
+	g_object_unref(shell);
+}
+
+/* Without -e an unknown command must not stop the script. */
+static void
+test_unknown_command_continues_without_errexit(void)
+{
+	static const gchar * const src[] = {
+		"zz-no-such-command-anywhere",
+		"export BACON_NOERREXIT_AFTER=ran",
+		NULL
+	};
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	run_lines(shell, src);
+
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_NOERREXIT_AFTER"),
+	                ==, "ran");
+
+	g_object_unref(shell);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1022,6 +1116,16 @@ main(int argc, char **argv)
 	                test_multiline_nested);
 	g_test_add_func("/control/multiline/single-line-still-works",
 	                test_singleline_compound_still_works);
+
+	/* command-not-found reporting and errexit */
+	g_test_add_func("/control/notfound/returns-127",
+	                test_unknown_command_returns_127);
+	g_test_add_func("/control/errexit/catches-unknown-command",
+	                test_errexit_catches_unknown_command);
+	g_test_add_func("/control/errexit/still-catches-false",
+	                test_errexit_still_catches_false);
+	g_test_add_func("/control/notfound/continues-without-errexit",
+	                test_unknown_command_continues_without_errexit);
 
 	return g_test_run();
 }

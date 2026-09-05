@@ -5629,6 +5629,17 @@ bacon_shell_execute_line(BaconShell   *self,
                 last_exit = 127;
                 goto pipeline_done;
             }
+
+            /*
+             * Nothing claimed it, so report it ourselves.  Previously
+             * this fell through to fork/exec and the failure vanished:
+             * an unknown command printed nothing and left $? at 0, so
+             * `set -e` could not see it either.  bash prints a
+             * diagnostic and exits 127.
+             */
+            g_printerr("bacon: %s: command not found\n", not_found_cmd);
+            last_exit = 127;
+            goto pipeline_done;
         }
 
         /* Handle background */
@@ -5733,17 +5744,25 @@ bacon_shell_execute_line(BaconShell   *self,
             g_signal_emit(self, signals[SIGNAL_COMMAND_EXECUTED], 0, result);
         }
 
-        /* errexit (set -e): exit on non-zero exit code */
+pipeline_done:
+        op = bacon_pipeline_get_operator(pipeline);
+        (void)op;
+        g_free(not_found_cmd);
+        not_found_cmd = NULL;
+
+        /*
+         * errexit (set -e).  This used to sit *above* the pipeline_done
+         * label, so every `goto pipeline_done` -- a claimed interceptor,
+         * a claimed error, a command not found, a shell function's
+         * return -- silently escaped it.  `set -e; nosuchcmd; echo x`
+         * printed x.  Checking it after the label means every path that
+         * finishes a pipeline is subject to it.
+         */
         if ((priv->flags & BACON_FLAG_ERREXIT) && last_exit != 0) {
             g_ptr_array_unref(pipelines);
             priv->running = FALSE;
             return last_exit;
         }
-
-pipeline_done:
-        op = bacon_pipeline_get_operator(pipeline);
-        (void)op;
-        g_free(not_found_cmd);
     }
 
     g_ptr_array_unref(pipelines);
@@ -6602,9 +6621,24 @@ bacon_shell_execute_lines(BaconShell  *self,
     GString *c_accum;
     GString *shell_accum;
     int brace_depth;
+    BaconShellPrivate *priv;
+    gboolean was_running;
 
     g_return_if_fail(BACON_IS_SHELL(self));
     g_return_if_fail(lines != NULL);
+
+    priv = bacon_shell_get_instance_private(self);
+
+    /*
+     * Mark the shell running for the duration of the script.  errexit
+     * and the exit builtin stop the shell by clearing this flag, but it
+     * was only ever set by the interactive REPL, so in a script file
+     * nothing could observe the stop and the loop below kept executing.
+     * `set -e` was therefore inert in exactly the place people put it --
+     * the top of a script -- while working for a single `-c` string.
+     */
+    was_running = priv->running;
+    priv->running = TRUE;
 
     c_accum = NULL;
     shell_accum = NULL;
@@ -6614,6 +6648,10 @@ bacon_shell_execute_lines(BaconShell  *self,
         gchar *line;
 
         line = g_strstrip(*p);
+
+        /* Stopped by errexit or the exit builtin: run no further. */
+        if (!priv->running)
+            break;
 
         /*
          * Mid-compound: keep collecting until the construct closes.
@@ -6920,6 +6958,11 @@ bacon_shell_execute_lines(BaconShell  *self,
 
         bacon_shell_execute_line(self, line);
     }
+
+    /* If the script ran to completion, leave the running flag as we
+     * found it; if something stopped the shell, let that stand. */
+    if (priv->running)
+        priv->running = was_running;
 
     /* An unterminated compound at EOF: run what we have so the user
      * sees a real parse error rather than silence. */

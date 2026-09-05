@@ -18,6 +18,7 @@
 
 #include <gmodule.h>
 #include <string.h>
+#include <unistd.h>
 #include <stdio.h>
 
 /* ── private instance data ─────────────────────────────────────────── */
@@ -78,6 +79,16 @@ static gboolean
 prompt_confirm(guint num_lines)
 {
 	int ch;
+
+	/*
+	 * Multi-line paste detection only makes sense at an interactive
+	 * prompt.  Under -c, a script or piped stdin there is nobody to
+	 * answer, and the "paste" is just the script itself: prompting
+	 * there consumed a line of the script as the answer and asked a
+	 * question nothing would read.  Accept silently instead.
+	 */
+	if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO))
+		return TRUE;
 
 	g_printerr("Paste detected (%u lines). Execute? [y/N] ", num_lines);
 

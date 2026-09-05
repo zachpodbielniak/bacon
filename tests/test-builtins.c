@@ -241,18 +241,16 @@ test_exit(void)
     argv[1] = (gchar *)"42";
     argv[2] = NULL;
 
-    /* Clean up any previous exit request */
-    g_unsetenv("BACON_EXIT_REQUESTED");
-
+    /*
+     * exit used to announce itself by setting a BACON_EXIT_REQUESTED
+     * environment variable that nothing ever read, so `exit` in a
+     * script stopped nothing.  It now stops the shell through
+     * bacon_shell_quit(); with a NULL shell it must still just report
+     * the status without crashing.
+     */
     ret = bacon_command_run(BACON_COMMAND(ex), 2, argv, NULL, &error);
     g_assert_no_error(error);
     g_assert_cmpint(ret, ==, 42);
-
-    /* Verify BACON_EXIT_REQUESTED was set */
-    g_assert_cmpstr(g_getenv("BACON_EXIT_REQUESTED"), ==, "1");
-
-    /* Clean up */
-    g_unsetenv("BACON_EXIT_REQUESTED");
 
     /* exit with no code */
     argv[1] = NULL;

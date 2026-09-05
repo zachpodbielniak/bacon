@@ -32,6 +32,7 @@
 
 #include <gmodule.h>
 #include <string.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <readline/readline.h>
 
@@ -470,6 +471,17 @@ bacon_typo_correction_module_handle_error(BaconErrorHandler *self,
 
 	/* only handle "command not found" (exit code 127) */
 	if (exit_code != BACON_EXIT_NOT_FOUND)
+		return FALSE;
+
+	/*
+	 * The correction prompt is a readline() call, so it needs a real
+	 * terminal on both ends.  Under `bacon -c`, a script, or piped
+	 * stdin there is nobody to answer it: the prompt was printed into
+	 * the output and the shell blocked on a read that never returned,
+	 * hanging any script that mistyped a command.  Decline instead, so
+	 * the shell reports "command not found" and moves on.
+	 */
+	if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO))
 		return FALSE;
 
 	pl = BACON_PIPELINE(pipeline);

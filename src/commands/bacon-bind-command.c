@@ -303,6 +303,16 @@ bacon_bind_command_run(BaconCommand  *cmd,
 
 	shell = (shell_ptr != NULL) ? BACON_SHELL(shell_ptr) : NULL;
 
+	/*
+	 * readline is only initialised by the interactive REPL
+	 * (bacon_shell_run()), so under -c or a script every readline entry
+	 * point below -- rl_function_dumper(), rl_funmap_names(),
+	 * rl_get_keymap_by_name() -- walked uninitialised state and
+	 * segfaulted.  rl_initialize() is safe to call more than once and
+	 * does not touch the terminal, so make sure it has run.
+	 */
+	rl_initialize();
+
 	if (argc < 2) {
 		/* No arguments: print current bindings */
 		rl_function_dumper(1);

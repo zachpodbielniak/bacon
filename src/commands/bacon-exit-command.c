@@ -7,6 +7,7 @@
 
 #define BACON_COMPILATION
 #include "bacon-exit-command.h"
+#include "../core/bacon-shell.h"
 #include "../bacon-types.h"
 
 #include <stdlib.h>
@@ -60,7 +61,6 @@ bacon_exit_command_run(BaconCommand  *cmd,
     gint code = 0;
 
     (void)cmd;
-    (void)shell;
 
     if (argc >= 2) {
         gchar *endptr;
@@ -76,22 +76,13 @@ bacon_exit_command_run(BaconCommand  *cmd,
     }
 
     /*
-     * In a fully connected shell, this would signal the shell's
-     * main loop to exit rather than calling exit() directly.
-     * For now, we just return the exit code; the shell REPL
-     * should check for the "exit" builtin and break its loop.
-     *
-     * We return the code + a sentinel offset to distinguish
-     * "exit was called" from "command returned N".  The shell
-     * main loop can check for this.  A cleaner approach would
-     * be a GError with a specific code, but this works for now.
+     * Stop the shell.  This used to set a BACON_EXIT_REQUESTED
+     * environment variable that nothing ever read, so `exit` in a
+     * script printed nothing, stopped nothing, and left the status at
+     * 0 -- the remaining lines just kept running.
      */
-
-    /*
-     * Actually, let's set a special environment variable that the
-     * shell loop can check, and return the requested code.
-     */
-    g_setenv("BACON_EXIT_REQUESTED", "1", TRUE);
+    if (shell != NULL)
+        bacon_shell_quit(BACON_SHELL(shell));
 
     return code;
 }
