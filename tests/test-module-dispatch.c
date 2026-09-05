@@ -31,6 +31,13 @@
 #include "../src/interfaces/bacon-prompt-provider.h"
 #include "../src/interfaces/bacon-variable-hook.h"
 #include "../src/interfaces/bacon-command-interceptor.h"
+#include "../src/interfaces/bacon-directory-hook.h"
+#include "../src/interfaces/bacon-job-hook.h"
+#include "../src/interfaces/bacon-pipeline-observer.h"
+#include "../src/core/bacon-builtins.h"
+#include "../src/core/bacon-job-manager.h"
+#include "../src/core/bacon-environment.h"
+#include <glib/gstdio.h>
 #include "../src/core/bacon-pipeline.h"
 #include "../src/core/bacon-pipeline-stage.h"
 
@@ -601,6 +608,222 @@ test_intercept_module_new(InterceptRecord *record, const gchar *claim_cmd)
     return BACON_MODULE(self);
 }
 
+
+/* ---- Directory-hook test module ---- */
+
+typedef struct {
+    gboolean called;
+    gchar   *last_new;
+} DirRecord;
+
+#define TEST_TYPE_DIR_MODULE (test_dir_module_get_type())
+G_DECLARE_FINAL_TYPE(TestDirModule, test_dir_module, TEST, DIR_MODULE,
+                     BaconModule)
+
+struct _TestDirModule
+{
+    BaconModule parent_instance;
+    DirRecord  *record;
+};
+
+static gboolean
+test_dir_module_activate(BaconModule *m) { (void)m; return TRUE; }
+
+static const gchar *
+test_dir_module_get_name(BaconModule *m) { (void)m; return "test-dir-module"; }
+
+static void
+test_dir_module_on_directory_changed(BaconDirectoryHook *self,
+                                     const gchar        *old_path,
+                                     const gchar        *new_path)
+{
+    TestDirModule *mod = TEST_DIR_MODULE(self);
+
+    (void)old_path;
+    mod->record->called = TRUE;
+    g_free(mod->record->last_new);
+    mod->record->last_new = g_strdup(new_path);
+}
+
+static void
+test_dir_module_iface_init(BaconDirectoryHookInterface *iface)
+{
+    iface->on_directory_changed = test_dir_module_on_directory_changed;
+}
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(TestDirModule, test_dir_module,
+    BACON_TYPE_MODULE,
+    G_IMPLEMENT_INTERFACE(BACON_TYPE_DIRECTORY_HOOK,
+                          test_dir_module_iface_init))
+
+static void
+test_dir_module_class_init(TestDirModuleClass *klass)
+{
+    BaconModuleClass *mc = BACON_MODULE_CLASS(klass);
+
+    mc->activate = test_dir_module_activate;
+    mc->get_name = test_dir_module_get_name;
+}
+
+static void
+test_dir_module_init(TestDirModule *self) { self->record = NULL; }
+
+static BaconModule *
+test_dir_module_new(DirRecord *record)
+{
+    TestDirModule *self = g_object_new(TEST_TYPE_DIR_MODULE, NULL);
+
+    self->record = record;
+    return BACON_MODULE(self);
+}
+
+/* ---- Job-hook test module ---- */
+
+typedef struct {
+    gboolean started;
+    gboolean finished;
+    gint     last_exit;
+} JobRecord;
+
+#define TEST_TYPE_JOB_MODULE (test_job_module_get_type())
+G_DECLARE_FINAL_TYPE(TestJobModule, test_job_module, TEST, JOB_MODULE,
+                     BaconModule)
+
+struct _TestJobModule
+{
+    BaconModule parent_instance;
+    JobRecord  *record;
+};
+
+static gboolean
+test_job_module_activate(BaconModule *m) { (void)m; return TRUE; }
+
+static const gchar *
+test_job_module_get_name(BaconModule *m) { (void)m; return "test-job-module"; }
+
+static void
+test_job_module_on_job_started(BaconJobHook *self, gpointer job)
+{
+    (void)job;
+    TEST_JOB_MODULE(self)->record->started = TRUE;
+}
+
+static void
+test_job_module_on_job_finished(BaconJobHook *self, gpointer job,
+                                gint exit_code)
+{
+    TestJobModule *mod = TEST_JOB_MODULE(self);
+
+    (void)job;
+    mod->record->finished = TRUE;
+    mod->record->last_exit = exit_code;
+}
+
+static void
+test_job_module_iface_init(BaconJobHookInterface *iface)
+{
+    iface->on_job_started  = test_job_module_on_job_started;
+    iface->on_job_finished = test_job_module_on_job_finished;
+}
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(TestJobModule, test_job_module,
+    BACON_TYPE_MODULE,
+    G_IMPLEMENT_INTERFACE(BACON_TYPE_JOB_HOOK, test_job_module_iface_init))
+
+static void
+test_job_module_class_init(TestJobModuleClass *klass)
+{
+    BaconModuleClass *mc = BACON_MODULE_CLASS(klass);
+
+    mc->activate = test_job_module_activate;
+    mc->get_name = test_job_module_get_name;
+}
+
+static void
+test_job_module_init(TestJobModule *self) { self->record = NULL; }
+
+static BaconModule *
+test_job_module_new(JobRecord *record)
+{
+    TestJobModule *self = g_object_new(TEST_TYPE_JOB_MODULE, NULL);
+
+    self->record = record;
+    return BACON_MODULE(self);
+}
+
+/* ---- Pipeline-observer test module ---- */
+
+typedef struct {
+    gboolean started;
+    gboolean completed;
+} ObsRecord;
+
+#define TEST_TYPE_OBS_MODULE (test_obs_module_get_type())
+G_DECLARE_FINAL_TYPE(TestObsModule, test_obs_module, TEST, OBS_MODULE,
+                     BaconModule)
+
+struct _TestObsModule
+{
+    BaconModule parent_instance;
+    ObsRecord  *record;
+};
+
+static gboolean
+test_obs_module_activate(BaconModule *m) { (void)m; return TRUE; }
+
+static const gchar *
+test_obs_module_get_name(BaconModule *m) { (void)m; return "test-obs-module"; }
+
+static void
+test_obs_module_on_stage_started(BaconPipelineObserver *self,
+                                 gpointer pipeline, guint stage_index)
+{
+    (void)pipeline; (void)stage_index;
+    TEST_OBS_MODULE(self)->record->started = TRUE;
+}
+
+static void
+test_obs_module_on_stage_completed(BaconPipelineObserver *self,
+                                   gpointer pipeline, guint stage_index,
+                                   gint exit_code)
+{
+    (void)pipeline; (void)stage_index; (void)exit_code;
+    TEST_OBS_MODULE(self)->record->completed = TRUE;
+}
+
+static void
+test_obs_module_iface_init(BaconPipelineObserverInterface *iface)
+{
+    iface->on_stage_started   = test_obs_module_on_stage_started;
+    iface->on_stage_completed = test_obs_module_on_stage_completed;
+}
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(TestObsModule, test_obs_module,
+    BACON_TYPE_MODULE,
+    G_IMPLEMENT_INTERFACE(BACON_TYPE_PIPELINE_OBSERVER,
+                          test_obs_module_iface_init))
+
+static void
+test_obs_module_class_init(TestObsModuleClass *klass)
+{
+    BaconModuleClass *mc = BACON_MODULE_CLASS(klass);
+
+    mc->activate = test_obs_module_activate;
+    mc->get_name = test_obs_module_get_name;
+}
+
+static void
+test_obs_module_init(TestObsModule *self) { self->record = NULL; }
+
+static BaconModule *
+test_obs_module_new(ObsRecord *record)
+{
+    TestObsModule *self = g_object_new(TEST_TYPE_OBS_MODULE, NULL);
+
+    self->record = record;
+    return BACON_MODULE(self);
+}
+
 static BaconShell *
 make_shell(void)
 {
@@ -796,6 +1019,148 @@ test_variable_hook_fires(void)
     g_free(rec.last_new);
 }
 
+
+/* ==== Hooks must fire from the CORE, not just from direct dispatch ====
+ *
+ * Every other test in this file calls bacon_module_manager_dispatch_*()
+ * itself, which proves the manager forwards to a module but says
+ * nothing about whether the shell ever calls it.  Six interfaces were
+ * fully implemented and documented while having zero call sites in
+ * src/, and these tests are what that gap would have caught.
+ */
+
+static void
+test_core_fires_variable_hook(void)
+{
+    g_autoptr(BaconShell) shell = make_shell();
+    BaconModuleManager *mm = bacon_shell_get_module_manager(shell);
+    BaconEnvironment *env = bacon_shell_get_environment(shell);
+    VariableRecord rec = { FALSE, NULL, NULL, NULL };
+    g_autoptr(TestVariableModule) mod = test_variable_module_new(&rec);
+
+    activate_module(mm, BACON_MODULE(mod));
+
+    /* Setting a variable through the environment, not by dispatching. */
+    bacon_environment_set(env, "BACON_CORE_HOOK_VAR", "42");
+
+    g_assert_true(rec.called);
+    g_assert_cmpstr(rec.last_name, ==, "BACON_CORE_HOOK_VAR");
+    g_assert_cmpstr(rec.last_new, ==, "42");
+
+    g_free(rec.last_name);
+    g_free(rec.last_old);
+    g_free(rec.last_new);
+}
+
+static void
+test_core_fires_directory_hook(void)
+{
+    g_autoptr(BaconShell) shell = make_shell();
+    BaconModuleManager *mm = bacon_shell_get_module_manager(shell);
+    DirRecord rec = { FALSE, NULL };
+    BaconModule *mod = test_dir_module_new(&rec);
+    gchar *cwd_before;
+
+    bacon_shell_register_default_builtins(shell);
+    activate_module(mm, mod);
+
+    cwd_before = g_get_current_dir();
+
+    /* A real cd through the builtin. */
+    bacon_shell_execute_line(shell, "cd /tmp");
+
+    g_assert_true(rec.called);
+    g_assert_nonnull(rec.last_new);
+
+    /* Put the process back where it started. */
+    g_assert_cmpint(g_chdir(cwd_before), ==, 0);
+    g_free(cwd_before);
+
+    g_free(rec.last_new);
+    g_object_unref(mod);
+}
+
+static void
+test_core_fires_job_hook(void)
+{
+    g_autoptr(BaconShell) shell = make_shell();
+    BaconModuleManager *mm = bacon_shell_get_module_manager(shell);
+    BaconJobManager *jm = bacon_shell_get_job_manager(shell);
+    JobRecord rec = { FALSE, FALSE, 0 };
+    BaconModule *mod = test_job_module_new(&rec);
+
+    activate_module(mm, mod);
+
+    /* Registering a job emits job-started, which the shell bridges. */
+    bacon_job_manager_add_job(jm, (GPid)424242, "sleep 1");
+
+    g_assert_true(rec.started);
+
+    g_object_unref(mod);
+}
+
+static void
+test_core_fires_pipeline_observer(void)
+{
+    g_autoptr(BaconShell) shell = make_shell();
+    BaconModuleManager *mm = bacon_shell_get_module_manager(shell);
+    ObsRecord rec = { FALSE, FALSE };
+    BaconModule *mod = test_obs_module_new(&rec);
+
+    bacon_shell_register_default_builtins(shell);
+    activate_module(mm, mod);
+
+    bacon_shell_execute_line(shell, "true");
+
+    g_assert_true(rec.started);
+    g_assert_true(rec.completed);
+
+    g_object_unref(mod);
+}
+
+static void
+test_core_fires_input_filter(void)
+{
+    g_autoptr(BaconShell) shell = make_shell();
+    BaconModuleManager *mm = bacon_shell_get_module_manager(shell);
+    InputRecord rec = { FALSE, NULL };
+    g_autoptr(TestInputModule) mod = test_input_module_new(&rec);
+
+    bacon_shell_register_default_builtins(shell);
+    activate_module(mm, BACON_MODULE(mod));
+
+    bacon_shell_execute_line(shell, "true");
+
+    g_assert_true(rec.called);
+
+    g_free(rec.last_text);
+}
+
+/* A BaconPipelineObserver implementation must actually be registered
+ * into a hook chain.  bacon_pipeline_observer_get_type was missing from
+ * interface_hook_map[], so these modules were never even enrolled. */
+static void
+test_pipeline_observer_is_registered(void)
+{
+    g_autoptr(BaconShell) shell = make_shell();
+    BaconModuleManager *mm = bacon_shell_get_module_manager(shell);
+    ObsRecord rec = { FALSE, FALSE };
+    BaconModule *mod = test_obs_module_new(&rec);
+
+    activate_module(mm, mod);
+
+    /* The observer interface asserts a non-NULL pipeline; this test only
+     * cares that the module is enrolled in the hook chain, and the test
+     * module ignores the pointer, so any non-NULL value will do. */
+    bacon_module_manager_dispatch_pipeline_stage_started(mm, shell, 0);
+    g_assert_true(rec.started);
+
+    bacon_module_manager_dispatch_pipeline_stage_completed(mm, shell, 0, 0);
+    g_assert_true(rec.completed);
+
+    g_object_unref(mod);
+}
+
 static void
 test_priority_order(void)
 {
@@ -948,6 +1313,20 @@ main(int argc, char **argv)
                     test_priority_order);
     g_test_add_func("/module/dispatch/no-handlers-no-crash",
                     test_no_handlers_no_crash);
+
+    /* Hooks fired by the core, not by direct dispatch */
+    g_test_add_func("/module/core/variable-hook",
+                    test_core_fires_variable_hook);
+    g_test_add_func("/module/core/directory-hook",
+                    test_core_fires_directory_hook);
+    g_test_add_func("/module/core/job-hook",
+                    test_core_fires_job_hook);
+    g_test_add_func("/module/core/pipeline-observer",
+                    test_core_fires_pipeline_observer);
+    g_test_add_func("/module/core/input-filter",
+                    test_core_fires_input_filter);
+    g_test_add_func("/module/core/pipeline-observer-registered",
+                    test_pipeline_observer_is_registered);
     g_test_add_func("/module/dispatch/interceptor-beats-claiming-error-handler",
                     test_interceptor_beats_claiming_error_handler);
     g_test_add_func("/module/dispatch/error-handler-fires-when-unintercepted",

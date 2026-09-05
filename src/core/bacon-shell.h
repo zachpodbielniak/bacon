@@ -232,6 +232,23 @@ BaconJobManager *bacon_shell_get_job_manager (BaconShell *self);
 BaconModuleManager *bacon_shell_get_module_manager (BaconShell *self);
 
 /**
+ * bacon_shell_notify_directory_changed:
+ * @self: a #BaconShell
+ * @old_path: (nullable): the working directory before the change
+ * @new_path: the working directory after the change
+ *
+ * Announces a working-directory change: emits #BaconShell::directory-changed
+ * and dispatches the #BaconDirectoryHook chain so modules such as direnv
+ * and git can react.
+ *
+ * Builtins that call chdir() must call this; nothing else discovers the
+ * change on its own.
+ */
+void bacon_shell_notify_directory_changed (BaconShell  *self,
+                                           const gchar *old_path,
+                                           const gchar *new_path);
+
+/**
  * bacon_shell_get_config:
  * @self: a #BaconShell
  *

@@ -17,6 +17,7 @@
 #include "../interfaces/bacon-directory-hook.h"
 #include "../interfaces/bacon-variable-hook.h"
 #include "../interfaces/bacon-job-hook.h"
+#include "../interfaces/bacon-pipeline-observer.h"
 #include "../interfaces/bacon-error-handler.h"
 #include "../interfaces/bacon-signal-handler.h"
 #include "../interfaces/bacon-startup-shutdown.h"
@@ -103,6 +104,7 @@ static const InterfaceHookMapping interface_hook_map[] =
     { bacon_job_hook_get_type,            BACON_HOOK_JOB_STOPPED         },
     { bacon_error_handler_get_type,       BACON_HOOK_ERROR               },
     { bacon_signal_handler_get_type,      BACON_HOOK_SIGNAL              },
+    { bacon_pipeline_observer_get_type,    BACON_HOOK_PIPELINE_STAGE      },
     { bacon_startup_shutdown_get_type,    BACON_HOOK_STARTUP             },
     { bacon_startup_shutdown_get_type,    BACON_HOOK_SHUTDOWN            },
     { NULL,                              BACON_HOOK_LAST                }
@@ -825,6 +827,22 @@ bacon_module_manager_dispatch_command_interceptor(
     return FALSE;
 }
 
+/*
+ * NOTE: unlike every other dispatcher here, this one has no call site in
+ * the shell, and that is deliberate rather than an oversight.
+ *
+ * Filtering output would mean routing every child process's stdout back
+ * through the shell, which today goes straight to the inherited file
+ * descriptor.  Capturing it would cost a pipe and a copy per command,
+ * break interactive programs that expect a tty, and change the meaning
+ * of redirections -- an architectural change, not a missing line.
+ *
+ * No first-party module implements BaconOutputFilter.  The interface and
+ * this dispatcher are kept so the capability can be wired up if the
+ * execution model ever gains an output-capture path; until then,
+ * BaconOutputFilter is declared but never fired, and docs/modules.org
+ * says so.
+ */
 gchar *
 bacon_module_manager_dispatch_output_filter(
     BaconModuleManager *self,
@@ -1162,12 +1180,8 @@ bacon_module_manager_dispatch_pipeline_stage_started(
         if (!bacon_module_is_active(entry->module))
             continue;
 
-        /*
-         * The pipeline stage interface is not yet defined.  When it is,
-         * this will call the on_stage_started vfunc.
-         */
-        (void)pipeline;
-        (void)stage_index;
+        bacon_pipeline_observer_on_stage_started(
+            BACON_PIPELINE_OBSERVER(entry->module), pipeline, stage_index);
     }
 }
 
@@ -1192,13 +1206,9 @@ bacon_module_manager_dispatch_pipeline_stage_completed(
         if (!bacon_module_is_active(entry->module))
             continue;
 
-        /*
-         * The pipeline stage interface is not yet defined.  When it is,
-         * this will call the on_stage_completed vfunc.
-         */
-        (void)pipeline;
-        (void)stage_index;
-        (void)exit_code;
+        bacon_pipeline_observer_on_stage_completed(
+            BACON_PIPELINE_OBSERVER(entry->module), pipeline, stage_index,
+            exit_code);
     }
 }
 

@@ -247,12 +247,13 @@ mention it. Grepping every call site of each
 | ~dispatch_job_started/finished/stopped~ | **No call site outside the manager itself** |
 | ~dispatch_pipeline_stage_started/completed~ | **No call site anywhere, and see below — worse than unfired** |
 
-Verified live: a module implementing ~BaconDirectoryHook~, loaded
-and activated in a real bacon process, receives *zero* calls to
-~on_directory_changed~ across ~cd~, script execution, and piped
-stdin — see the tutorial build/run log at the end. ~BaconInputFilter~,
-~BaconOutputFilter~, ~BaconVariableHook~, and ~BaconJobHook~ are in
-the same position by inspection (no call site exists to reach them).
+*This has been fixed.* ~BaconDirectoryHook~, ~BaconInputFilter~,
+~BaconVariableHook~, ~BaconJobHook~ and ~BaconPipelineObserver~ were all
+declared, documented and implemented in the module manager while nothing
+in =src/= ever called their dispatchers, so a module could implement one,
+load, activate, and never be invoked. They are now wired; see
+[[*Hook status at a glance][Hook status at a glance]] for where each fires. ~BaconOutputFilter~
+remains deliberately undispatched.
 
 ~bacon_shell_execute_line()~ (the ~-c~ path,
 src/main.c:1083-1086) and the piped-stdin script path
@@ -294,6 +295,50 @@ Net effect: the ~timer~ module currently never shows an elapsed-time
 prompt segment in a real bacon session, because its
 ~on_stage_started~/~on_stage_completed~ vfuncs are simply never
 invoked. See the bug list at the end.
+
+* Hook status at a glance
+
+All but one of the thirteen interfaces are dispatched by the core. This
+table is the authoritative status; the sections below give the vtables
+and semantics.
+
+| Interface | Fires from |
+|---------------------------+--------------------------------------------------------|
+| ~BaconStartupShutdown~    | ~main()~ before mode dispatch, and ~bacon_shell_run()~  |
+| ~BaconPromptProvider~     | before each ~readline()~ in the REPL                    |
+| ~BaconCompletionProvider~ | tab completion                                          |
+| ~BaconCommandInterceptor~ | after expansion, before execution --- and on an unresolved word, before the error hook |
+| ~BaconErrorHandler~       | command-not-found and execution failure                 |
+| ~BaconSignalHandler~      | drained from the signal self-pipe                       |
+| ~BaconExecutable~         | anything runnable                                       |
+| ~BaconInputFilter~        | top of ~bacon_shell_execute_line()~                     |
+| ~BaconDirectoryHook~      | ~bacon_shell_notify_directory_changed()~, from ~cd~ and ~pushd~/~popd~ |
+| ~BaconVariableHook~       | bridged from ~BaconEnvironment::variable-changed~       |
+| ~BaconJobHook~            | bridged from ~BaconJobManager::job-{started,finished,stopped}~ |
+| ~BaconPipelineObserver~   | around ~bacon_pipeline_execute()~                       |
+| ~BaconOutputFilter~       | *never* --- deliberately, see below                     |
+
+~BaconOutputFilter~ is declared but not dispatched. Filtering output would
+mean routing every child's stdout back through the shell rather than to
+the inherited descriptor: a pipe and a copy per command, broken tty
+semantics for interactive programs, and a change to what redirections
+mean. No first-party module implements it. The dispatcher is kept so the
+capability can be added if the execution model ever gains an
+output-capture path.
+
+A note for anyone adding a hook: it is not enough for the dispatcher to
+exist and be unit-tested. ~BaconPipelineObserver~ was dead three ways at
+once --- missing from ~interface_hook_map[]~ so it was never enrolled in a
+chain, two dispatchers that walked the chain without calling the vfunc,
+and no caller anywhere. =tests/test-module-dispatch.c= now has
+=/module/core/*= cases that drive the *shell* and assert the hook fired;
+that is the only kind of test that catches this.
+
+Modules that dereference a stored ~self->shell~ must also implement
+~BaconStartupShutdown~ to capture it --- ~on_startup()~ is the only place
+the shell is offered. ~syntax_highlight~, ~direnv~ and ~autosuggestions~
+all read that field while only ever setting it to NULL, so they did
+nothing even once their hooks fired.
 
 * The 13 hook GInterfaces
 
@@ -419,17 +464,14 @@ struct _BaconInputFilterInterface
 ~(transfer full)~ return, ~g_free()~'d by the caller
 (dispatch site: src/module/bacon-module-manager.c:762-793, first
 non-NULL result short-circuits the chain and is returned directly to
-the caller of ~dispatch_input_filter~). **Not currently reachable
-from a real bacon session** — no call site exists outside the module
-manager itself (confirmed by grep across =src/core= and =src/main.c=).
-One shipped module implements it anyway: ~syntax_highlight~
-(modules/syntax_highlight/bacon-syntax-highlight-module.c:51,
-~BACON_TYPE_INPUT_FILTER~) — its highlighting logic is currently
-dead for the same reason as the ~direnv~/~git~ directory hooks
-above. Treat this interface as speculative/forward-looking until it
-is wired up; do not rely on it firing.
+the caller of ~dispatch_input_filter~). Dispatched from ~bacon_shell_execute_line()~, right after the
+=line-received= signal and before any expansion, so a filter sees the raw
+line. Returning non-NULL replaces the line for the rest of that call; a
+re-entrancy guard stops a filter rewriting its own output forever.
+Shipped implementors: ~syntax_highlight~, ~smart_paste~,
+~autosuggestions~.
 
-Minimal implementation (illustrative only, given the above):
+Minimal implementation:
 
 #+begin_src c
 static gchar *
@@ -605,15 +647,16 @@ shell). The ~direnv~ module
 ~bacon_direnv_module_on_directory_changed~) exists specifically to
 auto-load =.envrc= on directory change, and the ~git~ module
 (modules/git/bacon-git-module.c:207-223) uses it to refresh branch
-state for its prompt segment — **neither one's directory-change
-logic currently runs**, because the hook that would drive it is
-never dispatched. This is the most consequential instance of the
-dead-hook problem: it silently defeats real, intended behavior in
-two first-party modules, not just a theoretical gap. If you need
-directory-change notifications today, watch ~$PWD~ via
-~BaconVariableHook~ instead — though that too is currently unfired
-(next section) — or poll ~bacon_shell_get_environment()~ from a timer
-of your own.
+state for its prompt segment. Both were dead until the hook was wired:
+nothing called ~dispatch_directory_changed~. It now fires from
+~bacon_shell_notify_directory_changed()~, which ~cd~ and ~pushd~/~popd~
+call after a successful ~chdir()~. Any builtin that changes directory
+must call it — a bare ~chdir()~ is invisible to everything else.
+
+Note that ~direnv~ needed a second fix to work: it dereferences
+~self->shell~, which nothing ever assigned, so the hook fired into a
+NULL-guarded early return. It now implements ~BaconStartupShutdown~ to
+capture the shell.
 
 ** BaconVariableHook
 
@@ -667,10 +710,12 @@ anywhere** — same gap as the hook above; the job manager
 (=src/core/bacon-job*.c=) never calls
 ~bacon_module_manager_dispatch_job_started/finished/stopped~. The
 ~notify~ module (modules/notify/bacon-notify-module.c:53-55)
-implements ~BaconJobHook~ (and, worse, also ~BaconPipelineObserver~
-— see below) for desktop notification on job completion; that
-functionality is currently dead for the same reason as ~direnv~'s
-and ~git~'s directory hooks above.
+implements ~BaconJobHook~ (and ~BaconPipelineObserver~ — see below) for
+desktop notification on job completion. Both were dead until wired; the
+job hooks are now bridged from ~BaconJobManager~'s existing
+=job-started= / =job-finished= / =job-stopped= signals by the shell, so
+neither the job manager nor the environment needs to know the module
+manager exists.
 
 ** BaconPipelineObserver
 
@@ -1077,7 +1122,9 @@ involved. Confirmed no crash/warning and exit code 0. Consistent with
 the dispatch table above, the ~cd /tmp && cd /~ produced **no**
 ~"greeter: cwd changed"~ debug line despite ~G_MESSAGES_DEBUG=Bacon~
 being set (which would have shown ~g_debug()~ output if the hook had
-fired) — live confirmation that ~BaconDirectoryHook~ is unwired.
+fired) — live confirmation, at the time, that ~BaconDirectoryHook~ was
+unwired. That hook now fires; the log below is kept as a record of how
+the gap was found.
 Repeating in a real interactive PTY session (via a small pty-driven
 harness) showed the startup message twice (once from ~main()~'s
 unconditional early dispatch, once from ~bacon_shell_run()~'s

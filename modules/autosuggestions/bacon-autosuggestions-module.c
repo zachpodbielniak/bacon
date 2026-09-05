@@ -21,6 +21,7 @@
 #include <boxed/bacon-completion.h>
 #include <core/bacon-shell.h>
 #include <core/bacon-history.h>
+#include <interfaces/bacon-startup-shutdown.h>
 #include <bacon-types.h>
 
 #include <gmodule.h>
@@ -47,12 +48,49 @@ static void bacon_autosuggestions_module_input_filter_init      (BaconInputFilte
 static void bacon_autosuggestions_module_completion_provider_init(BaconCompletionProviderInterface *iface);
 
 /* ── type registration ─────────────────────────────────────────────── */
+static void bacon_autosuggestions_module_startup_init(BaconStartupShutdownInterface *iface);
+
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(BaconAutosuggestionsModule, bacon_autosuggestions_module, BACON_TYPE_MODULE,
 	G_IMPLEMENT_INTERFACE(BACON_TYPE_INPUT_FILTER,
 	                      bacon_autosuggestions_module_input_filter_init)
 	G_IMPLEMENT_INTERFACE(BACON_TYPE_COMPLETION_PROVIDER,
-	                      bacon_autosuggestions_module_completion_provider_init))
+	                      bacon_autosuggestions_module_completion_provider_init)
+	G_IMPLEMENT_INTERFACE(BACON_TYPE_STARTUP_SHUTDOWN,
+	                      bacon_autosuggestions_module_startup_init))
+
+/* ── BaconStartupShutdown ──────────────────────────────────────────────
+ *
+ * This module dereferences self->shell, but the field was only ever set
+ * to NULL: nothing handed the module a shell, so every shell-dependent
+ * path silently did nothing.  on_startup() is where the shell is
+ * offered, so capture it there.
+ */
+
+static void
+bacon_autosuggestions_module_on_startup(BaconStartupShutdown *iface, gpointer shell)
+{
+	BaconAutosuggestionsModule *self = BACON_AUTOSUGGESTIONS_MODULE(iface);
+
+	self->shell = (shell != NULL) ? BACON_SHELL(shell) : NULL;
+}
+
+static void
+bacon_autosuggestions_module_on_shutdown(BaconStartupShutdown *iface, gpointer shell)
+{
+	BaconAutosuggestionsModule *self = BACON_AUTOSUGGESTIONS_MODULE(iface);
+
+	(void)shell;
+	self->shell = NULL;
+}
+
+static void
+bacon_autosuggestions_module_startup_init(BaconStartupShutdownInterface *iface)
+{
+	iface->on_startup  = bacon_autosuggestions_module_on_startup;
+	iface->on_shutdown = bacon_autosuggestions_module_on_shutdown;
+}
+
 
 /* ── BaconModule virtual methods ────────────────────────────────────── */
 

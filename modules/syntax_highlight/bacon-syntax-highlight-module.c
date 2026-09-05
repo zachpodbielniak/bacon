@@ -18,6 +18,7 @@
 #define BACON_COMPILATION
 #include "bacon-syntax-highlight-module.h"
 #include <interfaces/bacon-input-filter.h>
+#include <interfaces/bacon-startup-shutdown.h>
 #include <core/bacon-shell.h>
 #include <bacon-types.h>
 
@@ -44,12 +45,15 @@ struct _BaconSyntaxHighlightModule
 /* ── forward declarations for interface methods ────────────────────── */
 
 static void bacon_syntax_highlight_module_input_filter_init(BaconInputFilterInterface *iface);
+static void bacon_syntax_highlight_module_startup_init(BaconStartupShutdownInterface *iface);
 
 /* ── type registration ─────────────────────────────────────────────── */
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(BaconSyntaxHighlightModule, bacon_syntax_highlight_module, BACON_TYPE_MODULE,
 	G_IMPLEMENT_INTERFACE(BACON_TYPE_INPUT_FILTER,
-	                      bacon_syntax_highlight_module_input_filter_init))
+	                      bacon_syntax_highlight_module_input_filter_init)
+	G_IMPLEMENT_INTERFACE(BACON_TYPE_STARTUP_SHUTDOWN,
+	                      bacon_syntax_highlight_module_startup_init))
 
 /* ── helpers ───────────────────────────────────────────────────────── */
 
@@ -123,6 +127,44 @@ bacon_syntax_highlight_module_activate(BaconModule *module)
 {
 	(void)module;
 	return TRUE;
+}
+
+
+/* ── BaconStartupShutdown ──────────────────────────────────────────────
+ *
+ * classify_command() needs the shell to tell a builtin/alias/function
+ * from an external binary.  The field existed but was only ever set to
+ * NULL, so every lookup took the shell == NULL branch and nothing was
+ * ever coloured.  on_startup() is the only place the shell is handed to
+ * a module, so capture it here.
+ */
+
+static void
+bacon_syntax_highlight_module_on_startup(BaconStartupShutdown *iface,
+                                         gpointer              shell)
+{
+	BaconSyntaxHighlightModule *self =
+		BACON_SYNTAX_HIGHLIGHT_MODULE(iface);
+
+	self->shell = (shell != NULL) ? BACON_SHELL(shell) : NULL;
+}
+
+static void
+bacon_syntax_highlight_module_on_shutdown(BaconStartupShutdown *iface,
+                                          gpointer              shell)
+{
+	BaconSyntaxHighlightModule *self =
+		BACON_SYNTAX_HIGHLIGHT_MODULE(iface);
+
+	(void)shell;
+	self->shell = NULL;
+}
+
+static void
+bacon_syntax_highlight_module_startup_init(BaconStartupShutdownInterface *iface)
+{
+	iface->on_startup  = bacon_syntax_highlight_module_on_startup;
+	iface->on_shutdown = bacon_syntax_highlight_module_on_shutdown;
 }
 
 static void

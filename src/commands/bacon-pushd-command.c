@@ -79,6 +79,7 @@ get_current_pwd(BaconEnvironment *env)
 static gint
 change_directory(const gchar       *path,
                  BaconEnvironment  *env,
+                 BaconShell        *shell,
                  GError           **error)
 {
 	gchar *old_cwd;
@@ -97,6 +98,11 @@ change_directory(const gchar       *path,
 		bacon_environment_set(env, "OLDPWD", old_cwd);
 		bacon_environment_set(env, "PWD", new_cwd);
 	}
+
+	/* Same as cd: a chdir() is invisible to BaconDirectoryHook modules
+	 * unless we announce it. */
+	if (shell != NULL)
+		bacon_shell_notify_directory_changed(shell, old_cwd, new_cwd);
 
 	g_free(old_cwd);
 	g_free(new_cwd);
@@ -130,6 +136,7 @@ handle_pushd(BaconPushdCommand  *self,
              gint                argc,
              gchar             **argv,
              BaconEnvironment   *env,
+             BaconShell         *shell,
              GError            **error)
 {
 	gchar *cwd;
@@ -151,7 +158,7 @@ handle_pushd(BaconPushdCommand  *self,
 		g_free(g_ptr_array_index(self->dir_stack, 0));
 		g_ptr_array_index(self->dir_stack, 0) = cwd;
 
-		ret = change_directory(top, env, error);
+		ret = change_directory(top, env, shell, error);
 		g_free(top);
 		if (ret != 0)
 			return ret;
@@ -197,7 +204,7 @@ handle_pushd(BaconPushdCommand  *self,
 		g_ptr_array_remove_index(self->dir_stack, (guint)n - 1);
 		g_ptr_array_insert(self->dir_stack, 0, cwd);
 
-		ret = change_directory(target, env, error);
+		ret = change_directory(target, env, shell, error);
 		g_free(target);
 		if (ret != 0)
 			return ret;
@@ -209,7 +216,7 @@ handle_pushd(BaconPushdCommand  *self,
 	/* pushd DIR: push current dir and cd to DIR */
 	cwd = get_current_pwd(env);
 
-	ret = change_directory(argv[1], env, error);
+	ret = change_directory(argv[1], env, shell, error);
 	if (ret != 0) {
 		g_free(cwd);
 		return ret;
@@ -223,6 +230,7 @@ handle_pushd(BaconPushdCommand  *self,
 static gint
 handle_popd(BaconPushdCommand  *self,
             BaconEnvironment   *env,
+            BaconShell         *shell,
             GError            **error)
 {
 	gchar *top;
@@ -238,7 +246,7 @@ handle_popd(BaconPushdCommand  *self,
 	/* remove_index triggers the free_func, no manual g_free needed */
 	g_ptr_array_remove_index(self->dir_stack, 0);
 
-	ret = change_directory(top, env, error);
+	ret = change_directory(top, env, shell, error);
 	g_free(top);
 	if (ret != 0)
 		return ret;
@@ -275,11 +283,11 @@ bacon_pushd_command_run(BaconCommand  *cmd,
 	name = (argc > 0 && argv[0] != NULL) ? argv[0] : "pushd";
 
 	if (g_strcmp0(name, "popd") == 0)
-		return handle_popd(self, env, error);
+		return handle_popd(self, env, shell, error);
 	else if (g_strcmp0(name, "dirs") == 0)
 		return handle_dirs(self, env);
 	else
-		return handle_pushd(self, argc, argv, env, error);
+		return handle_pushd(self, argc, argv, env, shell, error);
 }
 
 static void

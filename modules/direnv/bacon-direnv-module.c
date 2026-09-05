@@ -19,6 +19,7 @@
 #include <interfaces/bacon-directory-hook.h>
 #include <core/bacon-shell.h>
 #include <core/bacon-environment.h>
+#include <interfaces/bacon-startup-shutdown.h>
 #include <bacon-types.h>
 
 #include <gmodule.h>
@@ -41,10 +42,47 @@ struct _BaconDirenvModule
 static void bacon_direnv_module_directory_hook_init(BaconDirectoryHookInterface *iface);
 
 /* ── type registration ─────────────────────────────────────────────── */
+static void bacon_direnv_module_startup_init(BaconStartupShutdownInterface *iface);
+
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(BaconDirenvModule, bacon_direnv_module, BACON_TYPE_MODULE,
 	G_IMPLEMENT_INTERFACE(BACON_TYPE_DIRECTORY_HOOK,
-	                      bacon_direnv_module_directory_hook_init))
+	                      bacon_direnv_module_directory_hook_init)
+	G_IMPLEMENT_INTERFACE(BACON_TYPE_STARTUP_SHUTDOWN,
+	                      bacon_direnv_module_startup_init))
+
+/* ── BaconStartupShutdown ──────────────────────────────────────────────
+ *
+ * This module dereferences self->shell, but the field was only ever set
+ * to NULL: nothing handed the module a shell, so every shell-dependent
+ * path silently did nothing.  on_startup() is where the shell is
+ * offered, so capture it there.
+ */
+
+static void
+bacon_direnv_module_on_startup(BaconStartupShutdown *iface, gpointer shell)
+{
+	BaconDirenvModule *self = BACON_DIRENV_MODULE(iface);
+
+	self->shell = (shell != NULL) ? BACON_SHELL(shell) : NULL;
+}
+
+static void
+bacon_direnv_module_on_shutdown(BaconStartupShutdown *iface, gpointer shell)
+{
+	BaconDirenvModule *self = BACON_DIRENV_MODULE(iface);
+
+	(void)shell;
+	self->shell = NULL;
+}
+
+static void
+bacon_direnv_module_startup_init(BaconStartupShutdownInterface *iface)
+{
+	iface->on_startup  = bacon_direnv_module_on_startup;
+	iface->on_shutdown = bacon_direnv_module_on_shutdown;
+}
+
 
 /* ── helpers ───────────────────────────────────────────────────────── */
 

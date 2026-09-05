@@ -629,14 +629,14 @@ not found, cyan = builtin, yellow = alias (colors and codes:
 - *Implements:* =BaconInputFilter= only.
 - *Requirements:* none — uses =g_find_program_in_path()= and the shell's
   own alias/builtin lookups, no subprocess spawning.
-- *Known bug (verified in source):* =classify_command()= immediately
-  returns "no color" whenever its internal =self->shell= pointer is
-  =NULL= — and nothing in this file ever assigns =self->shell= (there is
-  no =BaconStartupShutdown= implementation to capture it, unlike e.g.
-  =bookmarks= or =dbus=). As shipped, this means the module always takes
-  the "no shell reference" branch and highlighting has no visible effect
-  regardless of command validity; only the reset/no-op path runs. Treat
-  this module as effectively inert until this is fixed upstream.
+- *Formerly inert (fixed):* =classify_command()= returns "no color"
+  whenever =self->shell= is =NULL=, and nothing ever assigned that field
+  — the module had no =BaconStartupShutdown= implementation to capture
+  the shell, so it always took the no-shell branch and highlighted
+  nothing. It now implements =BaconStartupShutdown=. This was doubly
+  dead: =BaconInputFilter= itself was never dispatched by the core
+  either. The same missing-shell bug affected =direnv= and
+  =autosuggestions=, and was fixed in all three.
 - *Builtins / keybindings / variables:* none.
 
 ** systemd

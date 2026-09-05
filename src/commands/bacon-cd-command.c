@@ -67,6 +67,7 @@ bacon_cd_command_run(BaconCommand  *cmd,
     const gchar *home;
     const gchar *oldpwd;
     gchar *cwd_before;
+    gchar *old_cwd_for_hook;
 
     (void)cmd;
 
@@ -165,14 +166,21 @@ bacon_cd_command_run(BaconCommand  *cmd,
         g_free(new_cwd);
     }
     g_setenv("OLDPWD", cwd_before, TRUE);
-    g_free(cwd_before);
+    old_cwd_for_hook = cwd_before;
 
     {
         gchar *new_cwd;
 
         new_cwd = g_get_current_dir();
         g_setenv("PWD", new_cwd, TRUE);
+
+        /* Announce the change so BaconDirectoryHook modules (direnv,
+         * git) see it; nothing else notices a chdir(). */
+        if (shell != NULL)
+            bacon_shell_notify_directory_changed(shell, old_cwd_for_hook,
+                                                 new_cwd);
         g_free(new_cwd);
+        g_free(old_cwd_for_hook);
     }
 
     return 0;

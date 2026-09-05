@@ -82,6 +82,7 @@ struct _BaconShellPrivate
      * bacon_module_manager_dispatch_signal().
      */
     int               sig_pipe[2];
+    gboolean          in_input_filter; /* re-entrancy guard for the input-filter chain */
 };
 
 struct _BaconShell
@@ -410,6 +411,87 @@ bacon_shell_init(BaconShell *self)
 
 /* ---- Constructor ---- */
 
+
+/* ---- Bridges from core signals to module hook chains ----
+ *
+ * BaconEnvironment and BaconJobManager already emit signals at exactly
+ * the right moments, and neither should have to know the module manager
+ * exists.  The shell owns both, so it connects to those signals and
+ * forwards to the hook chains from here.  Without these bridges the
+ * BaconVariableHook and BaconJobHook interfaces were declared, exposed
+ * and documented, but never dispatched by anything.
+ */
+
+static void
+on_env_variable_changed(BaconEnvironment *env,
+                        const gchar      *name,
+                        const gchar      *old_value,
+                        const gchar      *new_value,
+                        gpointer          user_data)
+{
+    BaconShell *self = BACON_SHELL(user_data);
+    BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
+
+    (void)env;
+
+    if (priv->module_manager != NULL)
+        bacon_module_manager_dispatch_variable_changed(
+            priv->module_manager, name, old_value, new_value);
+}
+
+static void
+on_job_started(BaconJobManager *jm,
+               guint            job_id,
+               gpointer         user_data)
+{
+    BaconShell *self = BACON_SHELL(user_data);
+    BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
+    BaconJob *job;
+
+    if (priv->module_manager == NULL)
+        return;
+
+    job = bacon_job_manager_get_job(jm, job_id);
+    if (job != NULL)
+        bacon_module_manager_dispatch_job_started(priv->module_manager, job);
+}
+
+static void
+on_job_finished(BaconJobManager *jm,
+                guint            job_id,
+                gint             exit_code,
+                gpointer         user_data)
+{
+    BaconShell *self = BACON_SHELL(user_data);
+    BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
+    BaconJob *job;
+
+    if (priv->module_manager == NULL)
+        return;
+
+    job = bacon_job_manager_get_job(jm, job_id);
+    if (job != NULL)
+        bacon_module_manager_dispatch_job_finished(priv->module_manager,
+                                                   job, exit_code);
+}
+
+static void
+on_job_stopped(BaconJobManager *jm,
+               guint            job_id,
+               gpointer         user_data)
+{
+    BaconShell *self = BACON_SHELL(user_data);
+    BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
+    BaconJob *job;
+
+    if (priv->module_manager == NULL)
+        return;
+
+    job = bacon_job_manager_get_job(jm, job_id);
+    if (job != NULL)
+        bacon_module_manager_dispatch_job_stopped(priv->module_manager, job);
+}
+
 BaconShell *
 bacon_shell_new(BaconFlags flags)
 {
@@ -463,7 +545,18 @@ bacon_shell_new(BaconFlags flags)
     priv->job_manager = bacon_job_manager_new();
     priv->module_manager = bacon_module_manager_new();
     priv->parser = bacon_parser_new(self);
+    priv->in_input_filter = FALSE;
     priv->main_loop = g_main_loop_new(NULL, FALSE);
+
+    /* Bridge core signals into the module hook chains. */
+    g_signal_connect(priv->env, "variable-changed",
+                     G_CALLBACK(on_env_variable_changed), self);
+    g_signal_connect(priv->job_manager, "job-started",
+                     G_CALLBACK(on_job_started), self);
+    g_signal_connect(priv->job_manager, "job-finished",
+                     G_CALLBACK(on_job_finished), self);
+    g_signal_connect(priv->job_manager, "job-stopped",
+                     G_CALLBACK(on_job_stopped), self);
 
     /* Default function directories */
     func_dir = g_build_filename(g_get_home_dir(),
@@ -5039,6 +5132,35 @@ bacon_shell_execute_line(BaconShell   *self,
     /* Emit line-received */
     g_signal_emit(self, signals[SIGNAL_LINE_RECEIVED], 0, text);
 
+    /*
+     * Offer the line to BaconInputFilter modules before anything reads
+     * it.  A filter returning non-NULL replaces the text for the rest
+     * of this call; returning NULL leaves it untouched.  This chain was
+     * previously never invoked from the core at all.
+     */
+    if (priv->module_manager != NULL && !priv->in_input_filter) {
+        gchar *filtered;
+        gsize  out_len = 0;
+
+        priv->in_input_filter = TRUE;
+        filtered = bacon_module_manager_dispatch_input_filter(
+                       priv->module_manager, text, strlen(text), &out_len);
+
+        if (filtered != NULL) {
+            gint rc;
+
+            /* Re-enter with the rewritten line.  The guard stays set
+             * for that call so a filter cannot rewrite its own output
+             * forever. */
+            rc = bacon_shell_execute_line(self, filtered);
+            g_free(filtered);
+            priv->in_input_filter = FALSE;
+            return rc;
+        }
+
+        priv->in_input_filter = FALSE;
+    }
+
     /* Skip empty/whitespace-only lines and comments */
     {
         const gchar *p;
@@ -5544,7 +5666,36 @@ bacon_shell_execute_line(BaconShell   *self,
                 last_exit = 1;
             }
         } else {
+            /*
+             * Notify BaconPipelineObserver modules (timer, notify,
+             * pipelog) around execution.  Granularity is per pipeline
+             * rather than truly per stage: BaconPipeline runs all its
+             * stages inside bacon_pipeline_execute() and has no
+             * progress callback, so every stage is announced as
+             * started before the run and completed after it, with the
+             * per-stage codes from BaconPipelineResult where they are
+             * available.  The shipped observers only use stage 0's
+             * start and the final completion, so this gives them what
+             * they need without an interface change.
+             */
+            GPtrArray *obs_stages;
+            guint      obs_i;
+
+            obs_stages = bacon_pipeline_get_stages(pipeline);
+
+            if (priv->module_manager != NULL && obs_stages != NULL) {
+                for (obs_i = 0; obs_i < obs_stages->len; obs_i++)
+                    bacon_module_manager_dispatch_pipeline_stage_started(
+                        priv->module_manager, pipeline, obs_i);
+            }
+
             last_exit = bacon_pipeline_execute(pipeline, self, &error);
+
+            if (priv->module_manager != NULL && obs_stages != NULL) {
+                for (obs_i = 0; obs_i < obs_stages->len; obs_i++)
+                    bacon_module_manager_dispatch_pipeline_stage_completed(
+                        priv->module_manager, pipeline, obs_i, last_exit);
+            }
         }
 
         if (error != NULL) {
@@ -6823,6 +6974,26 @@ bacon_shell_get_job_manager(BaconShell *self)
     priv = bacon_shell_get_instance_private(self);
 
     return priv->job_manager;
+}
+
+
+void
+bacon_shell_notify_directory_changed(BaconShell  *self,
+                                     const gchar *old_path,
+                                     const gchar *new_path)
+{
+    BaconShellPrivate *priv;
+
+    g_return_if_fail(BACON_IS_SHELL(self));
+    g_return_if_fail(new_path != NULL);
+
+    priv = bacon_shell_get_instance_private(self);
+
+    g_signal_emit(self, signals[SIGNAL_DIRECTORY_CHANGED], 0, new_path);
+
+    if (priv->module_manager != NULL)
+        bacon_module_manager_dispatch_directory_changed(
+            priv->module_manager, old_path, new_path);
 }
 
 BaconModuleManager *

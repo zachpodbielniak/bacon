@@ -52,7 +52,7 @@ one call to =bacon_shell_run()=. This means:
 
 - =tests/test-*.c= link directly against =libbacon-1.0= and drive
   =BaconShell=, =BaconParser=, etc. as a library, with no subprocess spawning
-  needed for most of the 683 tests.
+  needed for most of the 689 tests.
 - A module (=modules/*.so=) also links against the library and gets the full
   public API through the umbrella header =src/bacon.h= (=src/main.c= and
   every module both =#include <bacon.h>=, never individual headers directly
@@ -293,7 +293,7 @@ as implemented in =src/core/bacon-shell.c= and =src/main.c=.
 
 Output-filter and input-filter hooks are declared in this pipeline's
 vocabulary but are **not actually wired into it** — see
-[[*A hook that is not wired up: input/output filters][the dedicated note below]].
+[[*Input and output filters][the note below]].
 
 ** $BACON_ARGS merging
 
@@ -1093,7 +1093,7 @@ from naming:
 empty hook chains degrade cleanly: ~dispatch_error~→~FALSE~,
 ~dispatch_signal~→~FALSE~, ~dispatch_input_filter~→~NULL~, no crash.
 
-** A hook that is not wired up: input/output filters
+** Input and output filters
 
 ~bacon_module_manager_dispatch_input_filter()~ and
 ~dispatch_output_filter()~ are fully implemented, first-claim,
@@ -1102,25 +1102,22 @@ priority-ordered dispatch functions
 sites anywhere in =src/=**. The only caller in the entire tree is
 =tests/test-module-dispatch.c:623,723=, which invokes them directly against
 a =BaconModuleManager= to unit-test the dispatch logic in isolation.
-=bacon_shell_execute_line()= never calls either function at any point in the
-expansion pipeline described above — confirmed by grepping
-~bacon_module_manager_dispatch_(input\vert output)_filter~ across =src/=
-and finding no hit outside =bacon-module-manager.c= itself.
+=BaconInputFilter= is now dispatched from ~bacon_shell_execute_line()~,
+immediately after the =line-received= signal and before any expansion, so
+a filter sees the raw line. A filter returning non-NULL replaces the line
+for the remainder of that call; a re-entrancy guard
+(~priv->in_input_filter~) means a filter cannot rewrite its own output
+forever.
 
-This means =BaconInputFilter= and =BaconOutputFilter= are, as of this
-writing, *declared-but-unwired* hook points: a module can implement either
-interface, register it, and it will simply never be invoked by anything
-bacon's core does — only a direct API caller (like the test) can trigger
-it. This directly contradicts README.org's Module System section, which
-lists =BaconInputFilter= ("transform input before parsing") and
-=BaconOutputFilter= ("transform output before display") alongside the
-other, genuinely-wired interfaces with no indication that they behave
-differently. A module relying on either hook today should not expect it to
-fire during normal shell use.
-
-By contrast, =dispatch_command_interceptor= (which README.org also
-describes and which sounds similar) *is* wired, at
-=bacon-shell.c:5413=, and does run during every command's execution.
+=BaconOutputFilter= remains *declared but never dispatched*, and this one
+is a deliberate gap rather than an oversight. Filtering output would mean
+routing every child process's stdout back through the shell; today it goes
+straight to the inherited file descriptor. Capturing it would cost a pipe
+and a copy per command, break interactive programs that expect a tty, and
+change what redirections mean — an architectural change, not a missing
+call. No first-party module implements the interface. The dispatcher is
+kept, with a comment saying exactly this, so the capability can be wired
+if the execution model ever grows an output-capture path.
 
 * Environment and Variables
 
@@ -1351,14 +1348,18 @@ for exactly how each was checked):
    (=bacon-shell.c:466=) but ~g_main_loop_run()~ is never called anywhere in
    the tree — the REPL is a plain ~readline()~-driven ~while~ loop. See
    [[*Threading and Main-Loop Model][Threading and Main-Loop Model]].
-2. **README.org's Module System section lists =BaconInputFilter= and
-   =BaconOutputFilter= as working hooks** ("transform input before
-   parsing" / "transform output before display") with no caveat. Their
-   dispatch functions exist and are fully implemented
-   (=bacon-module-manager.c:762,829=), but have no call site anywhere in
-   =src/= outside the module manager itself — only
-   =tests/test-module-dispatch.c= invokes them directly. See
-   [[*A hook that is not wired up: input/output filters][the dedicated section above]].
+2. *(Fixed.)* Six interfaces — =BaconInputFilter=, =BaconDirectoryHook=,
+   =BaconVariableHook=, =BaconJobHook=, =BaconPipelineObserver= and (via
+   the job hook) background-job notification — were declared, documented
+   and implemented in the module manager while having *no call site* in
+   =src/=. =BaconPipelineObserver= was dead three ways over: absent from
+   ~interface_hook_map[]~ so it was never enrolled in a hook chain, its
+   two dispatchers were stubs that walked the chain without calling the
+   vfunc, and nothing invoked them. All are now wired, and
+   =tests/test-module-dispatch.c= asserts each fires *from the core*
+   rather than from a direct dispatch call — the distinction that let the
+   gap hide for so long. =BaconOutputFilter= is still not dispatched, for
+   the architectural reason given above.
 3. **CLAUDE.md and README.org both describe config as "YAML config via
    yaml-glib."** =bacon-config.c= parses a hand-rolled ~KEY=VALUE~ format
    with zero ~yaml_*~ calls; yaml-glib is used for =BaconStructuredData=
