@@ -44,7 +44,12 @@ called from bacon's C code at all — no file in =src/= references
 =CrispyScript=, =crispy_file_cache_*=, or any other crispy symbol.
 =grep -rln crispy src/= turns up only =src/bacon.h=, =src/main.c=,
 =src/commands/bacon-source-command.c=, and the =bacon-crispy-command.*=
-pair, none of which actually invoke crispy's API. bacon's own inline-C
+pair, none of which actually invoke crispy's API. (Re-verified against
+crispy =9c781a0=.) crispy ships its own documentation under
+=deps/crispy/docs/= --- =api.org=, =cli.org=, =scripting.org=,
+=architecture.org=, =config.org=, =plugins.org= and =lsp.org= --- which is
+the reference to read if you want the library bacon *could* be
+delegating to. bacon's own inline-C
 and =BaconCrispyCommand= paths reimplement "compile with gcc, cache by
 hash" independently rather than delegating to =libcrispy=. Despite the
 name, "crispy" in bacon today is a design lineage and a submodule
@@ -741,13 +746,12 @@ compile).
   call* — fine for the debug/embedder paths it's currently used from,
   but would need caching before becoming the backing implementation
   for ordinary named-function invocation.
-- *Single-quoted strings containing embedded double quotes,
-  passed to an external command through a pipeline, can be
-  mis-tokenized* (the =awk '{printf "...", ...}'= case in
-  =25-mixed-c-bash.strip=, reproduced stand-alone above). This is a
-  general shell-parsing bug, not specific to C blocks, but it bites
-  hardest in exactly the kind of C-generates-data-then-pipes-to-awk
-  workflows this document is about.
+- (*Fixed.*) Single-quoted =awk= programs piped out of a C block used
+  to arrive mangled --- the =awk '{printf "...", ...}'= case in
+  =25-mixed-c-bash.strip=. The cause turned out to be brace expansion
+  running inside single quotes rather than a tokenizer problem; see
+  [[file:shell-language.org][Shell Language]], "Quoting suppresses brace expansion."
+  C-generates-data-then-pipes-to-awk workflows now work.
 - The inline-C compiler always links =-lm= and GLib/GObject/GIO;
   anything needing another library (curl, sqlite, ...) cannot be
   expressed from an inline block — you would need a standalone file
