@@ -6404,6 +6404,35 @@ is_c_block_start(const gchar *line)
              p[1] == '\n'));
 }
 
+/*
+ * TRUE if @text opens a multi-line shell compound command (if/for/
+ * while/until/case) that is not closed on this line.
+ *
+ * needs_compound_continuation() also reports incomplete '{' and '('
+ * groups, but those overlap with C block accumulation, which
+ * bacon_shell_execute_lines() already handles separately.  Restricting
+ * this to the shell keywords keeps the two accumulators from fighting
+ * over a brace.
+ */
+static gboolean
+starts_shell_compound(const gchar *text)
+{
+    const gchar *p;
+
+    p = text;
+    while (*p == ' ' || *p == '\t')
+        p++;
+
+    if (strncmp(p, "if ", 3) != 0 && strncmp(p, "if\t", 3) != 0 &&
+        strncmp(p, "for ", 4) != 0 && strncmp(p, "for\t", 4) != 0 &&
+        strncmp(p, "while ", 6) != 0 && strncmp(p, "while\t", 6) != 0 &&
+        strncmp(p, "until ", 6) != 0 && strncmp(p, "until\t", 6) != 0 &&
+        strncmp(p, "case ", 5) != 0 && strncmp(p, "case\t", 5) != 0)
+        return FALSE;
+
+    return needs_compound_continuation(p);
+}
+
 /**
  * bacon_shell_execute_lines:
  *
@@ -6420,18 +6449,37 @@ bacon_shell_execute_lines(BaconShell  *self,
 {
     gchar **p;
     GString *c_accum;
+    GString *shell_accum;
     int brace_depth;
 
     g_return_if_fail(BACON_IS_SHELL(self));
     g_return_if_fail(lines != NULL);
 
     c_accum = NULL;
+    shell_accum = NULL;
     brace_depth = 0;
 
     for (p = lines; *p != NULL; p++) {
         gchar *line;
 
         line = g_strstrip(*p);
+
+        /*
+         * Mid-compound: keep collecting until the construct closes.
+         * This mirrors what the interactive REPL does with
+         * repl_shell_accum; without it a script's `for`/`do`/`done`
+         * lines were each dispatched as separate commands.
+         */
+        if (shell_accum != NULL) {
+            g_string_append_c(shell_accum, '\n');
+            g_string_append(shell_accum, line);
+            if (!needs_compound_continuation(shell_accum->str)) {
+                bacon_shell_execute_line(self, shell_accum->str);
+                g_string_free(shell_accum, TRUE);
+                shell_accum = NULL;
+            }
+            continue;
+        }
 
         /*
          * If we're inside braces (depth > 0), always accumulate
@@ -6506,6 +6554,20 @@ bacon_shell_execute_lines(BaconShell  *self,
          * must NOT be accumulated as C.  Detect them early and
          * send through execute_line.
          */
+
+        /* An unclosed if/for/while/until/case opens a shell compound
+         * spanning several lines: collect it before any C detection
+         * gets a look at the body. */
+        if (starts_shell_compound(line)) {
+            if (c_accum != NULL) {
+                flush_c_region(self, c_accum);
+                g_string_free(c_accum, TRUE);
+                c_accum = NULL;
+                brace_depth = 0;
+            }
+            shell_accum = g_string_new(line);
+            continue;
+        }
 
         /* Brace group { ... } — must check BEFORE looks_like_c
          * because { starts C blocks too */
@@ -6706,6 +6768,14 @@ bacon_shell_execute_lines(BaconShell  *self,
         }
 
         bacon_shell_execute_line(self, line);
+    }
+
+    /* An unterminated compound at EOF: run what we have so the user
+     * sees a real parse error rather than silence. */
+    if (shell_accum != NULL) {
+        g_warning("bacon: unterminated compound command");
+        bacon_shell_execute_line(self, shell_accum->str);
+        g_string_free(shell_accum, TRUE);
     }
 
     /* Flush any remaining accumulated C */

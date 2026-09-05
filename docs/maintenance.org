@@ -352,7 +352,7 @@ the =test= target's recipe in the =Makefile= (not a separate script):
   exit from =make=.
 
 As of this writing (=git show 2998dd0=, which added the
-=test-terminal-control= suite), the suite runs *675 cases across 29
+=test-terminal-control= suite), the suite runs *683 cases across 29
 suites*. CLAUDE.md and README.org both still say "652 tests across 28
 suites" — see [[file:troubleshooting.org][troubleshooting.org]]'s verification notes; that number is
 stale and should be corrected in both files.
@@ -614,7 +614,7 @@ the diff — follow that pattern; see any of the commits above with
 Not a formally documented process in the repo, but derivable from what the
 build actually requires to produce a self-consistent release:
 
-1. Confirm =make test= passes cleanly (675/675 cases, 29/29 suites as of
+1. Confirm =make test= passes cleanly (683/683 cases, 29/29 suites as of
    this writing — see [[*The test system]]).
 2. Bump =VERSION_MAJOR=/=MINOR=/=MICRO= in =config.mk= as appropriate (see
    [[*Bumping the version]]); this is the *only* place version numbers live —

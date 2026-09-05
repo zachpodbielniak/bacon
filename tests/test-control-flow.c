@@ -678,6 +678,252 @@ test_execute_last_exit_code(void)
 
 /* ---- main ---- */
 
+
+/* ==== Multi-line compounds through bacon_shell_execute_lines() ====
+ *
+ * The script-file and piped-stdin path splits input on newlines.  It
+ * used to feed each line to bacon_shell_execute_line() on its own, so a
+ * natural multi-line `for`/`if`/`while`/`case` was dispatched one
+ * keyword at a time ("command not found: for", then "do", then "done")
+ * while the single-line `;`-joined form worked.  An if/else even ran
+ * both branches and leaked the else arm into the C compiler.
+ *
+ * These drive execute_lines() directly.  Note it strips each line in
+ * place, so the arrays must be writable copies.
+ */
+
+static void
+run_lines(BaconShell *shell, const gchar * const *src)
+{
+	gchar **lines;
+	guint n;
+	guint i;
+
+	for (n = 0; src[n] != NULL; n++)
+		;
+
+	lines = g_new0(gchar *, n + 1);
+	for (i = 0; i < n; i++)
+		lines[i] = g_strdup(src[i]);
+
+	bacon_shell_execute_lines(shell, lines);
+	g_strfreev(lines);
+}
+
+static void
+test_multiline_for(void)
+{
+	static const gchar * const src[] = {
+		"for i in one two three; do",
+		"    export BACON_ML_FOR=$i",
+		"done",
+		"export BACON_ML_FOR_AFTER=after",
+		NULL
+	};
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	run_lines(shell, src);
+
+	/* Body ran on each iteration, last value wins. */
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_ML_FOR"),
+	                ==, "three");
+	/* The compound closed, so the following line still executed. */
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_ML_FOR_AFTER"),
+	                ==, "after");
+
+	g_object_unref(shell);
+}
+
+static void
+test_multiline_if_true_branch(void)
+{
+	static const gchar * const src[] = {
+		"if true; then",
+		"    export BACON_ML_IFT_THEN=yes",
+		"else",
+		"    export BACON_ML_IFT_ELSE=yes",
+		"fi",
+		"export BACON_ML_IFT_AFTER=after",
+		NULL
+	};
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	run_lines(shell, src);
+
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_ML_IFT_THEN"),
+	                ==, "yes");
+	/* Both branches used to run. */
+	g_assert_null(bacon_environment_get(env, "BACON_ML_IFT_ELSE"));
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_ML_IFT_AFTER"),
+	                ==, "after");
+
+	g_object_unref(shell);
+}
+
+static void
+test_multiline_if_else_branch(void)
+{
+	static const gchar * const src[] = {
+		"if false; then",
+		"    export BACON_ML_IFE_THEN=yes",
+		"else",
+		"    export BACON_ML_IFE_ELSE=yes",
+		"fi",
+		NULL
+	};
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	run_lines(shell, src);
+
+	g_assert_null(bacon_environment_get(env, "BACON_ML_IFE_THEN"));
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_ML_IFE_ELSE"),
+	                ==, "yes");
+
+	g_object_unref(shell);
+}
+
+static void
+test_multiline_while(void)
+{
+	static const gchar * const src[] = {
+		"while test -f /nonexistent-bacon-test-path; do",
+		"    export BACON_ML_WHILE=ran",
+		"done",
+		"export BACON_ML_WHILE_AFTER=after",
+		NULL
+	};
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	run_lines(shell, src);
+
+	/* Condition false from the start: body never runs ... */
+	g_assert_null(bacon_environment_get(env, "BACON_ML_WHILE"));
+	/* ... but `done` must not have been dispatched as a command. */
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_ML_WHILE_AFTER"),
+	                ==, "after");
+
+	g_object_unref(shell);
+}
+
+static void
+test_multiline_until(void)
+{
+	static const gchar * const src[] = {
+		"until true; do",
+		"    export BACON_ML_UNTIL=ran",
+		"done",
+		"export BACON_ML_UNTIL_AFTER=after",
+		NULL
+	};
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	run_lines(shell, src);
+
+	g_assert_null(bacon_environment_get(env, "BACON_ML_UNTIL"));
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_ML_UNTIL_AFTER"),
+	                ==, "after");
+
+	g_object_unref(shell);
+}
+
+static void
+test_multiline_case(void)
+{
+	static const gchar * const src[] = {
+		"case start in",
+		"    start) export BACON_ML_CASE=matched ;;",
+		"    *) export BACON_ML_CASE=fell ;;",
+		"esac",
+		"export BACON_ML_CASE_AFTER=after",
+		NULL
+	};
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	run_lines(shell, src);
+
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_ML_CASE"),
+	                ==, "matched");
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_ML_CASE_AFTER"),
+	                ==, "after");
+
+	g_object_unref(shell);
+}
+
+/* A nested compound must not close the outer one early. */
+static void
+test_multiline_nested(void)
+{
+	static const gchar * const src[] = {
+		"for i in a b; do",
+		"    if true; then",
+		"        export BACON_ML_NESTED=$i",
+		"    fi",
+		"done",
+		"export BACON_ML_NEST_AFTER=after",
+		NULL
+	};
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	run_lines(shell, src);
+
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_ML_NESTED"),
+	                ==, "b");
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_ML_NEST_AFTER"),
+	                ==, "after");
+
+	g_object_unref(shell);
+}
+
+/* Single-line compounds must keep working through the same path. */
+static void
+test_singleline_compound_still_works(void)
+{
+	static const gchar * const src[] = {
+		"for i in one two; do export BACON_ML_ONELINE=$i; done",
+		NULL
+	};
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	run_lines(shell, src);
+
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_ML_ONELINE"),
+	                ==, "two");
+
+	g_object_unref(shell);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -758,6 +1004,24 @@ main(int argc, char **argv)
 	                test_execute_semicolon_sequence);
 	g_test_add_func("/control/exec/last-exit-code",
 	                test_execute_last_exit_code);
+
+	/* Multi-line compounds via execute_lines() (script / piped stdin) */
+	g_test_add_func("/control/multiline/for",
+	                test_multiline_for);
+	g_test_add_func("/control/multiline/if-true-branch",
+	                test_multiline_if_true_branch);
+	g_test_add_func("/control/multiline/if-else-branch",
+	                test_multiline_if_else_branch);
+	g_test_add_func("/control/multiline/while",
+	                test_multiline_while);
+	g_test_add_func("/control/multiline/until",
+	                test_multiline_until);
+	g_test_add_func("/control/multiline/case",
+	                test_multiline_case);
+	g_test_add_func("/control/multiline/nested",
+	                test_multiline_nested);
+	g_test_add_func("/control/multiline/single-line-still-works",
+	                test_singleline_compound_still_works);
 
 	return g_test_run();
 }

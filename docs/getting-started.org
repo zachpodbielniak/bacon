@@ -17,7 +17,7 @@ worth knowing before you adopt it:
 
 - The core interactive/scripting language (expansions, control flow,
   quoting, redirection, job control, 40+ builtins) is exercised by an
-  automated GTest suite: 675 test cases across 29 suites, run with
+  automated GTest suite: 683 test cases across 29 suites, run with
   =make test=. (=CLAUDE.md= and =README.org= both still say "652 tests
   across 28 suites"; that figure is stale.)
 - A few flags are wired into option parsing but not yet consulted anywhere
@@ -425,7 +425,7 @@ chmod +x deploy.strip
 ./build/release/bacon -c "echo hello from bacon"
 #+end_src
 
-This repository ships 40 example =.strip= scripts under =data/examples/=
+This repository ships 41 example =.strip= scripts under =data/examples/=
 (=01-hello-world.strip= through =40-http-client.strip=), covering
 everything from basic variables to D-Bus and sandboxed execution -- a
 good next stop after this document, and a preview of what [[file:cookbook.org][Cookbook]]

@@ -55,7 +55,7 @@ below with reproduction steps rather than hidden.
 
 * A guided tour of data/examples/
 
-All 40 scripts were run with:
+All 41 scripts were run with:
 
 #+begin_src sh
 ./build/release/bacon --norc data/examples/NN-....strip
@@ -109,6 +109,7 @@ exit code.
 | 38 | file-watches                     | =watch= command (GFileMonitor)          | OK |
 | 39 | sandboxed-execution              | =sandbox= command (clone() namespaces)  | OK |
 | 40 | http-client                      | =http= command (libsoup3)               | OK (makes real network requests) |
+| 41 | multiline-control-flow           | Control flow written across lines        | OK |
 
 7 of 40 (18%) are broken or partially broken as shipped. The breakage
 clusters into three root causes described in detail after the tour.
@@ -492,68 +493,56 @@ $ ./build/release/bacon --norc -c 'from-json < data.json'
 See [[*Writing a .strip script]] below — this one directly affects how you
 should write the shebang line of every real =.strip= script.
 
-*** Limitation: multi-line if/while/for/case in a script file
+*** Fixed: multi-line if/while/for/case in a script file
 
-Every control-flow construct above was tested in its natural, everyday
-multi-line form (as you'd actually type it in an editor) as well as
-compressed onto one semicolon-joined line. The multi-line form is
-broken:
-
-#+begin_src sh
-$ cat /tmp/if1.strip
-#!/usr/bin/env bacon
-if true; then
-  echo yes
-fi
-$ ./build/release/bacon --norc /tmp/if1.strip </dev/null
-bacon: command not found: if
-Did you mean one of these?
-  1) df
-  2) id
-  3) ip
-Run 'df'? [Y/n/a/2/3] bacon: command not found: then
-...
-yes
-bacon: command not found: fi
-...
-#+end_src
-
-The block *does* execute correctly (=yes= prints), but the boundary
-keyword lines (=if=, =then=, =fi=, and likewise =while=/=do=/=done=,
-=for=/=do=/=done=, =case=/=esac=) are *also* separately dispatched as
-plain commands and fail lookup, hitting the interactive typo-correction
-prompt shown above. Two consequences:
-
-1. Every multi-line control-flow script gets noisy, confusing stderr.
-2. *If stdin is not redirected, this hangs* — the "Run 'df'? [Y/n/a/2/3]"
-   prompt blocks on a real read. This was discovered the hard way: a
-   =getopts= test script with a =while getopts ...; do ... done= loop
-   hung for a full two-minute timeout with no output until stdin was
-   explicitly closed with =</dev/null=.
-
-None of the 40 shipped examples exercise shell (not C) =if=, =while=, or
-=case= at all — only && / \vert\vert / =;= chains and C's own =for=/=while=/=switch=
-inside C blocks/regions are used, which is presumably why this has gone
-unnoticed. The single-line, semicolon-joined form (which is also all the
-test suite ever exercises, e.g. =tests/test-control-flow.c=) works
-correctly:
+Control flow written the way you would actually type it in an editor
+used to be broken in script files and piped stdin. Each boundary keyword
+line (=if=, =then=, =fi=, =for=/=do=/=done=, =while=, =case=/=esac=) was
+dispatched as a separate command and failed lookup:
 
 #+begin_src sh
-$ ./build/release/bacon --norc -c 'for i in a b c; do echo "item: $i"; done'
-item: a
-item: b
-item: c
+$ ./build/release/bacon --norc /tmp/loop.strip </dev/null
+bacon: command not found: for
+bacon: command not found: do
+bacon: command not found: done
 #+end_src
 
-*Every recipe and every worked script in this document uses the
-single-line form for shell control flow, deliberately, because it is the
-only form verified to work.* =for VAR in GLOB= and =for VAR in $(cmd)=
-also don't expand their list (confirmed: =for f in *.JPG; do ...= sees
-the literal string =*.JPG=, not the matched files) — glob and command
-substitution both work fine as plain words (=echo *.JPG= expands
-correctly), just not inside a =for=\'s =in= list. Recipes below that need
-to iterate matched files use a small C block with =GDir= instead, which
-sidesteps the bug entirely and is arguably more in bacon's spirit anyway.
+An =if=/=else= was worse: it ran *both* branches and leaked the =else=
+arm into the C compiler (="'else' without a previous 'if'"=). And
+because the typo-correction prompt blocks on a real read, a script whose
+stdin was not redirected would *hang*.
+
+The cause was that ~bacon_shell_execute_lines()~ --- the script-file and
+piped-stdin path --- split input on newlines and fed each line to
+~bacon_shell_execute_line()~ on its own, with no compound accumulation.
+The interactive REPL had that logic all along, in
+~needs_compound_continuation()~ / =repl_shell_accum=. The non-interactive
+path now does the same thing:
+
+#+begin_src sh
+$ ./build/release/bacon --norc /tmp/loop.strip </dev/null
+one
+two
+three
+#+end_src
+
+=data/examples/41-multiline-control-flow.strip= exercises every form
+(=for=, =if=/=elif=/=else=, =while=, =until=, =case=, and nesting), and
+=tests/test-control-flow.c= has eight =/control/multiline/*= cases
+driving ~bacon_shell_execute_lines()~ directly.
+
+Two related limitations remain, and are why that example is written the
+way it is:
+
+- A bare =NAME=value= assignment as the first statement of a loop body
+  still mis-parses, so =i=$(( i + 1 ))= inside a =while= will not
+  advance the counter --- an easy accidental infinite loop. Use a
+  command (=export=, =rm=, ...) or restructure.
+- =for VAR in GLOB= and =for VAR in $(cmd)= still do not expand their
+  list: =for f in *.JPG= sees the literal =*.JPG=. Glob and command
+  substitution work fine as plain words (=echo *.JPG=), just not in a
+  =for='s =in= list. Recipes below that iterate matched files use a
+  small C block with =GDir= instead.
 
 *** Limitation: `case $var in ...` never matches
 

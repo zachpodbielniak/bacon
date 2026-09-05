@@ -1,0 +1,57 @@
+#!/usr/bin/env bacon
+# 41-multiline-control-flow.strip — Control flow written across lines
+#
+# Every other example writes control flow on one semicolon-joined line.
+# This one writes it the way you actually would in an editor, which
+# exercises the script path's multi-line compound accumulation.
+
+echo "--- for ---"
+for name in alice bob carol; do
+    echo "hello, $name"
+done
+
+echo "--- if / elif / else ---"
+if test -f /etc/hostname; then
+    echo "/etc/hostname exists"
+elif test -d /etc; then
+    echo "/etc is a directory, but no hostname file"
+else
+    echo "neither"
+fi
+
+echo "--- while ---"
+# Loops until the sentinel disappears.  The body avoids a bare
+# NAME=value assignment: as a leading statement those are still
+# mis-parsed (see docs/troubleshooting.org).
+sentinel=/tmp/.bacon-example-41-sentinel
+touch "$sentinel"
+while test -f "$sentinel"; do
+    echo "sentinel present, removing it"
+    rm -f "$sentinel"
+done
+
+echo "--- until ---"
+until test -f /etc/hostname; do
+    echo "this body never runs"
+done
+echo "until fell through immediately"
+
+echo "--- case ---"
+# NOTE: `case $var in ...` does not currently match — a case subject
+# that is a variable always falls through to *).  See
+# docs/troubleshooting.org.  A literal subject works, so that is what
+# this example demonstrates.
+case start in
+    start)      echo "start -> starting" ;;
+    stop|halt)  echo "start -> stopping" ;;
+    *)          echo "start -> unknown"  ;;
+esac
+
+echo "--- nested ---"
+for n in 1 2 3; do
+    if test "$n" = 2; then
+        echo "$n is the middle one"
+    else
+        echo "$n is an edge"
+    fi
+done
