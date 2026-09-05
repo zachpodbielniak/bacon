@@ -17,7 +17,7 @@ worth knowing before you adopt it:
 
 - The core interactive/scripting language (expansions, control flow,
   quoting, redirection, job control, 40+ builtins) is exercised by an
-  automated GTest suite: 690 test cases across 29 suites, run with
+  automated GTest suite: 695 test cases across 29 suites, run with
   =make test=. (=CLAUDE.md= and =README.org= both still say "652 tests
   across 28 suites"; that figure is stale.)
 - A few flags are wired into option parsing but not yet consulted anywhere

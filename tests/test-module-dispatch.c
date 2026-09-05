@@ -1280,6 +1280,53 @@ test_core_fires_output_filter(void)
     g_object_unref(mod);
 }
 
+
+/*
+ * Smoke test against the *real* shipped modules.
+ *
+ * Wiring the hook interfaces turned a dormant bug in syntax_highlight
+ * into a live one: as an input filter it returned the command name
+ * wrapped in ANSI escapes, and an input filter's return value replaces
+ * the line the shell executes, so every command became
+ * "command not found". Nothing caught it, because no test had ever
+ * executed a command with the shipped module set loaded -- they all
+ * register purpose-built test modules instead.
+ *
+ * This runs a builtin with whatever is in the build tree's module
+ * directory and asserts it still works.
+ */
+static void
+test_shipped_modules_do_not_break_commands(void)
+{
+    g_autoptr(BaconShell) shell = make_shell();
+    BaconModuleManager *mm = bacon_shell_get_module_manager(shell);
+    BaconEnvironment *env = bacon_shell_get_environment(shell);
+    gint ret;
+
+    if (!g_file_test(BACON_DEV_MODULE_DIR, G_FILE_TEST_IS_DIR)) {
+        g_test_skip("module build directory not present");
+        return;
+    }
+
+    bacon_shell_register_default_builtins(shell);
+    bacon_module_manager_load_from_directory(mm, BACON_DEV_MODULE_DIR);
+    bacon_module_manager_activate_all(mm);
+    bacon_module_manager_dispatch_startup(mm, shell);
+
+    /* A builtin must still resolve and run with every module loaded. */
+    ret = bacon_shell_execute_line(shell, "true");
+    g_assert_cmpint(ret, ==, 0);
+
+    /* And it must still be able to affect shell state. */
+    bacon_shell_execute_line(shell, "export BACON_MODSMOKE=ok");
+    g_assert_cmpstr(bacon_environment_get(env, "BACON_MODSMOKE"), ==, "ok");
+
+    /* An unknown command must report 127, not be silently swallowed or
+     * hang on a module's prompt. */
+    ret = bacon_shell_execute_line(shell, "zz-no-such-command-anywhere");
+    g_assert_cmpint(ret, ==, 127);
+}
+
 static void
 test_priority_order(void)
 {
@@ -1448,6 +1495,8 @@ main(int argc, char **argv)
                     test_pipeline_observer_is_registered);
     g_test_add_func("/module/core/output-filter",
                     test_core_fires_output_filter);
+    g_test_add_func("/module/core/shipped-modules-smoke",
+                    test_shipped_modules_do_not_break_commands);
     g_test_add_func("/module/dispatch/interceptor-beats-claiming-error-handler",
                     test_interceptor_beats_claiming_error_handler);
     g_test_add_func("/module/dispatch/error-handler-fires-when-unintercepted",
