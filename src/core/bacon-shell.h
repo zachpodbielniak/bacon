@@ -29,6 +29,11 @@ G_DECLARE_FINAL_TYPE(BaconShell, bacon_shell, BACON, SHELL, GObject)
  * (environment, history, job manager, module manager, parser, config)
  * are created automatically.
  *
+ * Terminal job control requires an interactive shell (or monitor mode),
+ * foreground terminal ownership, and SIGTTOU ignored by the caller.
+ * Setting %BACON_FLAG_INTERACTIVE alone does not change signal handlers
+ * or authorize taking a terminal from an embedding application.
+ *
  * Returns: (transfer full): a new #BaconShell
  */
 BaconShell *bacon_shell_new (BaconFlags flags);

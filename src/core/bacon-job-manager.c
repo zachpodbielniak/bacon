@@ -7,6 +7,7 @@
 
 #define BACON_COMPILATION
 #include "bacon-job-manager.h"
+#include "bacon-terminal-private.h"
 
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -274,6 +275,7 @@ bacon_job_manager_foreground(BaconJobManager *self,
     BaconJob *job;
     int status;
     pid_t result;
+    gboolean terminal_given;
 
     g_return_if_fail(BACON_IS_JOB_MANAGER(self));
 
@@ -289,8 +291,8 @@ bacon_job_manager_foreground(BaconJobManager *self,
         return;
 
     /* Give the terminal to the job's process group */
-    if (isatty(STDIN_FILENO))
-        tcsetpgrp(STDIN_FILENO, job->pid);
+    terminal_given = bacon_terminal_can_handoff()
+        && tcsetpgrp(STDIN_FILENO, job->pid) == 0;
 
     /* If stopped, resume it */
     if (job->stopped) {
@@ -305,7 +307,7 @@ bacon_job_manager_foreground(BaconJobManager *self,
     } while (result == -1 && errno == EINTR);
 
     /* Take terminal back */
-    if (isatty(STDIN_FILENO))
+    if (terminal_given)
         tcsetpgrp(STDIN_FILENO, getpgrp());
 
     if (result > 0) {

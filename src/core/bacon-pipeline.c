@@ -12,6 +12,7 @@
 #include "bacon-io-context.h"
 #include "bacon-shell.h"
 #include "bacon-job-manager.h"
+#include "bacon-terminal-private.h"
 #include "../interfaces/bacon-executable.h"
 #include "../commands/bacon-command.h"
 #include "../executables/bacon-external-command.h"
@@ -512,11 +513,19 @@ bacon_pipeline_execute(BaconPipeline  *self,
     gint64 end_time;
     gint last_exit;
     gboolean all_success;
+    gboolean job_control;
+    gboolean terminal_given;
 
     g_return_val_if_fail(BACON_IS_PIPELINE(self), -1);
 
     priv = bacon_pipeline_get_instance_private(self);
     n_stages = priv->stages->len;
+    job_control = shell != NULL
+        && (bacon_shell_get_flags(shell)
+            & (BACON_FLAG_INTERACTIVE | BACON_FLAG_MONITOR))
+        && !priv->background
+        && bacon_terminal_can_handoff();
+    terminal_given = FALSE;
 
     if (n_stages == 0) {
         g_set_error(error, BACON_ERROR, BACON_ERROR_EXEC,
@@ -648,7 +657,8 @@ bacon_pipeline_execute(BaconPipeline  *self,
                  * background group at this point and would get
                  * SIGTTOU (stopped).  The parent handles tcsetpgrp.
                  */
-                setpgid(0, pids[0] ? pids[0] : getpid());
+                if (job_control)
+                    setpgid(0, pids[0] ? pids[0] : getpid());
 
                 /* Reset signal handlers to default */
                 signal(SIGINT, SIG_DFL);
@@ -699,15 +709,15 @@ bacon_pipeline_execute(BaconPipeline  *self,
              * Then give the terminal to the job's group.
              * The shell ignores SIGTTOU so this is safe. */
             pids[i] = pid;
-            {
+            if (job_control) {
                 pid_t pgid;
 
                 pgid = (i == 0) ? pid : pids[0];
                 setpgid(pid, pgid);
 
                 /* Give terminal to job on first stage only */
-                if (i == 0 && isatty(STDIN_FILENO))
-                    tcsetpgrp(STDIN_FILENO, pgid);
+                if (i == 0)
+                    terminal_given = tcsetpgrp(STDIN_FILENO, pgid) == 0;
             }
         }
     }
@@ -785,7 +795,7 @@ bacon_pipeline_execute(BaconPipeline  *self,
     g_free(pids);
 
     /* Take terminal control back from the child's process group */
-    if (isatty(STDIN_FILENO))
+    if (terminal_given)
         tcsetpgrp(STDIN_FILENO, getpgrp());
 
     end_time = g_get_monotonic_time();
