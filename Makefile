@@ -123,30 +123,20 @@ LIB_HDRS := $(shell find src/ -name '*.h' 2>/dev/null)
 
 # ── Dependency sources: yaml-glib ────────────────────────────────────
 
-YAMLGLIB_SRCS := \
-	deps/yaml-glib/src/yaml-builder.c \
-	deps/yaml-glib/src/yaml-document.c \
-	deps/yaml-glib/src/yaml-generator.c \
-	deps/yaml-glib/src/yaml-gobject.c \
-	deps/yaml-glib/src/yaml-mapping.c \
-	deps/yaml-glib/src/yaml-node.c \
-	deps/yaml-glib/src/yaml-parser.c \
-	deps/yaml-glib/src/yaml-schema.c \
-	deps/yaml-glib/src/yaml-sequence.c \
-	deps/yaml-glib/src/yaml-serializable.c
+# Wildcarded rather than hand-listed: the previous explicit list silently
+# went stale every time the submodule was bumped, and a new upstream file
+# showed up only as an undefined-reference link failure. Everything under
+# deps/yaml-glib/src is library code.
+YAMLGLIB_SRCS := $(wildcard deps/yaml-glib/src/*.c)
 
 # ── Dependency sources: crispy (interfaces + core, NOT main.c) ───────
 
+# Wildcarded for the same reason as YAMLGLIB_SRCS above. crispy's own
+# main.c lives at deps/crispy/src/main.c, outside both of these
+# directories, so it is excluded without needing to be filtered out.
 CRISPY_SRCS := \
-	deps/crispy/src/interfaces/crispy-compiler.c \
-	deps/crispy/src/interfaces/crispy-cache-provider.c \
-	deps/crispy/src/core/crispy-gcc-compiler.c \
-	deps/crispy/src/core/crispy-file-cache.c \
-	deps/crispy/src/core/crispy-plugin-engine.c \
-	deps/crispy/src/core/crispy-script.c \
-	deps/crispy/src/core/crispy-source-utils-private.c \
-	deps/crispy/src/core/crispy-config-context.c \
-	deps/crispy/src/core/crispy-config-loader.c
+	$(wildcard deps/crispy/src/interfaces/*.c) \
+	$(wildcard deps/crispy/src/core/*.c)
 
 # ── C detection module (shared between shell and LSP) ──────────────
 C_DETECT_SRC := src/core/bacon-c-detect.c
