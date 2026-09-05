@@ -824,8 +824,7 @@ pattern matching (=try_case_command()= extracts the raw text between
 =case= and =in= via =extract_between()=, =bacon-shell.c:3050=, with no
 call to =bacon_parser_expand_variables()= on it). =case $VAR in ...=
 therefore matches the literal, unexpanded string =\"$VAR\"= against each
-pattern, which essentially never matches anything but a literal =$VAR=
-pattern or the =*=default arm. Verified:
+pattern. (Fixed: the subject is now expanded before matching.)
 
 #+begin_example
 $ cat > /tmp/case.sh <<'EOF'
@@ -1209,10 +1208,10 @@ it will bite:
    line. Splitting statements across separate lines/=execute_line()=
    calls avoids this.
 
-4. **=case $VAR in ...= never matches** because the case subject is
-   never variable-expanded before pattern matching — see
-   *case, with glob patterns and =|= alternation*. This
-   affects the single most common use of =case=.
+4. *(Fixed.)* =case $VAR in ...= now matches. The subject was
+   compared unexpanded, so it never matched any arm, including =*)=. It
+   is expanded and unquoted before matching. A quoted *pattern* is still
+   compared with its quotes.
 
 5. **Nesting an =if= inside a single-line =for=/=while= body breaks the
    whole loop body**, not just the nested =if= — see *break / continue*
@@ -1258,17 +1257,11 @@ it will bite:
     result; use =[^...]= instead (fnmatch's negation form, which works
     correctly).
 
-17. **=FOO=bar cmd=** (documented in CLAUDE.md as a known issue) is
-    confirmed still present: it is misread as a plain assignment whose
-    value is the rest of the line, so =cmd= never runs — this is the
-    same root cause as item 1 above (assignment detection swallowing
-    the rest of the line), just the space-separated variant rather than
-    the =;=-separated one:
-    #+begin_example
-    $ bacon --norc -c 'FOO=bar echo hi; echo $FOO'
-    (no output at all)
-    #+end_example
-
+17. *(Fixed.)* =FOO=bar cmd= and any leading =NAME=value= used to
+    swallow the rest of the line: the value ran to end-of-input, so the
+    command never ran and =$FOO= held the whole tail. The value now ends
+    at an unquoted separator; a prefix assignment runs its command and is
+    restored afterwards, as in bash.
 18. **=declare -r= (readonly-via-declare) does not enforce
     immutability** in this build — a subsequent plain assignment to the
     same name silently succeeds:

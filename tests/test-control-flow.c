@@ -1018,6 +1018,198 @@ test_unknown_command_continues_without_errexit(void)
 	g_object_unref(shell);
 }
 
+
+/* ==== Parser fixes: assignments, case subjects, for lists ==== */
+
+/*
+ * strip_shell_value() used to consume to the end of the line, so
+ * `FOO=bar; echo hi` parsed as one assignment whose value was
+ * "bar; echo hi" -- the echo never ran and $FOO held the whole tail.
+ */
+static void
+test_assignment_then_command(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell,
+		"BACON_ASSIGN_A=bar; export BACON_ASSIGN_RAN=yes");
+
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_ASSIGN_A"),
+	                ==, "bar");
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_ASSIGN_RAN"),
+	                ==, "yes");
+
+	g_object_unref(shell);
+}
+
+/* A later command must see a variable assigned earlier on the line. */
+static void
+test_assignment_visible_to_following_command(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell,
+		"BACON_ASSIGN_B=hello; export BACON_ASSIGN_SEEN=$BACON_ASSIGN_B");
+
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_ASSIGN_SEEN"),
+	                ==, "hello");
+
+	g_object_unref(shell);
+}
+
+/* `FOO=bar cmd` runs cmd, and FOO does not outlive it. */
+static void
+test_assignment_prefix_runs_command_and_restores(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell,
+		"BACON_PREFIX_V=temp export BACON_PREFIX_RAN=yes");
+
+	/* The command ran ... */
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_PREFIX_RAN"),
+	                ==, "yes");
+	/* ... and the prefix did not persist. */
+	g_assert_null(bacon_environment_get(env, "BACON_PREFIX_V"));
+
+	g_object_unref(shell);
+}
+
+/*
+ * Compound commands are detected before variable expansion, so the case
+ * subject arrived unexpanded: `case $V in` compared the literal "$V"
+ * and matched nothing, not even *).
+ */
+static void
+test_case_matches_variable_subject(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell, "BACON_CASE_V=hello");
+	bacon_shell_execute_line(shell,
+		"case $BACON_CASE_V in hello) export BACON_CASE_R=matched ;; "
+		"*) export BACON_CASE_R=fell ;; esac");
+
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_CASE_R"),
+	                ==, "matched");
+
+	g_object_unref(shell);
+}
+
+static void
+test_case_variable_subject_falls_through(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell, "BACON_CASE_W=zzz");
+	bacon_shell_execute_line(shell,
+		"case $BACON_CASE_W in hello) export BACON_CASE_S=matched ;; "
+		"*) export BACON_CASE_S=fell ;; esac");
+
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_CASE_S"), ==, "fell");
+
+	g_object_unref(shell);
+}
+
+/* A quoted subject must compare its value, not the quotes. */
+static void
+test_case_quoted_variable_subject(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell, "BACON_CASE_Q=abc");
+	bacon_shell_execute_line(shell,
+		"case \"$BACON_CASE_Q\" in a*) export BACON_CASE_T=glob ;; "
+		"*) export BACON_CASE_T=no ;; esac");
+
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_CASE_T"), ==, "glob");
+
+	g_object_unref(shell);
+}
+
+/*
+ * The for list was split raw, so `for f in $(cmd)` iterated the
+ * fragments of the unexpanded text.
+ */
+static void
+test_for_list_expands_command_substitution(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell,
+		"for w in $(echo alpha beta); do export BACON_FOR_CS=$w; done");
+
+	/* Last iteration wins; "beta" proves both words were real. */
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_FOR_CS"), ==, "beta");
+
+	g_object_unref(shell);
+}
+
+static void
+test_for_list_expands_variable(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell, "BACON_FOR_L=\"x y\"");
+	bacon_shell_execute_line(shell,
+		"for w in $BACON_FOR_L; do export BACON_FOR_V=$w; done");
+
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_FOR_V"), ==, "y");
+
+	g_object_unref(shell);
+}
+
+/* An unmatched glob stays literal, as POSIX requires. */
+static void
+test_for_list_glob_no_match_is_literal(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell,
+		"for w in *.bacon-no-such-suffix; do export BACON_FOR_G=$w; done");
+
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_FOR_G"),
+	                ==, "*.bacon-no-such-suffix");
+
+	g_object_unref(shell);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1126,6 +1318,26 @@ main(int argc, char **argv)
 	                test_errexit_still_catches_false);
 	g_test_add_func("/control/notfound/continues-without-errexit",
 	                test_unknown_command_continues_without_errexit);
+
+	/* Parser fixes: assignments, case subjects, for lists */
+	g_test_add_func("/control/assign/then-command",
+	                test_assignment_then_command);
+	g_test_add_func("/control/assign/visible-to-following-command",
+	                test_assignment_visible_to_following_command);
+	g_test_add_func("/control/assign/prefix-runs-and-restores",
+	                test_assignment_prefix_runs_command_and_restores);
+	g_test_add_func("/control/case/variable-subject-matches",
+	                test_case_matches_variable_subject);
+	g_test_add_func("/control/case/variable-subject-falls-through",
+	                test_case_variable_subject_falls_through);
+	g_test_add_func("/control/case/quoted-variable-subject",
+	                test_case_quoted_variable_subject);
+	g_test_add_func("/control/for/list-expands-command-substitution",
+	                test_for_list_expands_command_substitution);
+	g_test_add_func("/control/for/list-expands-variable",
+	                test_for_list_expands_variable);
+	g_test_add_func("/control/for/glob-no-match-is-literal",
+	                test_for_list_glob_no_match_is_literal);
 
 	return g_test_run();
 }

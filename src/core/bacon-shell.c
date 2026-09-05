@@ -958,6 +958,15 @@ strip_shell_value(const gchar **pp, const gchar *end)
             p++;
             g_string_append_c(val, *p);
             p++;
+        } else if (*p == ';' || *p == '\n' || *p == '&' || *p == '|' ||
+                   *p == ' ' || *p == '\t') {
+            /*
+             * An unquoted separator ends the value.  This used to run to
+             * the end of the whole line, so `FOO=bar; echo hi` parsed as
+             * one assignment whose value was "bar; echo hi" -- the echo
+             * never ran, and `PATH=... make` was a silent no-op.
+             */
+            break;
         } else {
             g_string_append_c(val, *p);
             p++;
@@ -1036,8 +1045,104 @@ parse_array_literal(const gchar *p, const gchar *end)
     return elems;
 }
 
+/*
+ * assignment_remainder:
+ *
+ * Given a line that begins with one or more `NAME=value` words, return a
+ * pointer to whatever follows them (skipping one `;` or newline
+ * separator), or %NULL if the line does not begin with an assignment.
+ *
+ * This runs on the *pre-expansion* text so that the trailing command is
+ * re-executed unexpanded and gets to see the variable that was just
+ * assigned: `FOO=bar; echo $FOO` must print bar, and it cannot if the
+ * whole line was expanded before FOO existed.
+ */
+static const gchar *
+assignment_remainder(const gchar *text)
+{
+    const gchar *p;
+    gboolean     any;
+
+    p = text;
+    any = FALSE;
+
+    for (;;) {
+        const gchar *word_start;
+        const gchar *id_start;
+
+        while (*p == ' ' || *p == '\t')
+            p++;
+
+        word_start = p;
+
+        if (!g_ascii_isalpha(*p) && *p != '_')
+            break;
+
+        id_start = p;
+        while (g_ascii_isalnum(*p) || *p == '_')
+            p++;
+
+        /*
+         * Not an assignment after all -- this is the command word.  Put
+         * the cursor back to the start of it, or the caller would be
+         * handed `hi` instead of `echo hi`.
+         */
+        if (p == id_start || *p != '=') {
+            p = word_start;
+            break;
+        }
+
+        p++; /* skip = */
+
+        /* Walk the value, honouring quotes, up to a separator. */
+        while (*p != '\0') {
+            if (*p == '\'') {
+                p++;
+                while (*p != '\0' && *p != '\'')
+                    p++;
+                if (*p != '\0')
+                    p++;
+            } else if (*p == '"') {
+                p++;
+                while (*p != '\0' && *p != '"') {
+                    if (*p == '\\' && *(p + 1) != '\0')
+                        p++;
+                    p++;
+                }
+                if (*p != '\0')
+                    p++;
+            } else if (*p == '\\' && *(p + 1) != '\0') {
+                p += 2;
+            } else if (*p == ' ' || *p == '\t' || *p == ';' ||
+                       *p == '\n' || *p == '&' || *p == '|') {
+                break;
+            } else {
+                p++;
+            }
+        }
+
+        any = TRUE;
+
+        while (*p == ' ' || *p == '\t')
+            p++;
+
+        if (*p == ';' || *p == '\n') {
+            p++;
+            while (*p == ' ' || *p == '\t' || *p == '\n')
+                p++;
+            break;
+        }
+    }
+
+    if (!any)
+        return NULL;
+
+    return p;
+}
+
 static gboolean
-try_variable_assignment(BaconShellPrivate *priv, const gchar *text)
+try_variable_assignment(BaconShellPrivate *priv, const gchar *text,
+                        const gchar **rest, GPtrArray *saved)
 {
     const gchar *p;
     const gchar *id_start;
@@ -1095,6 +1200,8 @@ try_variable_assignment(BaconShellPrivate *priv, const gchar *text)
                                                  idx, value);
         }
 
+        if (rest != NULL)
+            *rest = p;
         g_free(name);
         g_free(subscript);
         g_free(value);
@@ -1117,22 +1224,76 @@ try_variable_assignment(BaconShellPrivate *priv, const gchar *text)
         bacon_environment_set_array(priv->env, name, elems);
         g_ptr_array_unref(elems);
         g_free(name);
+        if (rest != NULL)
+            *rest = end;
         return TRUE;
     }
 
     /* Strip surrounding quotes from value if present */
     value = strip_shell_value(&p, end);
 
-    bacon_environment_set(priv->env, name, value);
+    /*
+     * Decide what follows the assignment before committing to it.
+     *
+     * `FOO=bar`            -- a plain assignment, nothing else on the line.
+     * `FOO=bar; cmd`       -- a plain assignment, then a separate command.
+     * `FOO=bar cmd args`   -- a *prefix*: FOO is set for cmd only, and
+     *                        must be restored afterwards.
+     *
+     * All three used to be swallowed whole, so none of the commands ran.
+     */
+    {
+        const gchar *after;
+        gboolean     is_prefix;
 
-    /* allexport (set -a): auto-export every variable assignment */
-    if (priv->flags & BACON_FLAG_ALLEXPORT)
-        bacon_environment_export(priv->env, name);
+        after = p;
+        while (*after == ' ' || *after == '\t')
+            after++;
 
-    g_free(name);
-    g_free(value);
+        if (*after == ';' || *after == '\n') {
+            after++;
+            while (*after == ' ' || *after == '\t' || *after == '\n')
+                after++;
+            is_prefix = FALSE;
+        } else {
+            is_prefix = (*after != '\0');
+        }
 
-    return TRUE;
+        /* Remember the old value so a prefix assignment can be undone. */
+        if (is_prefix && saved != NULL) {
+            const gchar *old_value;
+
+            old_value = bacon_environment_get(priv->env, name);
+            g_ptr_array_add(saved, g_strdup(name));
+            g_ptr_array_add(saved, old_value != NULL
+                            ? g_strdup(old_value) : NULL);
+        }
+
+        bacon_environment_set(priv->env, name, value);
+
+        /* allexport (set -a): auto-export every variable assignment */
+        if (priv->flags & BACON_FLAG_ALLEXPORT)
+            bacon_environment_export(priv->env, name);
+
+        g_free(name);
+        g_free(value);
+
+        if (rest != NULL)
+            *rest = after;
+
+        /*
+         * A prefix may carry several assignments: `A=1 B=2 cmd`.  Peel
+         * them off one at a time so each is saved for restoration.
+         */
+        if (is_prefix && rest != NULL) {
+            const gchar *more = after;
+
+            if (try_variable_assignment(priv, more, rest, saved))
+                return TRUE;
+        }
+
+        return TRUE;
+    }
 }
 
 /* ---- C expression REPL ---- */
@@ -3061,7 +3222,68 @@ try_for_command(BaconShell  *self,
         list_str = trimmed;
     }
 
-    words = g_strsplit_set(list_str, " \t\n", -1);
+    /*
+     * Expand the list before splitting it.
+     *
+     * Compound commands are detected before the expansion pipeline runs,
+     * so this text arrives raw: `for f in *.c` iterated the literal
+     * string "*.c", and `for x in $(cmd)` was split on whitespace into
+     * "$(cmd)" fragments -- "$(echo", "a", "b)" -- rather than being
+     * substituted first.  Expand variables, command substitution and
+     * arithmetic here, then split, then glob each resulting word the way
+     * an ordinary command line would be.
+     */
+    {
+        BaconShellPrivate *lpriv;
+        gchar *expanded_list;
+
+        lpriv = bacon_shell_get_instance_private(self);
+        expanded_list = bacon_parser_expand_variables(lpriv->parser,
+                                                       list_str, lpriv->env);
+        if (expanded_list != NULL) {
+            g_free(list_str);
+            list_str = expanded_list;
+        }
+    }
+
+    {
+        gchar **raw_words;
+        GPtrArray *globbed;
+        guint wi;
+
+        raw_words = g_strsplit_set(list_str, " \t\n", -1);
+        globbed = g_ptr_array_new();
+
+        for (wi = 0; raw_words[wi] != NULL; wi++) {
+            const gchar *rw;
+
+            rw = raw_words[wi];
+            if (rw[0] == '\0') {
+                continue;
+            }
+
+            /* Only unquoted words containing a metacharacter glob. */
+            if (rw[0] != '"' && rw[0] != '\'' &&
+                (strchr(rw, '*') != NULL || strchr(rw, '?') != NULL ||
+                 strchr(rw, '[') != NULL)) {
+                GPtrArray *matches;
+                guint mi;
+
+                matches = bacon_glob_expand(rw);
+                for (mi = 0; mi < matches->len; mi++)
+                    g_ptr_array_add(globbed,
+                        g_strdup(g_ptr_array_index(matches, mi)));
+                g_ptr_array_unref(matches);
+            } else {
+                g_ptr_array_add(globbed, g_strdup(rw));
+            }
+        }
+
+        g_strfreev(raw_words);
+        g_ptr_array_add(globbed, NULL);
+        words = (gchar **)g_ptr_array_free(globbed, FALSE);
+    }
+
     *exit_code = 0;
 
     for (i = 0; words[i] != NULL; i++) {
@@ -3215,6 +3437,46 @@ try_case_command(BaconShell  *self,
         return FALSE;
 
     word = extract_between(case_kw + 5, in_kw);
+
+    /*
+     * Expand the subject.
+     *
+     * Compound commands are detected *before* variable expansion (so a
+     * loop body keeps $i literal until each iteration), which means the
+     * word arrives here unexpanded: `case $V in ...` compared the
+     * literal string "$V" against every pattern and therefore matched
+     * nothing at all -- not even the *) default, since that is reached
+     * by falling through the earlier arms rather than by comparison.
+     */
+    {
+        BaconShellPrivate *wpriv;
+        gchar *expanded_word;
+
+        wpriv = bacon_shell_get_instance_private(self);
+        expanded_word = bacon_parser_expand_variables(wpriv->parser, word,
+                                                      wpriv->env);
+        if (expanded_word != NULL) {
+            g_free(word);
+            word = g_strstrip(expanded_word);
+        }
+
+        /* `case "$V" in a*)` must compare abc, not "abc". */
+        {
+            gsize wlen;
+
+            wlen = strlen(word);
+            if (wlen >= 2 &&
+                ((word[0] == '"' && word[wlen - 1] == '"') ||
+                 (word[0] == '\'' && word[wlen - 1] == '\''))) {
+                gchar *unquoted;
+
+                unquoted = g_strndup(word + 1, wlen - 2);
+                g_free(word);
+                word = unquoted;
+            }
+        }
+    }
+
     p = skip_semicolons(in_kw + 2);
 
     *exit_code = 0;
@@ -5119,6 +5381,7 @@ bacon_shell_execute_line(BaconShell   *self,
     BaconShellPrivate *priv;
     gchar *expanded;
     gchar *var_expanded;
+    gchar *pre_expansion;
     GPtrArray *pipelines;
     guint i;
     gint last_exit;
@@ -5310,7 +5573,11 @@ bacon_shell_execute_line(BaconShell   *self,
         }
     }
 
-    /* Variable expansion */
+    /* Variable expansion.  Keep the pre-expansion text: an assignment
+     * at the head of the line needs to hand the *unexpanded* remainder
+     * back to execute_line, or `FOO=bar; echo $FOO` would print the
+     * value $FOO had before the assignment ran. */
+    pre_expansion = g_strdup(expanded);
     var_expanded = bacon_parser_expand_variables(priv->parser,
                                                  expanded, priv->env);
     g_free(expanded);
@@ -5334,10 +5601,70 @@ bacon_shell_execute_line(BaconShell   *self,
     }
 
     /* Check for simple variable assignment (FOO=bar) */
-    if (try_variable_assignment(priv, var_expanded)) {
-        g_free(var_expanded);
-        return 0;
+    {
+        const gchar *assign_rest;
+        GPtrArray   *saved;
+
+        assign_rest = NULL;
+        saved = g_ptr_array_new_with_free_func(g_free);
+
+        if (try_variable_assignment(priv, var_expanded, &assign_rest,
+                                    saved)) {
+            gint rc;
+
+            rc = 0;
+
+            /*
+             * Anything after the assignment is a command to run: either
+             * a separate one (`FOO=bar; cmd`) or the command the prefix
+             * applies to (`FOO=bar cmd`).  Previously the whole line was
+             * consumed as the value and nothing ran at all.
+             */
+            {
+                const gchar *raw_rest;
+
+                /* Prefer the unexpanded remainder so it expands at its
+                 * own execution time and sees the new value. */
+                raw_rest = assignment_remainder(pre_expansion);
+                if (raw_rest == NULL)
+                    raw_rest = assign_rest;
+
+                if (raw_rest != NULL && *raw_rest != '\0')
+                    rc = bacon_shell_execute_line(self, raw_rest);
+            }
+
+            /*
+             * Undo a prefix assignment.  `saved` holds name/old-value
+             * pairs; a NULL old value means the variable did not exist.
+             */
+            {
+                guint si;
+
+                for (si = 0; si + 1 < saved->len; si += 2) {
+                    const gchar *sname;
+                    const gchar *sval;
+
+                    sname = g_ptr_array_index(saved, si);
+                    sval = g_ptr_array_index(saved, si + 1);
+
+                    if (sval != NULL)
+                        bacon_environment_set(priv->env, sname, sval);
+                    else
+                        bacon_environment_unset(priv->env, sname);
+                }
+            }
+
+            g_ptr_array_unref(saved);
+            g_free(var_expanded);
+            g_free(pre_expansion);
+            priv->last_exit_code = rc;
+            return rc;
+        }
+
+        g_ptr_array_unref(saved);
     }
+    g_free(pre_expansion);
+    pre_expansion = NULL;
 
     /* Check for C promotion operator: <- EXPR or VAR <- EXPR */
     {

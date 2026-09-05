@@ -90,8 +90,8 @@ Include, in order of usefulness:
 
 | Symptom                                                              | Cause                                                       | Fix / workaround                                                    |
 |------------------------------------------------------------------------+----------------------------------------------------------------+--------------------------------------------------------------------------|
-| =PATH=/foo make= or =DEBUG=1 ./run.sh= silently does nothing, exit 0  | Prefix variable assignment (=VAR=val cmd=) as the *first* statement of a =-c= string swallows the rest of the input as the assignment's literal value | Put the assignment on its own line/statement *after* a no-op leading statement (e.g. =true; VAR=val cmd=), or use =export VAR=val= followed by a *separate* =bacon -c= invocation, or run it from a script file instead of =-c= (see below) |
-| A =for=/=while=/=case= block works alone but fails as ="command not found: for"= when another statement precedes it on the same =-c= line | Not the for-loop itself — a leading assignment or command-shaped first statement can suppress compound-command detection for everything after it on that line; see full writeup below | Put the loop as (or move it to) its own statement/line, or as the very first statement of the =-c= string |
+| =PATH=/foo make= or =DEBUG=1 ./run.sh= silently does nothing, exit 0 | *Fixed.* The assignment's value ran to the end of the line, absorbing the command. Prefix assignments now run the command and are restored afterwards | Update to a build containing the assignment fix |
+| A =for=/=while=/=case= block works alone but fails as "command not found: for" when another statement precedes it | *Fixed.* A leading assignment swallowed the rest of the line, so the loop was never seen as a compound command | Update to a build containing the assignment fix |
 | Interactive =Y/n/a= prompt appears during a non-interactive =-c= or scripted run, for a mistyped command | The =typo_correction= module calls =readline()= unconditionally on any "command not found", with no interactive/tty check | Don't have =typo_correction.so= in the loaded module path for scripted/CI use (point =-M= elsewhere, or remove/rename the =.so= in the module directory being loaded) |
 | =make -j= fails with =file format not recognized= or undefined =bacon_c_detect_*=, but a plain re-run of =make -j= succeeds | =$(LSP_BIN)='s link rule in =rules.mk= lists only =$(OUTDIR)/$(LIB_STATIC)= as a prerequisite, but actually links against the *shared* library via =-l$(LIB_NAME)=; under =-j= the LSP link can start before =$(OUTDIR)/$(LIB_SHARED_FULL)= (built by the sibling =lib= target) has finished writing | Run =make= without =-j= for this project, or build =make lib= first and only then =make -j <other targets>=; the real fix is adding =$(OUTDIR)/$(LIB_SHARED_FULL)= as a prerequisite of =$(LSP_BIN)= in =rules.mk= (line 94) |
 | =${VAR: -N}=-style bash negative-substring syntax doesn't work        | bacon only implements =${VAR:-default}= (the *default-value* operator); a leading space before a negative number, bash's substring-from-the-end idiom, isn't a supported form | Use =${VAR: -N}='s effect explicitly, e.g. via =${VAR:offset:length}= with a computed non-negative offset, or a separate =${#VAR}=-based calculation |
@@ -162,36 +162,10 @@ hi
 
 Further isolation, all reproduced directly:
 
-- =bacon --norc -c 'FOO=bar; echo done'= → no output (bare assignment,
-  no trailing command, still swallows the rest).
-- =bacon --norc -c 'X=hello; echo "${X:-N}"'= → no output (any leading
-  assignment triggers it, not just the =VAR=val cmd= prefix form).
-- =bacon --norc -c 'X=5\necho "[$X]"'= (newline instead of =;=) → *also*
-  no output — the bug is not specific to the =;= separator; it swallows
-  to end-of-string regardless of what separator character appears in the
-  middle.
-- =bacon --norc -c 'true; FOO=bar echo hi; echo done'= → prints =done=
-  correctly. Confirms the bug requires the assignment-shaped text to be
-  the *very first* thing in the string handed to
-  =bacon_shell_execute_line=.
-- A script *file* (not =-c=) is unaffected: =FOO=bar\necho "[$FOO]"= in a
-  =.strip= file correctly prints =[bar]=. Script-file execution reads and
-  dispatches each line separately before this function ever sees a
-  multi-statement string, so the bug's precondition (a single call
-  carrying multiple statements) doesn't arise.
-- =set -x= changes the observed behavior: =bacon --norc -c 'set -x;
-  FOO=bar echo hi; echo "[$FOO]"'= prints =+ FOO=bar echo hi=, =+ echo
-  []=, =[]= — because by the time =set -x= has already run as the first
-  statement, the remaining text is no longer the *first* thing in the
-  original input, so it goes through the same per-statement path as the
-  =true;=-prefixed case above and behaves "correctly" (if you call
-  clobbering =FOO=bar= as an unrecognized-command argv "correct" — it
-  isn't set as an environment variable there either, since that segment
-  no longer matches the leading-assignment special case; it becomes plain
-  argv =\"FOO=bar\" \"echo\" \"hi\"=, which fails to find a command named
-  literally =FOO=bar= and (silently, per the AST/exec split) does not
-  print anything for that stage — but critically, the *next* statement
-  does still execute).
+*All of the above is fixed.* The assignment value now ends at an
+unquoted separator, the remainder is executed, and a =NAME=value cmd=
+prefix is scoped to that command and restored afterwards. Regression
+tests live in =tests/test-control-flow.c= under =/control/assign/=.
 
 *Workarounds*: never make an assignment (bare or =VAR=val cmd=-prefixed)
 the first statement of a =-c= string that also needs to run later

@@ -488,6 +488,65 @@ command is the only stage:
 $ ./build/release/bacon --norc -c 'from-json < data.json'
 #+end_src
 
+*** Fixed: assignments, case subjects and for lists
+
+Three parser defects, all now fixed, all with regression tests in
+=tests/test-control-flow.c=.
+
+*A leading assignment swallowed the rest of the line.*
+~strip_shell_value()~ consumed to the end of the input, so
+=FOO=bar; echo hi= parsed as a single assignment whose value was
+="bar; echo hi"=: the echo never ran, and =PATH=... make= or
+=DEBUG=1 ./run.sh= were silent no-ops that exited 0. The value now ends
+at an unquoted separator, and whatever follows is executed:
+
+#+begin_src sh
+$ bacon --norc -c 'FOO=bar; echo "[$FOO]"'
+[bar]
+$ bacon --norc -c 'FOO=bar echo hi; echo "after=[$FOO]"'
+hi
+after=[]
+#+end_src
+
+The prefix form =FOO=bar cmd= now behaves like bash: the variable is set
+for that command and restored afterwards, and =A=1 B=2 cmd= works too.
+The remainder is re-executed from the *unexpanded* text, so
+=FOO=bar; echo $FOO= prints =bar= rather than whatever =$FOO= held before
+the line began.
+
+*=case $var in= never matched.* Compound commands are detected before
+variable expansion, so the subject arrived literal: =case $V in= compared
+the string ="$V"= against every pattern and matched nothing --- not even
+=*)=, which is reached by falling through the earlier arms rather than by
+comparison. The subject is now expanded (and unquoted) before matching:
+
+#+begin_src sh
+$ bacon --norc -c 'V=hello; case $V in hello) echo MATCH ;; *) echo FELL ;; esac'
+MATCH
+$ bacon --norc -c 'V=abc; case "$V" in a*) echo GLOB ;; *) echo NO ;; esac'
+GLOB
+#+end_src
+
+A quoted *pattern* (=case x in "a b")=) is still compared with its
+quotes, which is a separate and much rarer gap.
+
+*=for= did not expand its list.* The text after =in= was split on
+whitespace with no expansion, so =for f in *.c= iterated the literal
+=*.c= and =for x in $(cmd)= iterated the fragments ="$(echo"=, ="a"=,
+="b)"=. The list is now expanded first, then split, then each unquoted
+word is globbed:
+
+#+begin_src sh
+$ bacon --norc -c 'for f in *.mk; do echo "got $f"; done'
+got config.mk
+got rules.mk
+$ bacon --norc -c 'for f in $(echo a b); do echo "got $f"; done'
+got a
+got b
+#+end_src
+
+An unmatched glob stays literal, as POSIX requires and bash does.
+
 *** Bug: `set -euo pipefail` (the bash idiom) does not parse
 
 See [[*Writing a .strip script]] below — this one directly affects how you
@@ -534,32 +593,16 @@ driving ~bacon_shell_execute_lines()~ directly.
 Two related limitations remain, and are why that example is written the
 way it is:
 
-- A bare =NAME=value= assignment as the first statement of a loop body
-  still mis-parses, so =i=$(( i + 1 ))= inside a =while= will not
-  advance the counter --- an easy accidental infinite loop. Use a
-  command (=export=, =rm=, ...) or restructure.
-- =for VAR in GLOB= and =for VAR in $(cmd)= still do not expand their
-  list: =for f in *.JPG= sees the literal =*.JPG=. Glob and command
-  substitution work fine as plain words (=echo *.JPG=), just not in a
-  =for='s =in= list. Recipes below that iterate matched files use a
-  small C block with =GDir= instead.
+Both of the limitations that used to be listed here are fixed: a bare
+=NAME=value= assignment no longer swallows the rest of the line, and
+=for VAR in GLOB= / =for VAR in $(cmd)= now expand their list. See
+[[*Fixed: assignments, case subjects and for lists][Fixed: assignments, case subjects and for lists]].
 
-*** Limitation: `case $var in ...` never matches
+*** Fixed: `case $var in ...` now matches
 
-#+begin_src sh
-$ ./build/release/bacon --norc -c \
-    'x=hello; case $x in hello) echo matched;; *) echo default;; esac'
-(no output at all, exit 0)
-$ ./build/release/bacon --norc -c \
-    'case hello in hello) echo matched;; *) echo default;; esac'
-matched
-#+end_src
-
-=case= against a literal word works; =case= against a variable (quoted
-or not) silently matches nothing and prints nothing. Combined with the
-multi-line bug above, shell =case= is not currently usable for anything
-data-driven. Recipes below use =[[ =~ ]]=/=if=/=elif= one-liners or C
-=switch= instead.
+The case subject arrived unexpanded, so it compared the literal ="$V"=
+and matched nothing --- not even =*)=. Both the plain and quoted forms
+work now; see [[*Fixed: assignments, case subjects and for lists][Fixed: assignments, case subjects and for lists]].
 
 *** Limitation: `set -u` (nounset) and standalone `trap` interact badly with `set -e`
 
