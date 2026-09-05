@@ -6,7 +6,7 @@
 --------------
 
 ** Overview
-bacon is a login shell written in C with GLib/GObject. Commands can be C functions (compiled and cached instantly via [[https://gitlab.com/zachpodbielniak/crispy][crispy]]), external binaries, or inline bash --- all interchangeable, all pipeable. Think of it as what IPython is to Python programmers, but for C.
+bacon is a login shell written in C with GLib/GObject. Commands can be C functions (compiled and cached instantly via crispy), external binaries, or inline bash --- all interchangeable, all pipeable. Think of it as what IPython is to Python programmers, but for C.
 
 Write a shell function in C, run it immediately, pipe it into =grep=, chain it with a bash one-liner --- bacon doesn't care. Everything is a pipeline stage.
 
@@ -29,9 +29,33 @@ Write a shell function in C, run it immediately, pipe it into =grep=, chain it w
 - *Login shell ready* --- can be set as =/etc/shells= login shell
 - *=$BACON_ARGS=* --- extra launch flags via environment, for =$SHELL= invocations
 
+** Documentation
+Full documentation lives in [[file:docs/index.org][=docs/=]]:
+
+| Document                                          | Covers                                                        |
+|---------------------------------------------------+---------------------------------------------------------------|
+| [[file:docs/getting-started.org][Getting Started]]      | Installing, building, first run, login shell setup            |
+| [[file:docs/shell-language.org][Shell Language]]       | Expansions, quoting, control flow, redirection                |
+| [[file:docs/builtins.org][Builtins]]             | Every builtin command, its flags, and its real behavior       |
+| [[file:docs/c-scripting.org][C Scripting]]          | Writing shell functions in C                                  |
+| [[file:docs/modules.org][Modules]]              | Using the 22 bundled first-party modules                      |
+| [[file:docs/module-development.org][Module Development]]   | Writing your own =BaconModule= plugin                         |
+| [[file:docs/architecture.org][Architecture]]         | Internals: type hierarchy, execution pipeline, hook dispatch  |
+| [[file:docs/embedding.org][Embedding]]            | Using =libbacon-1.0= from another program                     |
+| [[file:docs/lsp.org][Language Server]]      | =bacon-language-server= and editor setup                      |
+| [[file:docs/cookbook.org][Cookbook]]             | Recipes and a tour of =data/examples/=                        |
+| [[file:docs/maintenance.org][Maintenance]]          | Build system, test suite, contributing                        |
+| [[file:docs/troubleshooting.org][Troubleshooting]]      | Diagnostics, known bugs, and workarounds                      |
+
+The documentation is written against the code as it actually behaves, and
+records where behaviour diverges from this README or from bash. If a
+feature described below does not work for you, check
+[[file:docs/troubleshooting.org][Troubleshooting]] --- several documented features are
+currently incomplete, and the known gaps are catalogued there.
+
 ** Quick Start
 #+begin_src sh
-git clone --recurse-submodules git@gitlab.com:zachpodbielniak/bacon.git
+git clone --recurse-submodules git@git-ssh.podbielniak.com:zachpodbielniak/bacon.git
 cd bacon
 make
 ./build/release/bacon
@@ -148,7 +172,7 @@ export BACON_ARGS="--login --norc"
 The contents of =$BACON_ARGS= are parsed with shell quoting rules and *appended to* any CLI args already present. Both sets are processed identically.
 
 ** Writing C Shell Functions
-Create a file at =~/.config/bacon/functions/greet.c=:
+Create a file at =~/.bacon/functions/greet.c=:
 
 #+begin_src C
 #!/usr/bin/env crispy
@@ -171,7 +195,18 @@ bacon> greet Zach
 Hello, Zach!
 #+end_example
 
-Functions are compiled on first use and cached by content hash --- subsequent calls are instant.
+*Status:* this workflow is not currently wired up end to end. Invoking a
+function file by bare name (=greet Zach=) returns =command not found=:
+=bacon_shell_lookup_command()= locates the file and then hits a
+=/* TODO: return a BaconCrispyCommand for the function file */= stub
+(=src/core/bacon-shell.c:667-685=). =bacon --generate-c greet= does resolve
+and print the generated source, so the resolver itself works.
+
+Content-hash caching is real for *inline* C evaluated in the shell --- SHA256
+into =~/.cache/bacon/c-eval/= --- but is not implemented for function files,
+which recompile via =gcc= on every execution. See
+[[file:docs/c-scripting.org][C Scripting]] for the measured cold/warm numbers and the
+current state of both paths.
 
 ** Shell Language Features
 *** Variable Expansion
@@ -335,7 +370,9 @@ HELLO, ZACH!
 #+end_example
 
 ** Module System
-bacon has a GInterface-based plugin architecture with 13 hook interfaces and 20+ hook points. Modules are shared libraries (=.so=) loaded at startup from =~/.local/share/bacon/modules/= and the system module path.
+bacon has a GInterface-based plugin architecture with 13 hook GInterfaces. Modules are shared libraries (=.so=) loaded at startup from the build tree (development), the installed module directory (=$(PREFIX)/lib*/bacon/modules=), and any path passed with =-M=.
+
+*Note:* of the 13 interfaces, only 7 are currently dispatched by the core --- =BaconStartupShutdown=, =BaconPromptProvider=, =BaconCompletionProvider=, =BaconCommandInterceptor=, =BaconErrorHandler=, =BaconSignalHandler= and =BaconExecutable=. See [[file:docs/module-development.org][Module Development]] for the current status of each hook before relying on one.
 
 *** Hook Interfaces
 - *BaconStartupShutdown* --- shell lifecycle (init, teardown)
@@ -450,7 +487,7 @@ bacon/
 │   ├── module/                 # Module base class and manager
 │   └── boxed/                  # GBoxed types (tokens, completions, redirections, ...)
 ├── modules/                    # First-party plugin modules
-├── tests/                      # GLib GTest suite (652 tests across 28 suites)
+├── tests/                      # GLib GTest suite (665 tests across 29 suites)
 ├── deps/                       # Bundled submodules (crispy, yaml-glib)
 ├── data/                       # Desktop files, shell registration
 ├── config.mk                   # Build configuration
@@ -484,7 +521,7 @@ Input passes through these stages in order before reaching the parser:
 Signals and properties are used throughout for loose coupling --- modules observe shell events without the core knowing about any specific module.
 
 ** Related Projects
-- *[[https://gitlab.com/zachpodbielniak/crispy][crispy]]* --- GLib-native C scripting tool (the compilation engine behind bacon's C functions)
+- *crispy* (=git@git-ssh.podbielniak.com:zachpodbielniak/crispy.git=, bundled as =deps/crispy=) --- GLib-native C scripting tool
 - *[[https://gitlab.com/zachpodbielniak/gst][gst]]* --- GObject Simple Terminal (shares the module architecture pattern)
 
 ** License

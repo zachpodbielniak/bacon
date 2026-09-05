@@ -1,0 +1,440 @@
+#+title: Getting Started with bacon
+#+subtitle: Installation, building, and your first session
+#+options: toc:2 num:nil ^:nil
+
+* What bacon Is (and Isn't)
+
+bacon is a GLib/GObject-native shell: a =BaconShell= owns a readline REPL, a
+job manager, an environment, a module manager, and a parser, and every
+builtin (=cd=, =export=, =test=, ...) is a =BaconCommand= GObject. Its
+distinguishing feature is that shell "functions" can be C source files,
+compiled on first use via the bundled =crispy= engine and cached by content
+hash, so a C function runs and pipes exactly like an external binary or a
+bash one-liner.
+
+This is version =0.1.0= (confirmed with =bacon --version=). Some things
+worth knowing before you adopt it:
+
+- The core interactive/scripting language (expansions, control flow,
+  quoting, redirection, job control, 40+ builtins) is exercised by an
+  automated GTest suite: 665 test cases across 29 suites, run with
+  =make test=. (=CLAUDE.md= and =README.org= both still say "652 tests
+  across 28 suites"; that figure is stale.)
+- A few flags are wired into option parsing but not yet consulted anywhere
+  in the shell's execution path. =--posix= is the clearest example: it sets
+  an internal =BACON_FLAG_POSIX= bit (=src/bacon-types.h=) that is never
+  read back by =src/core/bacon-shell.c= at the time of writing, so passing
+  =--posix= currently changes nothing observable.
+- bacon happily imports your bash aliases (=alias -p= from an interactive
+  login bash) if you opt in via config, and falls back to bash for
+  anything it doesn't understand itself (the =bash()= helper and =!=
+  prefix, documented in [[file:shell-language.org][Shell Language]]) -- it is not trying to be a
+  from-scratch POSIX implementation.
+- It is designed to be usable as a login shell (=/etc/shells= entry, RC
+  file conventions below) but installing it that way replaces your normal
+  login environment, so read the [[*Setting bacon as a Login Shell][login shell section]] before you do it on
+  a machine you rely on.
+
+* Prerequisites
+
+bacon needs a C toolchain and five system libraries. The actual dependency
+list comes straight from =config.mk= (=DEPS_REQUIRED=, checked via
+=pkg-config=) and the =install-deps= make target -- not copied from
+elsewhere:
+
+- GLib / GObject / GIO (including =gio-unix-2.0=) / GModule
+- readline (=config.mk= probes for =readline= first and falls back to
+  =editline= if =readline= isn't found via pkg-config)
+- json-glib (=json-glib-1.0=)
+- libyaml (=yaml-0.1=)
+- A C compiler (=gcc= by default) and =make=
+
+Two more dependencies are bundled as git submodules and built from source
+as part of the normal build (see [[*Cloning][Cloning]] below): =crispy= (the C
+compilation engine, hosted on a private Forgejo instance -- see the
+submodule table below) and [[https://gitlab.com/copyleft-games/yaml-glib][yaml-glib]] (YAML parsing for config files).
+
+** Per-distro package lists
+
+These are the exact package lists =make install-deps= uses (from
+=config.mk=), reproduced here so you can install them without =sudo=
+access to run the target, or on a distro it doesn't detect:
+
+*** Fedora / RHEL / CentOS (=dnf=)
+#+begin_src sh
+sudo dnf install -y gcc make pkgconf-pkg-config \
+    glib2-devel readline-devel json-glib-devel libyaml-devel
+#+end_src
+
+*** Ubuntu / Debian (=apt-get=)
+#+begin_src sh
+sudo apt-get install -y gcc make pkg-config \
+    libglib2.0-dev libreadline-dev libjson-glib-dev libyaml-dev
+#+end_src
+
+*** Arch Linux (=pacman=)
+#+begin_src sh
+sudo pacman -S --needed gcc make pkgconf glib2 readline
+#+end_src
+
+#+begin_quote
+The Arch list in =config.mk= (=ARCH_DEPS_REQUIRED := glib2 readline=) does
+not include Arch package names for json-glib or libyaml, unlike the
+Fedora and Ubuntu lists. This looks like a gap in =config.mk= rather than
+an intentional omission -- json-glib and libyaml are still required
+dependencies on Arch. If =make check-deps= reports them missing, install
+your distro's =json-glib= and =libyaml= packages manually.
+#+end_quote
+
+If you'd rather let the build system detect your distro (Fedora/dnf,
+Ubuntu-Debian/apt, or Arch/pacman are auto-detected; anything else prints
+the raw pkg-config module list and exits 1):
+
+#+begin_src sh
+make install-deps
+#+end_src
+
+Add =BUILD_GIR=1= to also pull in the GObject-Introspection dev packages
+(=gobject-introspection-devel= / =gobject-introspection libgirepository1.0-dev=
+/ =gobject-introspection=, per distro).
+
+You can check what's actually resolvable via pkg-config at any time with:
+
+#+begin_src sh
+make check-deps
+#+end_src
+
+* Cloning
+
+The two bundled dependencies are git submodules. Their real URLs, from
+this repository's =.gitmodules=:
+
+| Submodule         | Path              | URL                                                          |
+|--------------------+--------------------+---------------------------------------------------------------|
+| crispy             | =deps/crispy=      | =git@git-ssh.podbielniak.com:zachpodbielniak/crispy.git=      |
+| yaml-glib          | =deps/yaml-glib=   | =git@gitlab.com:copyleft-games/yaml-glib=                     |
+
+Clone bacon itself with =--recurse-submodules= so both are pulled
+automatically:
+
+#+begin_src sh
+git clone --recurse-submodules git@git-ssh.podbielniak.com:zachpodbielniak/bacon
+cd bacon
+#+end_src
+
+If you already cloned without =--recurse-submodules=:
+
+#+begin_src sh
+git submodule update --init --recursive
+#+end_src
+
+#+begin_quote
+Both submodule URLs use SSH remotes, so cloning requires SSH access
+configured for those hosts (an added-key Forgejo account for
+=git-ssh.podbielniak.com=, a GitLab account for =gitlab.com=). There is no
+documented HTTPS fallback in =.gitmodules= as of this writing.
+#+end_quote
+
+* Building
+
+** Basic build
+#+begin_src sh
+make            # release build: build/release/bacon
+make DEBUG=1    # debug build (-g -O0): build/debug/bacon
+#+end_src
+
+=make= (the default goal, =all=) builds =src/bacon-version.h= and
+=deps/crispy/src/crispy-version.h=, then the library, the =bacon= binary,
+the LSP server (=lsp=), and -- because =BUILD_MODULES= defaults to 1 --
+the first-party modules, in that order.
+
+** Selected variables (from =config.mk=)
+
+| Variable         | Default                              | Effect                                             |
+|-------------------+----------------------------------------+-----------------------------------------------------|
+| =DEBUG=          | =0=                                     | =1= builds with =-g -O0 -DDEBUG= into =build/debug= |
+| =ASAN=           | =0=                                     | =1= adds AddressSanitizer (pair with =DEBUG=1=)     |
+| =UBSAN=          | =0=                                     | =1= adds UndefinedBehaviorSanitizer                  |
+| =BUILD_GIR=      | =0=                                     | =1= also builds GObject-Introspection data (=make gir=) |
+| =BUILD_TESTS=    | =1=                                     | =0= skips building the test binaries                |
+| =BUILD_MODULES=  | =1=                                     | =0= skips building =modules/*=                      |
+| =PREFIX=         | =/usr/local=                            | Install prefix                                      |
+| =BINDIR=         | =$(PREFIX)/bin=                         | Where the =bacon= binary installs                    |
+| =LIBDIR=         | =$(PREFIX)/lib64= or =$(PREFIX)/lib=    | Auto-detected: =lib64= if =/usr/lib64= exists         |
+| =INCLUDEDIR=     | =$(PREFIX)/include=                     | Installed headers                                    |
+| =DATADIR=        | =$(PREFIX)/share=                       | Compiled in as =BACON_DATADIR=                       |
+| =MODULEDIR=      | =$(LIBDIR)/bacon/modules=               | Compiled in as =BACON_MODULEDIR=, where modules install/load from |
+| =SYSCONFDIR=     | =/etc=                                  | Compiled in as =BACON_SYSCONFDIR=                    |
+| =DESTDIR=        | (unset)                                 | Staged-install prefix, honored by every =install-*= rule in =rules.mk= |
+
+All of these can be overridden on the command line, e.g. =make
+PREFIX=/usr DEBUG=1=. =make show-config= prints the fully resolved values
+(including the detected =READLINE_PKG= and complete =CFLAGS=/=LDFLAGS=)
+for the current invocation.
+
+** Other targets
+Verified against =make help= output and =Makefile=:
+
+#+begin_src sh
+make lib          # static + shared libbacon-1.0 only
+make bacon        # library + the bacon executable
+make gir          # GObject Introspection data (needs BUILD_GIR=1 or run directly)
+make modules      # build modules/* against the just-built library
+make deps         # build the yaml-glib and crispy dependency objects only
+make test         # build and run the test suite (see below)
+make install      # install to PREFIX (DESTDIR-aware)
+make uninstall    # remove installed files
+make clean        # remove build artifacts for the current build type (DEBUG-sensitive)
+make clean-all    # remove build/ entirely
+make check-deps   # report pkg-config status for every required dependency
+make show-config  # print resolved build configuration
+#+end_src
+
+** Running the test suite
+#+begin_src sh
+make test              # summary per suite
+make test VERBOSE=1    # full TAP output for every suite
+#+end_src
+
+Each test binary (auto-discovered from =tests/test-*.c=) runs in TAP mode;
+the runner aggregates pass/fail per suite and per case, and prints a final
+=Results: S/S suites passed, C/C cases passed= line, exiting non-zero if
+anything failed.
+
+** Installing
+#+begin_src sh
+sudo make install                       # into /usr/local
+make install PREFIX=/usr DESTDIR=/tmp/stage   # staged package build
+#+end_src
+
+=install= depends on =install-lib install-bin install-headers install-pc=
+unconditionally, plus =install-gir= when =BUILD_GIR=1= and
+=install-modules= when =BUILD_MODULES=1= (both true by default). It does
+*not* register bacon in =/etc/shells= or touch any system shell
+configuration -- see [[*Setting bacon as a Login Shell][below]] for that step, which is manual.
+
+* First Interactive Session
+
+Launch it from the build directory without installing anything:
+
+#+begin_src sh
+./build/release/bacon
+#+end_src
+
+A representative session (commands and output below were run through
+=bacon -c=/piped input and are verbatim; the interactive prompt shown as
+=bacon>= is illustrative -- the actual default prompt format is
+=\u@\h:\w\$= as set in =src/core/bacon-config.c=, and first-party modules
+such as =starship= (see [[file:modules.org][Modules]]) can replace it entirely if loaded):
+
+#+begin_example
+bacon> echo hello world
+hello world
+bacon> pwd
+/home/you/bacon
+bacon> for i in a b c; do echo $i; done
+a
+b
+c
+bacon> exit
+#+end_example
+
+If you type a command bacon doesn't recognize, the bundled
+=typo_correction= module (loaded by default from the build's module
+directory) offers to run the closest match it can find instead of just
+failing -- expect an interactive "Did you mean...? [Y/n/a/...]" prompt on
+typos when modules are active.
+
+* Command-Line Options
+
+Full, verified reference. Run =./build/release/bacon --help= to reproduce
+this yourself; every entry below is cross-checked against the
+=GOptionEntry= table in =src/main.c=.
+
+| Flag                  | Description (from =--help=)                                     | What it actually does (per =src/main.c=)                                                                 |
+|------------------------+--------------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------|
+| =-c, --command=CMD=   | Execute COMMAND and exit                                           | Runs =bacon_shell_execute_line()= on the string, then exits with its exit code; suppresses the REPL and script-arg handling |
+| =-i, --interactive=   | Force interactive mode                                              | Forces =BACON_FLAG_INTERACTIVE= even when stdin isn't a TTY or a command/script is also given, and installs the SIGINT/SIGCHLD/SIGTSTP/SIGTTIN/SIGTTOU/SIGQUIT handlers |
+| =-l, --login=         | Login shell mode                                                    | Forces =BACON_FLAG_LOGIN= and switches RC sourcing to the login sequence (below), even if =argv[0][0] != '-'= |
+| =-x, --xtrace=        | Print commands before execution                                     | Sets =BACON_FLAG_XTRACE=; same effect as =set -x=                                                          |
+| =-e, --errexit=       | Exit on error                                                        | Sets =BACON_FLAG_ERREXIT=; same effect as =set -e=                                                          |
+| =-u, --nounset=       | Error on undefined variables                                         | Sets =BACON_FLAG_NOUNSET=; same effect as =set -u=                                                          |
+| =-o, --set=OPTION=    | Set shell option (pipefail, etc.)                                    | Only =-o pipefail= is wired up here (sets =BACON_FLAG_PIPEFAIL=); other =set -o= options like =vi=/=emacs= are handled by the =set= builtin at runtime, not this flag |
+| =--posix=             | POSIX compatibility mode                                             | Sets =BACON_FLAG_POSIX=, which is not read anywhere else in the codebase at the time of writing -- currently a no-op |
+| =--norc=              | Don't read RC files                                                  | Skips the entire RC-sourcing block (login/interactive/non-interactive files below) and skips bash-alias import |
+| =--gdb=SCRIPT=        | Compile C script with debug symbols and launch under gdb             | Compiles the named crispy script with debug info and execs =gdb= on the resulting binary; exits without starting the shell |
+| =--generate-c=NAME=   | Generate intermediate C code and print it                            | Resolves NAME to a =.c= function file, prints the crispy-generated C, and exits                             |
+| =--dump-tokens=LINE=  | Tokenize and dump tokens (debugging)                                 | Runs the parser's tokenizer on LINE and prints the resulting tokens; exits 0                                |
+| =--dump-ast=LINE=     | Parse and dump AST (debugging)                                       | Parses LINE and prints the AST; exits 0                                                                     |
+| =-M, --module-dir=PATH= | Add module search path                                             | Loads modules from PATH in addition to the dev-build dir and =BACON_MODULEDIR= (duplicates are skipped by =realpath= comparison) |
+| =-v, --version=       | Show version                                                         | Prints =bacon <version>= and exits 0                                                                        |
+| =--license=           | Show license                                                         | Prints the license banner and exits 0                                                                       |
+| =--banner=            | Print startup banner                                                 | Before entering the interactive REPL, prints =bacon <version> -- Bourne-Ascended C Orchestration in a Nutshell= |
+
+#+begin_quote
+README.org's command-line options table (as of the commit this document
+was written against) is missing =--posix= and =--banner= entirely --
+both exist in =src/main.c= and are shown by =bacon --help=. This document
+is the authoritative reference for now.
+#+end_quote
+
+Mode detection, verified from =main()=: bacon is a *login shell* if
+=--login= was passed or =argv[0][0] == '-'= (the traditional Unix
+convention when a shell is exec'd as a login shell). It is *interactive*
+if =--interactive= was passed, or stdin is a TTY *and* no script argument
+was given *and* no =-c= command was given.
+
+* =$BACON_ARGS=
+
+If set, =$BACON_ARGS= is read (via =g_getenv=) before option parsing,
+parsed with =g_shell_parse_argv()= (i.e. real shell quoting rules, not
+naive whitespace splitting), and its words are *appended* after the
+process's real =argv=. Both sets of arguments then go through the same
+=GOptionContext= parse, so later flags can override earlier ones. This is
+implemented in =merge_bacon_args()= in =src/main.c=. It's meant for tools
+that invoke bacon as =$SHELL= without letting you pass custom arguments
+(terminal emulators, tmux, screen):
+
+#+begin_src sh
+export BACON_ARGS="--login --norc"
+#+end_src
+
+Verified behavior:
+#+begin_src sh
+$ BACON_ARGS="--norc" ./build/release/bacon -c 'echo test appended'
+test appended
+#+end_src
+
+If =$BACON_ARGS= is unset, empty, or fails to parse as shell words, it's
+silently ignored (a =g_warning= is printed on a parse failure, but
+startup continues with the original argv).
+
+* RC Files
+
+Verified against =source_login_rc_files()=, =source_interactive_rc_files()=,
+and =source_noninteractive_rc_files()= in =src/main.c=. This entire block
+is skipped if =--norc= is given.
+
+** Login shells (=--login= or =argv[0]= starts with =-=)
+1. =~/.bacon_profile= if it exists, *otherwise* =~/.profile= (only one of
+   the two is sourced, not both)
+2. =~/.baconrc=, unconditionally, *in addition* to step 1
+
+** Interactive, non-login shells
+1. =~/.baconrc= only
+
+** Non-interactive, non-login shells (scripts, =-c=, piped stdin)
+1. =$BACON_ENV=, if that environment variable is set, is sourced as a
+   file path. Nothing is sourced if it's unset. (This mirrors bash's
+   =$BASH_ENV=.)
+
+In both login and interactive modes (not for plain scripts), bacon also
+optionally imports your bash aliases: if the config key =source_bashrc=
+is true (see [[file:builtins.org][Builtins]] / config docs for the config file format), it spawns
+=bash --login -i -c 'alias -p'= and imports the result.
+
+* XDG Paths
+
+Verified directly against the source that constructs each path (not
+copied from README):
+
+| Path                                    | Purpose                                      | Source                                    |
+|-------------------------------------------+------------------------------------------------+----------------------------------------------|
+| =$XDG_CONFIG_HOME/bacon/config=          | Key=value config file, loaded at shell startup | =src/core/bacon-shell.c= (=bacon_shell_new=) |
+| =$XDG_CONFIG_HOME/bacon/functions/*.c=   | User C shell functions                        | =src/main.c= (function resolution)           |
+| =$XDG_CACHE_HOME/bacon/c-eval/=          | Compiled-function cache, keyed by SHA-256 of the source | =src/core/bacon-shell.c=       |
+| =~/.bacon/history=                       | Command history (not XDG-located)              | =src/core/bacon-shell.c=                     |
+| =~/.bacon/functions/*.c=                 | User C shell functions (checked before the XDG functions dir) | =src/main.c=                  |
+| =~/.bacon_profile= / =~/.profile=        | Login-shell profile (see RC Files above)       | =src/main.c=                                 |
+| =~/.baconrc=                             | Interactive/login RC file (see RC Files above) | =src/main.c=                                 |
+
+=$XDG_CONFIG_HOME= and =$XDG_CACHE_HOME= default to =~/.config= and
+=~/.cache= respectively per =g_get_user_config_dir()=/=g_get_user_cache_dir()=
+when unset.
+
+#+begin_quote
+README.org claims bacon stores data under =~/.local/share/bacon/= (the
+XDG data directory). No call to =g_get_user_data_dir()= exists anywhere
+in =src/= as of this writing -- that claim could not be verified and
+appears to be aspirational rather than current behavior.
+#+end_quote
+
+Module search paths (independent of the table above, see [[file:modules.org][Modules]] for
+details) are, in load order: the compiled-in dev build directory (when
+building from a source checkout), then =BACON_MODULEDIR=
+(=$LIBDIR/bacon/modules= at install time), then any =-M PATH= given on
+the command line.
+
+* Setting bacon as a Login Shell
+
+There is no automation for this in the build (=make install= does not
+touch =/etc/shells=, and this repository's =data/= directory contains
+only example scripts, not shell-registration data -- verified by listing
+it). To use bacon as your login shell:
+
+1. Install it first: =sudo make install= (or build with a =PREFIX= you
+   control).
+2. Find the installed path, e.g. =/usr/local/bin/bacon= (=$PREFIX/bin=
+   from the table above).
+3. Add that full path to =/etc/shells= as root:
+   #+begin_src sh
+   echo /usr/local/bin/bacon | sudo tee -a /etc/shells
+   #+end_src
+4. Change your shell:
+   #+begin_src sh
+   chsh -s /usr/local/bin/bacon
+   #+end_src
+
+Log out and back in for the change to take effect. Since =chsh= requires
+the shell to already be listed in =/etc/shells= on most systems, do not
+skip step 3.
+
+#+begin_quote
+Before making bacon your login shell on a machine you rely on, keep a
+root/rescue shell available (a second terminal, a live login, or physical
+console access) in case something in your =~/.baconrc= or
+=~/.bacon_profile= misbehaves. Given the =0.1.0= maturity level noted at
+the top of this document, that's not a purely theoretical precaution.
+#+end_quote
+
+* Running Scripts
+
+bacon scripts use the =.strip= extension ("a strip of bacon"). Three ways
+to run one, all verified:
+
+** Direct argument
+#+begin_src sh
+./build/release/bacon data/examples/01-hello-world.strip
+#+end_src
+(output observed: =Hello from bash!=, =Hello from C!=, a GLib version
+line, and =The answer is 42= -- this example mixes bash and C in one
+script, which is the point of bacon.)
+
+** Shebang
+#+begin_src sh
+#!/usr/bin/env bacon
+echo "hello from a script"
+#+end_src
+#+begin_src sh
+chmod +x deploy.strip
+./deploy.strip
+#+end_src
+
+** One-liner
+#+begin_src sh
+./build/release/bacon -c "echo hello from bacon"
+#+end_src
+
+This repository ships 40 example =.strip= scripts under =data/examples/=
+(=01-hello-world.strip= through =40-http-client.strip=), covering
+everything from basic variables to D-Bus and sandboxed execution -- a
+good next stop after this document, and a preview of what [[file:cookbook.org][Cookbook]]
+covers in more depth.
+
+* Next Steps
+
+- [[file:shell-language.org][Shell Language]] -- the full expansion, control-flow, and quoting reference
+- [[file:builtins.org][Builtins]] -- every builtin command and its flags
+- [[file:c-scripting.org][C Scripting]] -- writing shell functions as C source via crispy
+- [[file:modules.org][Modules]] -- what the 20 bundled modules (starship, git, fzf, direnv, ...) do
+- [[file:troubleshooting.org][Troubleshooting]] -- when something in this document doesn't match what you see

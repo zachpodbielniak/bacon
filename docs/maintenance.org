@@ -1,0 +1,679 @@
+#+title: bacon Maintenance Guide
+#+options: toc:3 num:nil ^:nil
+
+Build system, testing, and contribution reference for maintainers. Companion to
+[[file:troubleshooting.org][troubleshooting.org]] (diagnostics and known issues) and the root
+[[file:../CLAUDE.md][CLAUDE.md]] (architecture overview for coding agents).
+
+* The three-file build system
+
+The build is split across =config.mk=, =rules.mk=, and =Makefile=, each with a
+distinct job:
+
+- *=config.mk=* --- everything that varies with the environment or a build
+  flag: project/version numbers, install directories, the =DEBUG=/=ASAN=/
+  =UBSAN=/=BUILD_GIR= switches, compiler/tool binaries, warning flags,
+  dependency detection via =pkg-config=, and the =install-deps=/=show-config=
+  utility targets. Nothing in here names a specific source file.
+- *=rules.mk=* --- pattern rules: how a =.c= file in any given source
+  directory becomes a =.o=, how the static/shared library and the =bacon=
+  binary get linked, how =src/bacon-version.h= and
+  =deps/crispy/src/crispy-version.h= are generated from their =.in=
+  templates, the =install-*= targets, and =clean=/=clean-all=. Nothing in
+  here lists the actual set of source files either — it works purely off
+  variables (=LIB_OBJS=, =LIB_SRCS=, ...) defined in the =Makefile=.
+- *=Makefile=* --- the explicit source-file lists (=LIB_SRCS=,
+  =YAMLGLIB_SRCS=, =CRISPY_SRCS=), the phony top-level targets (=all=,
+  =lib=, =bacon=, =modules=, =test=, =lsp=, ...), the module-directory loop,
+  the TAP-aggregating =test= target, =check-deps=, and =help=.
+
+=Makefile= does =include config.mk= first (so its variables are available
+everywhere), then declares the source lists, then does =include rules.mk=
+(so the pattern rules can reference those lists).
+
+** Dependency checking gate
+
+Near the top of =Makefile=:
+
+#+begin_src makefile
+SKIP_DEP_CHECK_TARGETS := install-deps help check-deps show-config clean clean-all
+ifeq ($(filter $(SKIP_DEP_CHECK_TARGETS),$(MAKECMDGOALS)),)
+$(foreach dep,$(DEPS_REQUIRED),$(call check_dep,$(dep)))
+endif
+#+end_src
+
+Any target *not* in that skip list triggers a hard =$(error ...)= from
+=check_dep= (defined in =config.mk=) if a required =pkg-config= package is
+missing. This is why =make clean= works even on a machine with no
+dependencies installed, but =make= or =make test= do not.
+
+* Configuration variables
+
+All defaults live in =config.mk= and can be overridden on the command line
+(=make DEBUG=1=) or as environment variables.
+
+** Installation directories
+
+| Variable        | Default                                    | Notes                                     |
+|-----------------+---------------------------------------------+--------------------------------------------|
+| =PREFIX=        | =/usr/local=                                | Root of the install tree                  |
+| =BINDIR=        | =$(PREFIX)/bin=                             |                                            |
+| =LIBDIR=        | =$(PREFIX)/lib= or =$(PREFIX)/lib64=        | =lib64= auto-selected if =/usr/lib64= exists |
+| =INCLUDEDIR=    | =$(PREFIX)/include=                         |                                            |
+| =DATADIR=       | =$(PREFIX)/share=                           |                                            |
+| =MODULEDIR=     | =$(LIBDIR)/bacon/modules=                   | Installed plugin =.so= search path        |
+| =SYSCONFDIR=    | =/etc=                                      |                                            |
+| =PKGCONFIGDIR=  | =$(LIBDIR)/pkgconfig=                       |                                            |
+| =GIRDIR=        | =$(DATADIR)/gir-1.0=                        | Only used with =BUILD_GIR=1=              |
+| =TYPELIBDIR=    | =$(LIBDIR)/girepository-1.0=                | Only used with =BUILD_GIR=1=              |
+| =DESTDIR=       | (empty)                                     | Staged-install prefix, prepended to every install path; standard convention, not set in config.mk |
+
+=LIBDIR_SUFFIX= is computed with a shell test (=[ -d /usr/lib64 ]=), which is
+the one piece of environment auto-detection in the file; override directly
+with =make LIBDIR=/usr/local/lib= if the heuristic guesses wrong.
+
+** Build-type and feature switches (all =0=/=1=)
+
+| Variable         | Default | Effect                                                             |
+|------------------+---------+----------------------------------------------------------------------|
+| =DEBUG=          | =0=     | =1= selects =-g -O0 -DDEBUG= and routes output under =build/debug/= |
+| =ASAN=           | =0=     | Adds =-fsanitize=address -fno-omit-frame-pointer= to =CFLAGS_BUILD= and links with =-fsanitize=address=. Documented as requiring =DEBUG=1=, though the Makefile does not enforce that — see [[*Debug and sanitizer builds]] |
+| =UBSAN=          | =0=     | Adds =-fsanitize=undefined= to compile and link flags                |
+| =BUILD_GIR=      | =0=     | =1= makes =gir=/=install-gir= part of =all=/=install=                |
+| =BUILD_TESTS=    | =1=     | Declared but not read anywhere else in =config.mk=/=rules.mk=/=Makefile= — the =test= target always builds =$(TEST_BINS)= regardless of this flag; treat it as reserved/aspirational, not a working switch |
+| =BUILD_MODULES=  | =1=     | =0= removes =modules=/=install-modules= from =all=/=install=          |
+
+** Compiler and tools
+
+| Variable        | Default                          |
+|-----------------+-----------------------------------|
+| =CC=            | =gcc=                             |
+| =AR=            | =ar=                              |
+| =PKG_CONFIG=    | =pkg-config=                      |
+| =GIR_SCANNER=   | =g-ir-scanner=                    |
+| =GIR_COMPILER=  | =g-ir-compiler=                   |
+| =INSTALL=       | =install=                         |
+
+=CFLAGS= and =LDFLAGS= are not simple overridable variables in the usual
+autoconf sense — they are *composed* in =config.mk= from =CFLAGS_BASE=
+(standard/warnings/version defines) + =CFLAGS_BUILD= (debug/release +
+sanitizers) + =CFLAGS_INC= (include paths) + =CFLAGS_DEPS= (=pkg-config
+--cflags= output), and =LDFLAGS= from =LDFLAGS_DEPS= + =LDFLAGS_ASAN= +
+=LDFLAGS_UBSAN=. Setting =CFLAGS=/=LDFLAGS= directly on the =make= command
+line overrides the whole composed value (standard Make semantics for a
+=:==-assigned variable given on the command line), which silently drops the
+version defines, warning flags, and dependency flags — prefer the =DEBUG=/
+=ASAN=/=UBSAN=/=PREFIX=-style knobs instead of setting =CFLAGS= yourself.
+
+** V / VERBOSE
+
+There is no =V= variable anywhere in =config.mk=, =rules.mk=, or
+=Makefile= — build-step commands are not silenced by default (no leading
+=@= on the compiler invocations, e.g. =rules.mk='s =$(CC) $(CFLAGS) -MMD
+-MP -c $< -o $@=), so the build is already "verbose" and there is nothing
+to toggle for it.
+
+=VERBOSE= *is* a real variable, but only for the =test= target: =make test
+VERBOSE=1= dumps the full per-case TAP output of every suite (see
+[[*The test system]]). It is read directly by the shell snippet inside the
+=test= target, not declared with a default anywhere.
+
+** Version numbers
+
+| Variable          | Default | Notes                                    |
+|-------------------+---------+---------------------------------------------|
+| =VERSION_MAJOR=   | =0=     |                                           |
+| =VERSION_MINOR=   | =1=     |                                           |
+| =VERSION_MICRO=   | =0=     |                                           |
+| =VERSION=         | =0.1.0= | =$(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)= |
+| =API_VERSION=     | =1.0=   | Used in the library soname (=libbacon-1.0=) and =.pc= file name |
+
+** Everything else worth knowing about
+
+- =MODULE_CFLAGS_INC= uses *absolute* include paths built from =$(CURDIR)=,
+  not relative ones (=-I$(CURDIR) -I$(CURDIR)/src ...=). This matters
+  because each module's own =Makefile= is invoked with =$(MAKE) -C
+  "$$dir"=, i.e. with its *working directory changed* to the module's own
+  subdirectory — a relative =-Isrc= would resolve against
+  =modules/<name>/src=, which does not exist. See [[*Module CFLAGS quoting]].
+- =CFLAGS_BASE= bakes in =-DBACON_MODULEDIR=, =-DBACON_SYSCONFDIR=,
+  =-DBACON_DATADIR=, and =-DBACON_DEV_MODULE_DIR="$(CURDIR)/$(OUTDIR)/modules"=
+  as compile-time string constants — changing =PREFIX=/=MODULEDIR= after a
+  build requires recompiling (a stale binary keeps looking in the old
+  path).
+- =G_LOG_DOMAIN= is baked in as =\"Bacon\"= — this is what
+  =G_MESSAGES_DEBUG=Bacon= filters on (see
+  [[file:troubleshooting.org::*Diagnostic toolbox][troubleshooting.org]]).
+
+* Make targets
+
+From =make help= and the three makefiles:
+
+| Target          | What it does                                                          | Depends on                          |
+|-----------------+--------------------------------------------------------------------------+----------------------------------------|
+| =all= (default) | Builds the version headers, library, =bacon= binary, LSP server, modules (if =BUILD_MODULES=1=), and GIR (if =BUILD_GIR=1=) | =lib bacon lsp= (+ conditional =modules=/=gir=) |
+| =lib=           | Static + shared library + the generated =.pc= file                   | version headers, =$(LIB_STATIC)=, =$(LIB_SHARED_FULL)=, the =.pc= |
+| =lib-static=    | Static library only — for embedding in another project (e.g. CMacs) without pulling in the shared lib/pc file | version headers, =$(LIB_STATIC)=    |
+| =bacon=         | The =bacon= executable                                                | =lib=, =$(OUTDIR)/bacon=            |
+| =gir=           | GObject Introspection =.gir=/=.typelib=                              | =$(OUTDIR)/$(GIR_FILE)=, =$(OUTDIR)/$(TYPELIB_FILE)= |
+| =modules=       | Loops over every =modules/*/= with a =Makefile= and runs =$(MAKE) -C= it, passing =OUTDIR=, =LIBDIR=, =CFLAGS=, =LDFLAGS= | =lib=, =$(OUTDIR)/modules=          |
+| =lsp=           | Builds =bacon-language-server=                                       | =lib=, =$(LSP_BIN)= — see the missing-dependency note in [[*A note on the LSP target and make -j][the LSP section]] |
+| =deps=          | Builds the =yaml-glib= and =crispy= object files only (no link)      | =$(YAMLGLIB_OBJS)=, =$(CRISPY_OBJS)= |
+| =test=          | Builds every =tests/test-*.c= into its own binary and runs all of them in TAP mode, aggregating results | =lib lsp=, =$(TEST_BINS)=           |
+| =install=       | =install-lib install-bin install-headers install-pc= (+ =install-gir= if =BUILD_GIR=1=, + =install-modules= if =BUILD_MODULES=1=) | those sub-targets                    |
+| =install-deps=  | Detects the distro (=dnf=/=apt-get=/=pacman=) and installs system packages | none — explicitly in the dep-check skip list |
+| =check-deps=    | Prints OK/MISSING for every entry in =$(DEPS_REQUIRED)= via =pkg-config --exists= | none                                 |
+| =show-config=   | Prints the resolved configuration (version, CFLAGS, LDFLAGS, all install dirs, feature flags, detected readline package) | none                                 |
+| =clean=         | Removes =$(BUILDDIR)/$(BUILD_TYPE)= (i.e. only the debug *or* release tree, whichever =DEBUG= currently selects) and the two generated version headers | none                                  |
+| =clean-all=     | Removes the entire =build/= directory and the generated version headers | none                                  |
+| =uninstall=     | Removes everything =install= would have placed, from =$(DESTDIR)= paths | none                                  |
+| =help=          | Prints the target/option summary shown by =make help=                | none                                  |
+
+Individual install sub-targets (=install-lib=, =install-bin=,
+=install-lsp=, =install-headers=, =install-pc=, =install-gir=,
+=install-modules=) are also directly invocable; =install-lsp= is notable
+for *not* being part of the default =install= target — the LSP server has
+to be installed separately with =make install-lsp=.
+
+Object/library/test-binary rules (e.g. =$(OUTDIR)/$(LIB_STATIC)=,
+=$(OUTDIR)/test-%=) are pattern rules in =rules.mk=/=Makefile= rather than
+named phony targets — you don't invoke them by name, but they're what
+=make lib=/=make test= actually build.
+
+* Build outputs and layout
+
+- Release build: =build/release/= (binary, libs, =.pc=, =modules/=, and
+  every test binary land directly in this directory; object files go under
+  =build/release/obj/=).
+- Debug build (=make DEBUG=1=): the parallel =build/debug/= tree.
+- =make clean= only removes the tree matching the *current* =DEBUG=
+  setting — =make clean= (release) leaves =build/debug/= untouched, and
+  vice versa. Use =clean-all= to remove both.
+
+* The generated =src/bacon-version.h=
+
+=src/bacon-version.h= is generated at build time from
+=src/bacon-version.h.in= by a =sed= substitution in =rules.mk=:
+
+#+begin_src makefile
+src/bacon-version.h: src/bacon-version.h.in config.mk
+	sed \
+		-e 's|@BACON_VERSION_MAJOR@|$(VERSION_MAJOR)|g' \
+		-e 's|@BACON_VERSION_MINOR@|$(VERSION_MINOR)|g' \
+		-e 's|@BACON_VERSION_MICRO@|$(VERSION_MICRO)|g' \
+		-e 's|@BACON_VERSION@|$(VERSION)|g' \
+		$< > $@
+#+end_src
+
+It defines =BACON_VERSION_MAJOR=/=MINOR=/=MICRO=, =BACON_VERSION_STRING=,
+the =BACON_CHECK_VERSION(major, minor, micro)= compile-time macro, and
+declares =bacon_get_version()=/=bacon_get_version_string()= for the runtime
+values.
+
+** Why it isn't tracked in git
+
+Until commit =a92866d= (=build: stop tracking the generated version
+header=), this file was checked into git. That caused two separate,
+real problems, both described in the commit message and confirmed by
+=git show a92866d=:
+
+1. *=make clean= dirtied the tree.* The =clean= rule deleted
+   =src/bacon-version.h=, which was a tracked file, so running =make
+   clean= on a clean checkout left it looking "modified" (deleted). This
+   surfaced through a project four levels up (clawtilla) whose
+   =make clean-all= recurses into every vendored submodule.
+2. *The generation rule only depended on the =.in= template, not on
+   =config.mk=.* Since =VERSION_MAJOR= and friends actually live in
+   =config.mk=, bumping the version there re-linked the library under the
+   new soname without regenerating the header — so
+   =BACON_VERSION_STRING= and =BACON_CHECK_VERSION= kept reporting the
+   *old* version even though the library genuinely was the new one.
+
+The fix: =.gitignore= gained =src/bacon-version.h= (matching the existing
+practice in the =deps/crispy= and =deps/yaml-glib= submodules, which
+already gitignore their own equivalents), and the rule's prerequisite list
+grew to include =config.mk=, so any version bump forces regeneration. The
+commit's own verification: bumping =VERSION_MINOR= to =99= produced
+=BACON_VERSION_MINOR (99)= and =BACON_VERSION_STRING "0.99.0"=, and
+reverting restored the original values.
+
+Practical consequence: =src/bacon-version.h= will not exist in a fresh
+checkout until the first build. If you see =bacon-version.h: No such file
+or directory= from an editor or a tool that isn't going through =make=,
+that's expected — build once first.
+
+** Bumping the version
+
+1. Edit =VERSION_MAJOR=/=VERSION_MINOR=/=VERSION_MICRO= in =config.mk=.
+2. Run a build (=make=, or at minimum =make src/bacon-version.h= — though
+   that target isn't phony, so a plain =make= after touching =config.mk=
+   is simplest and also relinks the shared library under the new soname,
+   which is required for the version bump to be consistent end-to-end).
+3. Confirm with =make show-config= (prints =Version:=) and, once built,
+   =./build/release/bacon --version=.
+4. Nothing else references the version number as a literal — =API_VERSION=
+   (the =1.0= in =libbacon-1.0=) is separate and only needs bumping for an
+   ABI-breaking change, not a routine version bump.
+
+* Submodule management
+
+From =.gitmodules= and =git submodule status=:
+
+| Submodule         | Path              | URL                                                          | Pinned commit                              |
+|-------------------+--------------------+----------------------------------------------------------------+-----------------------------------------------|
+| crispy            | =deps/crispy=      | =git@git-ssh.podbielniak.com:zachpodbielniak/crispy.git= (Forgejo) | =29a4c517fda7a00e0296b7f23a368cd0bb2365c8= (=v0.2.0-20-g29a4c51=) |
+| yaml-glib         | =deps/yaml-glib=   | =git@gitlab.com:copyleft-games/yaml-glib=                     | =9b101a0fa8079ada265a604863e744a475e17688=  |
+
+Cloning: =git clone --recurse-submodules ...= (per README.org's Quick
+Start), or =git submodule update --init --recursive= after a plain clone.
+
+** Updating a pin
+
+#+begin_src sh
+cd deps/crispy
+git fetch
+git checkout <new-commit-or-branch>
+cd ../..
+git add deps/crispy
+git commit -m "chore(deps): bump crispy to <short-sha>"
+#+end_src
+
+Rebuild afterward — =deps/crispy/src/crispy-version.h= is regenerated by
+its own =rules.mk= rule (hardcoded to =0.2.0= at present, independent of
+which crispy commit is checked out; that header tracks crispy's own
+released version numbers, not the git pin).
+
+** The Forgejo URL fix (commit =e5e00ef=)
+
+Before =e5e00ef= (=chore(deps): use the Forgejo URL for crispy and align
+the pin=), =.gitmodules= pointed =crispy= at GitLab
+(=git@gitlab.com:zachpodbielniak/crispy.git=) while bacon itself, and its
+canonical crispy repo, live on Forgejo. A recursive clone follows
+=.gitmodules= literally, so the two forges silently diverging in content
+would mean building a different crispy than the one actually intended.
+
+The same commit also moved the pin from =d6bb37f= to =29a4c51= (crispy
+=master= at the time). The stated reason is an ABI/ODR concern specific to
+downstream consumers: *podomation* links =libcrispy.a= directly alongside
+=libbacon-1.0.a=, and the latter already statically bundles crispy's
+object files (see =CRISPY_SRCS= in the =Makefile=). If bacon's embedded
+crispy and podomation's directly-linked crispy are pinned to different
+commits, the final binary ends up with two copies of crispy's symbols and
+the linker silently keeps whichever definition it encounters first. Pinning
+both consumers to the same commit removes that ambiguity. The commit
+message notes the author verified Forgejo actually served =29a4c51= before
+making the switch — worth doing the same sanity check (=git ls-remote
+<url> <sha>=) before repointing a submodule URL in general.
+
+* The test system
+
+** Framework and discovery
+
+Tests use GLib's GTest framework (=g_test_init=/=g_test_add_func=/
+=g_test_run=). Every =tests/test-*.c= file is auto-discovered by a
+=$(wildcard tests/test-*.c)= in the =Makefile= (split into
+=CORE_TEST_SRCS= and =LSP_TEST_SRCS= by a =test-lsp-%= filter) — *dropping
+a new =tests/test-foo.c= into the directory is picked up automatically*,
+with no other Makefile edit required, as long as it follows the naming
+convention and provides its own =main()=. Each discovered source becomes
+its own standalone binary in =$(OUTDIR)= (e.g. =tests/test-parser.c= →
+=build/release/test-parser=), linked against the shared library
+(=$(TEST_LDFLAGS)= = =$(LDFLAGS) -L$(OUTDIR) -l$(LIB_NAME)
+-Wl,-rpath,$(OUTDIR)=).
+
+=test-lsp-*.c= files get a dedicated pattern rule (they additionally
+compile with =-Ilsp= and link the LSP server's own object files, minus its
+=main.o=) — this is why the LSP test rule in =rules.mk= is written *before*
+the generic =tests/%.o= rule, since Make pattern-rule matching picks the
+first applicable rule found (a comment in the file calls this out
+explicitly: "must come before generic rule for precedence").
+
+** =make test=
+
+#+begin_src sh
+make test
+#+end_src
+
+builds =lib=, =lsp=, and every test binary, then runs each one with
+=--tap= and captures its output. The aggregation logic lives directly in
+the =test= target's recipe in the =Makefile= (not a separate script):
+
+- Each suite's TAP output is captured to a =mktemp= file, not a shell
+  command substitution — see [[*Why TAP output goes to a temp file (commit 0844fba)]] below for why.
+- The suite's declared case count is read from the TAP plan line
+  (=sed -n 's/^1\.\.\([0-9][0-9]*\)/\1/p'=).
+- A suite that exits non-zero has its failing case count computed from
+  =grep -cE 'not ok '= against the captured file, clamped to the plan
+  count.
+- Per-suite output: =PASS name (N/N cases)= or =FAIL name (X/N cases)=,
+  with the failing =not ok /case/path= lines indented underneath a =FAIL=.
+- A final line: =Results: S/S suites passed, C/C cases passed=, and if
+  any suite failed, a second line with the failure counts plus a non-zero
+  exit from =make=.
+
+As of this writing (=git show 2998dd0=, which added the
+=test-terminal-control= suite), the suite runs *665 cases across 29
+suites*. CLAUDE.md and README.org both still say "652 tests across 28
+suites" — see [[file:troubleshooting.org][troubleshooting.org]]'s verification notes; that number is
+stale and should be corrected in both files.
+
+** =make test VERBOSE=1=
+
+Same run, but the full captured TAP output of every suite (not just
+failures) is dumped, indented, as each suite completes:
+
+#+begin_src sh
+make test VERBOSE=1
+#+end_src
+
+Useful for seeing individual =ok=/=not ok= lines and any diagnostic
+=# = comments GLib prints, even for suites that pass.
+
+** Running one suite, or one case, directly
+
+Every suite is a standalone binary once built:
+
+#+begin_src sh
+# whole suite, human-readable
+LD_LIBRARY_PATH=build/release ./build/release/test-parser
+
+# whole suite, TAP output (what `make test` parses)
+LD_LIBRARY_PATH=build/release ./build/release/test-parser --tap
+
+# one case by its GTest path (path comes from -l or from the TAP output)
+LD_LIBRARY_PATH=build/release ./build/release/test-parser -p /parser/tilde-expansion
+
+# list available case paths
+LD_LIBRARY_PATH=build/release ./build/release/test-parser -l
+#+end_src
+
+=LD_LIBRARY_PATH= is required outside of =make test= because the test
+binaries link the *shared* library (=$(TEST_LDFLAGS)= embeds
+=-Wl,-rpath,$(OUTDIR)=, which should normally make this unnecessary when
+run from the build tree — but set it explicitly if a binary reports it
+can't find =libbacon-1.0.so=, e.g. after copying a test binary elsewhere).
+
+** Why TAP output goes to a temp file (commit =0844fba=)
+
+The original =test= target captured each suite's output with a command
+substitution: =out=$(... $$test --tap ...)=. A command substitution's pipe
+only reaches EOF once *every* process holding its write end has closed it.
+The job-runtime and pipeline-exec suites fork real external children
+(background =sleep N &=, =yes | head=, in-shell =$()= forks), and those
+children inherit the capture pipe's write end. If a grandchild outlived
+the test binary's own =main()= — even briefly — the substitution blocked
+after the suite had already exited 0, so a redirected =make DEBUG=1 test=
+run (e.g. in CI, or piped to a log file) could stall indefinitely at
+"Running tests..." with no further output, while an interactive run (where
+stdout goes straight to a terminal, not a pipe) looked completely fine.
+
+The fix, in =0844fba=: capture to a =mktemp= file instead of a command
+substitution. A regular file has EOF independent of any lingering
+grandchild's file descriptors, so the shell only waits on its direct
+child. Each test is also fed =</dev/null= so a suite that happens to read
+stdin can't block on an inherited terminal under a redirected run, and a
+=trap= removes the temp file on exit or interrupt.
+
+** Adding a new test suite
+
+Model on an existing small suite, e.g. =tests/test-builtins.c=. Minimal
+skeleton:
+
+#+begin_src c
+/*
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+/* test-foo.c - Tests for <thing> */
+
+#define BACON_COMPILATION
+
+#include <glib.h>
+#include <glib-object.h>
+
+#include "../src/core/bacon-shell.h"
+/* ... whatever headers the code under test needs ... */
+
+static void
+test_foo_basic(void)
+{
+    g_autoptr(BaconShell) shell = bacon_shell_new(0);
+
+    g_assert_nonnull(shell);
+    /* ... assertions ... */
+}
+
+int
+main(int argc, char **argv)
+{
+    g_test_init(&argc, &argv, NULL);
+
+    g_test_add_func("/foo/basic", test_foo_basic);
+
+    return g_test_run();
+}
+#+end_src
+
+Save it as =tests/test-foo.c=. No Makefile edit is needed — the
+=$(wildcard tests/test-*.c)= in =Makefile= (=CORE_TEST_SRCS=/
+=LSP_TEST_SRCS=) picks it up on the next =make test=, which both compiles
+=build/release/test-foo= and includes it in the aggregated run
+automatically. GObject/GLib boilerplate conventions apply
+(=BACON_COMPILATION= before any bacon header, =g_autoptr= where the type
+supports it, =gnu89= — see [[*Code style]]).
+
+** =tests/test-docs-consistency.c=
+
+This suite exists purely to catch doc/code drift on the builtin list. It
+hardcodes =DOCUMENTED_BUILTINS[]= — a mirror of CLAUDE.md's "Built-in
+Commands" list — then, for every name in that array, asserts
+=bacon_shell_lookup_command()= resolves it to a non-null executable after
+=bacon_shell_register_default_builtins()= has run
+(=/docs/builtins-registered=). A second case,
+=/docs/non-builtin-unresolved=, is a sanity check that a made-up name
+(=__bacon_not_a_builtin__=) resolves to nothing, guarding against
+=lookup_command= degrading into "matches anything."
+
+Practical effect: *adding a new builtin command requires updating
+CLAUDE.md's "Built-in Commands" list in the same change* — if you register
+a new =BaconCommand= subclass in
+=bacon_shell_register_default_builtins()= (in
+=src/core/bacon-builtins.c=) without adding its name to both
+=DOCUMENTED_BUILTINS[]= in this test file *and* CLAUDE.md's builtin list,
+the test target itself won't catch a documentation omission (the test only
+checks that documented names resolve, not that all registered names are
+documented) — but a reviewer diffing this file against CLAUDE.md should
+catch the mismatch. Conversely, documenting a builtin in CLAUDE.md that
+isn't actually registered *does* fail the build, since
+=g_assert_nonnull(exec)= trips.
+
+* Code style
+
+Enforced by the =gnu89= standard flag and reviewer convention (not all of
+this is compiler-enforced):
+
+- *C standard*: =-std=gnu89= (from =CSTD= in =config.mk=) — no C99 mixed
+  declarations-and-code; variables are declared at the top of each block.
+- *Comments*: =/* */= only, no =//= (gnu89 doesn't support =//= comments
+  anyway, but the convention is stated explicitly and applies equally to
+  files that would otherwise compile with a stricter standard).
+- *Warnings*: =$(WARNINGS)= = =-Wall -Wextra -Wno-unused-parameter
+  -Wformat=2 -Wshadow=, from =config.mk=. Zero-warnings policy: fix the
+  code, don't add a local =#pragma= or =-Wno-...= to silence something.
+- *Naming*: every public symbol carries the =bacon_= (functions),
+  =Bacon= (types), or =BACON_= (macros) prefix.
+- *GObject boilerplate*: =G_DECLARE_FINAL_TYPE= for concrete leaf types
+  (most commands, boxed types), =G_DECLARE_DERIVABLE_TYPE= for types meant
+  to be subclassed further, =G_DECLARE_INTERFACE= for the 13 hook
+  interfaces under =src/interfaces/=.
+- *License header*: AGPL-3.0-or-later on every file (see the header on
+  any existing =src/*.c=/=*.h= for the exact boilerplate — an SPDX tag
+  plus the standard AGPL notice).
+- *Header include guards*: standard =#ifndef BACON_FOO_H= / =#define
+  BACON_FOO_H= / =#endif=, matching the file's path
+  (=src/core/bacon-shell.h= → =BACON_SHELL_H=).
+- *=BACON_COMPILATION=*: defined before including any internal bacon
+  header (visible at the top of every test file and most =.c= files) —
+  it's the switch internal headers use to distinguish "being built as
+  part of libbacon" from "being consumed by an external user of the
+  installed headers", matching the same pattern crispy uses for
+  =CRISPY_COMPILATION=.
+
+* Adding a new source file
+
+Library sources are *not* globbed — =LIB_SRCS= in the =Makefile= is an
+explicit, ordered list of every =.c= file that goes into
+=libbacon-1.0=. A new file under =src/core/=, =src/commands/=, etc. must be
+added to =LIB_SRCS= by hand or it is silently left out of the build (no
+error — the file just never gets compiled or linked).
+
+The one exception is headers: =LIB_HDRS := $(shell find src/ -name
+'*.h' 2>/dev/null)= *is* globbed, used for GIR scanning and the
+=install-headers= target — a new header is picked up automatically, no
+edit needed.
+
+Tests are also globbed (=$(wildcard tests/test-*.c)=, see
+[[*Adding a new test suite]]), and so are LSP sources
+(=LSP_SRCS := $(wildcard lsp/*.c)=) and module directories
+(=MODULE_DIRS := $(wildcard modules/*)=).
+
+Summary for "where does a new file go":
+
+| Kind of file                         | Discovery         | Action needed                          |
+|---------------------------------------+--------------------+-------------------------------------------|
+| New library =.c= (core/commands/etc.) | Explicit list      | Add to =LIB_SRCS= in =Makefile=        |
+| New library =.h=                      | Globbed            | Nothing                                |
+| New =tests/test-*.c=                  | Globbed            | Nothing                                |
+| New =lsp/*.c=                         | Globbed            | Nothing                                |
+| New module under =modules/<name>/=    | Globbed (directory)| Nothing, provided the directory has its own =Makefile= (copy an existing module's, see [[*Modules]]) |
+
+* Modules
+
+Each entry under =modules/= is an independent, out-of-tree-buildable plugin
+with its own tiny =Makefile= (typically ~10 lines: a =MODULE_NAME=, a
+=MODULE_SRC=, and one rule linking a =.so=). The top-level =modules= target
+loops over =$(MODULE_DIRS) := $(wildcard modules/*)= and, for each
+directory containing a =Makefile=, invokes:
+
+#+begin_src makefile
+$(MAKE) -C "$$dir" \
+    OUTDIR=$(abspath $(OUTDIR)/modules) \
+    LIBDIR=$(abspath $(OUTDIR)) \
+    CFLAGS='$(MODULE_CFLAGS)' \
+    LDFLAGS='$(MODULE_LDFLAGS)'
+#+end_src
+
+Two modules pull in extra dependencies via their own =pkg-config= calls in
+their local =Makefile= rather than the top-level =DEPS_REQUIRED=:
+=gobject_inspector= (=girepository-2.0=) and =http_client=
+(=libsoup-3.0 json-glib-1.0=) — these are optional at the top level; if
+the package isn't present, =pkg-config --cflags/--libs= just returns
+empty and the module Makefile's compile line proceeds without those
+flags (it will then fail to compile if the module's C source actually
+needs the missing headers).
+
+** Module CFLAGS quoting
+
+=MODULE_CFLAGS= (built from =MODULE_CFLAGS_INC=, itself absolute paths off
+=$(CURDIR)=) is passed to the module's sub-make as
+=CFLAGS='$(MODULE_CFLAGS)'= — single-quoted in the outer =Makefile=. This
+matters because the module directory's own =Makefile= re-expands =$(CFLAGS)=
+as a Make variable and hands it to the shell; if the outer assignment used
+double quotes (or nothing) instead, any special shell characters that end
+up inside the expanded path list (unlikely here since paths are
+under-repository, but possible for a fork building out of an unusual
+=$CURDIR=) could be re-interpreted by the sub-make's shell rather than
+passed through literally. Keep this single-quoted if you touch the
+=modules= target.
+
+* Commit conventions
+
+Conventional Commits (=type(scope): summary=). Real examples from
+=git log --oneline=:
+
+#+begin_example
+fix(job-control): prevent SIGTTOU suspension in embedded shells
+fix(parser): expansion inside single quotes, which is where it must not happen
+build: stop tracking the generated version header
+fix: drop dead register_builtins and include bacon-builtins.h
+chore(deps): use the Forgejo URL for crispy and align the pin
+fix(test): capture TAP to a file and redirect test stdin
+#+end_example
+
+Types in active use: =fix=, =build=, =chore=, =feat=, =docs=, =test=,
+=refactor=. Scope in parentheses is optional but common for anything
+touching a specific subsystem (=job-control=, =parser=, =test=, =deps=).
+Body paragraphs, where present, tend to explain *why* (the symptom that
+motivated the change and how it was verified) rather than re-describing
+the diff — follow that pattern; see any of the commits above with
+=git show <sha>= for the level of detail expected.
+
+* Release checklist
+
+Not a formally documented process in the repo, but derivable from what the
+build actually requires to produce a self-consistent release:
+
+1. Confirm =make test= passes cleanly (665/665 cases, 29/29 suites as of
+   this writing — see [[*The test system]]).
+2. Bump =VERSION_MAJOR=/=MINOR=/=MICRO= in =config.mk= as appropriate (see
+   [[*Bumping the version]]); this is the *only* place version numbers live —
+   there is no second copy to keep in sync.
+3. Rebuild from clean (=make clean-all= then =make=) to force regeneration
+   of =src/bacon-version.h= and confirm the new version string actually
+   flows through (=./build/release/bacon --version=), per the failure mode
+   fixed in =a92866d=.
+4. If either submodule needs updating for the release, update its pin
+   deliberately (see [[*Updating a pin]]) and re-run the full test suite
+   afterward — a crispy or yaml-glib bump changes code bacon links
+   directly against.
+5. =make show-config= to sanity-check the resolved =PREFIX=/=LIBDIR=/
+   dependency versions look right for the target distro, if this release
+   is going to be packaged.
+6. Tag and update CLAUDE.md/README.org if the release changed anything
+   they document (builtin list, test count, feature list) — both are
+   currently stale on the test count (see
+   [[file:troubleshooting.org][troubleshooting.org]]'s verification notes), which is exactly the
+   kind of drift a release should not compound.
+
+* Debug and sanitizer builds
+
+#+begin_src sh
+make DEBUG=1                 # -g -O0 -DDEBUG, output under build/debug/
+make DEBUG=1 ASAN=1          # + AddressSanitizer
+make DEBUG=1 UBSAN=1         # + UndefinedBehaviorSanitizer
+make DEBUG=1 ASAN=1 UBSAN=1  # both sanitizers together
+#+end_src
+
+From =config.mk=:
+
+- =DEBUG=1= switches =CFLAGS_BUILD= from =-O2 -DNDEBUG= to =-g -O0
+  -DDEBUG=, and redirects all build output from =build/release/= to
+  =build/debug/= (separate object, binary, and test-binary trees — a
+  debug and a release build coexist without clobbering each other).
+- =ASAN=1= appends =-fsanitize=address -fno-omit-frame-pointer= to
+  =CFLAGS_BUILD= and sets =LDFLAGS_ASAN := -fsanitize=address=, folded
+  into the final =LDFLAGS=. The help text and the header comment in
+  =config.mk= call this out as "requires =DEBUG=1=" for a meaningful
+  build (unoptimized, symbol-ful), but nothing in the Makefile actually
+  gates =ASAN=1= on =DEBUG=1= being set — running =make ASAN=1= alone is
+  possible and will build a release-optimized binary with ASan
+  instrumentation, which works but produces less useful stack traces than
+  =make DEBUG=1 ASAN=1=.
+- =UBSAN=1= appends =-fsanitize=undefined= similarly, independent of
+  =ASAN=.
+
+Using a sanitizer build: run the binary or a test suite exactly as
+normal — no special invocation is needed, the instrumentation is compiled
+in. E.g.:
+
+#+begin_src sh
+make DEBUG=1 ASAN=1
+LD_LIBRARY_PATH=build/debug ./build/debug/bacon --norc -c 'echo hi'
+LD_LIBRARY_PATH=build/debug ./build/debug/test-parser --tap
+#+end_src
+
+ASan aborts with a diagnostic report on the first memory error it
+detects; UBSan prints a diagnostic to stderr and, by default, continues
+execution (set =UBSAN_OPTIONS=halt_on_error=1= to abort on first
+violation instead, standard UBSan behavior, not bacon-specific).

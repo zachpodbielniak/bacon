@@ -1,0 +1,755 @@
+#+title: Writing C Shell Functions in bacon
+#+options: toc:3 num:nil ^:nil
+
+This document covers bacon's headline feature: writing shell commands
+in C, compiled on the fly and cached by content hash. Everything below
+was verified against the source in this tree (commit 2998dd0 and
+earlier) and, where marked, by actually running the binary at
+=build/release/bacon=.
+
+* The model
+
+bacon embeds two independent C-compilation paths, both built on the
+same idea (hash the source, cache the compiled artifact, shell out to
+=gcc=), but they are *not* the same code and currently cover different
+use cases:
+
+1. *Inline C detection* — the interactive/script path. As bacon reads
+   script lines (or REPL input), a heuristic classifier
+   (=looks_like_c()= in =src/core/bacon-shell.c=, a near-duplicate of
+   =bacon_c_detect_looks_like_c()= in =src/core/bacon-c-detect.c= — see
+   [[*Two copies of the detector][the note below]]) decides whether each line is C or shell. Consecutive
+   C lines/blocks are accumulated, partitioned into file-scope
+   declarations and main-body statements, wrapped in a synthesized
+   =main()=, compiled, and the resulting binary is executed as if it
+   were a shell command. This is what powers the =data/examples/21-*=
+   through =33-*= scripts and is the mechanism actually reachable
+   from ordinary bacon scripts and the REPL.
+
+2. *=BaconCrispyCommand=* (=src/executables/bacon-crispy-command.c=) — a
+   =BaconExecutable= wrapper around a *standalone* C source file (one
+   with its own =main()=), intended to back named function files. It
+   compiles the file exactly as written (no header injection, no
+   partitioning) to a temp binary named by =g_str_hash()= of the path,
+   runs it, and deletes the binary — every single time, no cache. It
+   is reachable from C code that links libbacon (see
+   [[file:embedding.org][embedding.org]]) via =bacon_crispy_command_new()=, and indirectly by
+   =--gdb= and (for the "standalone" case) =--generate-c=, but **as of
+   this commit it is not wired into normal command lookup** — see
+   [[*Bug: named function files are not actually invokable by name][the bug section below]].
+
+The crispy submodule at =deps/crispy/= (a separate GLib-native C
+scripting tool/library, bundled as a git submodule) is *not* currently
+called from bacon's C code at all — no file in =src/= references
+=CrispyScript=, =crispy_file_cache_*=, or any other crispy symbol.
+=grep -rln crispy src/= turns up only =src/bacon.h=, =src/main.c=,
+=src/commands/bacon-source-command.c=, and the =bacon-crispy-command.*=
+pair, none of which actually invoke crispy's API. bacon's own inline-C
+and =BaconCrispyCommand= paths reimplement "compile with gcc, cache by
+hash" independently rather than delegating to =libcrispy=. Despite the
+name, "crispy" in bacon today is a design lineage and a submodule
+dependency declared in the build, not (yet) a runtime dependency.
+
+** Caching: what's real
+
+The inline-C path (path 1 above) *does* cache, and it does use a
+SHA256 content hash. From =compile_c_source_full()= in
+=src/core/bacon-shell.c:1302-1389=:
+
+#+begin_src c
+    /* Cache in ~/.cache/bacon/c-eval/ */
+    cache_dir = g_build_filename(g_get_user_cache_dir(),
+                                  "bacon", "c-eval", NULL);
+    g_mkdir_with_parents(cache_dir, 0755);
+
+    /* Hash the source for cache key */
+    checksum = g_checksum_new(G_CHECKSUM_SHA256);
+    g_checksum_update(checksum, (const guchar *)source_code, -1);
+    hash = g_checksum_get_string(checksum);
+
+    binary_path = g_build_filename(cache_dir, hash, NULL);
+    source_path = g_strdup_printf("%s.c", binary_path);
+
+    /* Check if cached binary exists */
+    if (g_file_test(binary_path, G_FILE_TEST_IS_EXECUTABLE)) {
+        ...
+        return binary_path;
+    }
+#+end_src
+
+So: real cache directory is =~/.cache/bacon/c-eval/= (via
+=g_get_user_cache_dir()=, i.e. =$XDG_CACHE_HOME= or =~/.cache=), the
+key is the SHA256 hex digest of the *complete generated source*
+(headers + partitioned code, not just what you typed), and both the
+=.c= source and the compiled ELF binary are kept side by side, named
+=<hash>= and =<hash>.c=. The cache is never pruned automatically.
+
+The compile command actually run:
+
+#+begin_src sh
+gcc -std=gnu89 -O2 $(pkg-config --cflags --libs glib-2.0 gobject-2.0 gio-2.0) -lm -o '<binary_path>' '<source_path>' 2>&1
+#+end_src
+
+=BaconCrispyCommand= (path 2), by contrast, compiles to
+=/tmp/bacon-crispy-<g_str_hash(source_path)>= (=bacon-crispy-command.c:73-75=)
+every time it executes and unlinks the binary right after
+(=bacon-crispy-command.c:132-134=) — there is no cache check before
+compiling and no persistence after. If this path is ever wired into
+normal command lookup, every invocation will pay a full compile.
+
+** Measured cold vs warm cost
+
+Cache cleared, then ran =data/examples/21-c-variables.strip= twice
+back to back (wall clock via =time=, includes bacon process startup,
+compile, and execution):
+
+#+begin_example
+$ rm -rf ~/.cache/bacon/c-eval
+$ time bacon data/examples/21-c-variables.strip     # cold
+real    0m1.051s
+user    0m0.610s
+sys     0m0.264s
+
+$ time bacon data/examples/21-c-variables.strip     # warm
+real    0m0.155s
+user    0m0.020s
+sys     0m0.023s
+#+end_example
+
+The cold run pays for =pkg-config= resolution plus a full =gcc -O2=
+invocation against a source file that already pulls in GLib, GObject
+and GIO headers; the warm run pays only for a =g_file_test()= stat
+check and re-executing the cached binary. That is roughly a 7x
+speedup, most of which is the compiler and linker. Larger blocks with
+more GLib headers will cost more on the cold path but the warm path
+stays flat since it is just process exec.
+
+** =BaconCrispyCommand= has no such speedup — measured
+
+Path 2 (=BaconCrispyCommand=, used for standalone function files
+today only reachable via the C API — see [[*Pattern B — the =BaconCrispyCommand= API, from an embedder][Pattern B]] below) does *not*
+cache, and this is directly measurable: calling
+=bacon_executable_execute()= on the *same* =BaconCrispyCommand=
+instance twice in a row, back to back in one process (so there's no
+bacon-startup overhead to muddy the comparison), costs essentially the
+same both times:
+
+#+begin_example
+run 1: status=0 time=144.1ms
+run 2: status=0 time=148.7ms
+#+end_example
+
+(measured with a =clock_gettime(CLOCK_MONOTONIC)= wrapper around two
+consecutive =bacon_executable_execute()= calls against a trivial
+=g_print=-only standalone =.c= file, linked against this tree's
+=build/release/libbacon-1.0.a=). No warm/cold gap at all — every call
+pays the full =gcc= invocation, confirming there is no cache check
+before compiling and nothing persists between calls. This lines up
+exactly with the source: =self->script= is declared as "CrispyScript*,
+cached after first compile" (=bacon-crispy-command.c:36=) but is only
+ever set to =NULL= in =bacon_crispy_command_init()=
+(=bacon-crispy-command.c:284-288=) and never read or reassigned
+anywhere else in the file — the caching implied by the comment was
+never wired up. The =execute()= method's own comment says as much:
+"For now, we compile the .c file to a temp binary via gcc" (roughly
+line 69).
+
+** Which path does README.org's caching claim describe?
+
+README.org's feature list says: "C is the scripting language — write
+shell functions in C, compiled on-the-fly, cached by content hash".
+That claim is *true* for inline C (path 1, the =~/.cache/bacon/c-eval/=
+SHA256 cache measured above) and *false* for a =.c= file dropped in
+the functions directory and executed through =BaconCrispyCommand=
+(path 2, measured directly above — no caching, ~145ms every single
+call). Since named-function invocation doesn't even work yet (see the
+bug below), the only caching-relevant path a bacon user can currently
+reach is the inline one — but if/when named functions are wired up
+through =BaconCrispyCommand= as it exists today, the "cached by
+content hash" claim would *not* hold for them without further work.
+
+* Writing a C function file
+
+** The real functions directory (README.org is wrong)
+
+README.org (line 151) tells you to create
+=~/.config/bacon/functions/greet.c=. **That is stale.** The directory
+bacon actually searches for shell functions is =~/.bacon/functions/=,
+set up unconditionally at shell construction time:
+
+#+begin_src c
+    /* Default function directories */
+    func_dir = g_build_filename(g_get_home_dir(),
+                                 ".bacon", "functions", NULL);
+    g_ptr_array_add(priv->function_dirs, func_dir);
+#+end_src
+
+(=src/core/bacon-shell.c:468-471=)
+
+=--generate-c= and =--gdb= use a separate, more generous resolver,
+=resolve_function_path()= in =src/main.c:563-621=, which tries, in
+order: the literal path, the path plus =.c=, then
+=~/.bacon/functions/NAME= and =~/.bacon/functions/NAME.c=, and
+*finally* falls back to =$XDG_CONFIG_HOME/bacon/functions/NAME[.c]=
+(=src/main.c:601-618=). So the XDG config path README.org mentions is
+real but is a *secondary* fallback used only by the debug-inspection
+CLI flags, not the shell's normal lookup — and the primary/only
+directory =bacon_shell_lookup_command()= actually consults is
+=~/.bacon/functions/=.
+
+** Bug: named function files are not actually invokable by name
+
+This matters because it means the headline "put a C file in your
+functions directory and just type its name" workflow does not
+currently work. =bacon_shell_lookup_command()= finds the file but
+throws the result away:
+
+#+begin_src c
+    /* 2. Check function directories (look for .bacon scripts) */
+    {
+        guint i;
+
+        for (i = 0; i < priv->function_dirs->len; i++) {
+            const gchar *dir;
+            gchar *func_path;
+
+            dir = g_ptr_array_index(priv->function_dirs, i);
+            func_path = g_build_filename(dir, name, NULL);
+
+            if (g_file_test(func_path, G_FILE_TEST_IS_REGULAR)) {
+                /* TODO: return a BaconCrispyCommand for the function file */
+                g_free(func_path);
+                break;
+            }
+            g_free(func_path);
+        }
+    }
+#+end_src
+
+(=src/core/bacon-shell.c:667-685=) — the =TODO= comment is in the
+shipped source. Confirmed live:
+
+#+begin_example
+$ mkdir -p ~/.bacon/functions
+$ cat > ~/.bacon/functions/greet.c <<'EOF'
+#include <glib.h>
+int main(int argc, char **argv) {
+    g_print("hello, %s!\n", argc > 1 ? argv[1] : "world");
+    return 0;
+}
+EOF
+$ bacon -c 'greet friend'
+bacon: command not found: greet
+Did you mean one of these?
+  1) free
+  2) grep
+  3) reset
+#+end_example
+
+** What actually works today
+
+Two patterns work, both verified live.
+
+*** Pattern A — source it
+
+Write the function body the same way you'd write an inline C block
+(see below): no =#include=, no explicit =main()=, just declarations
+and statements. Put it under =~/.bacon/functions/= and invoke it with
+the =source= (or =.=) builtin:
+
+#+begin_src c
+/* ~/.bacon/functions/greet.c */
+gchar *name = argc > 1 ? argv[1] : "world";
+g_print("hello, %s!\n", name);
+#+end_src
+
+#+begin_example
+$ echo 'source ~/.bacon/functions/greet.c' | bacon
+hello, world!
+#+end_example
+
+This works because =source= runs the file through
+=bacon_shell_execute_lines()=, the *same* line-by-line C-region
+accumulator used for ordinary scripts (=src/commands/bacon-source-command.c=
+delegates to =bacon_shell_source_file()=, which calls
+=bacon_shell_execute_lines()= — =src/core/bacon-shell.c:6248-6249=).
+=argc=/=argv= are available because bacon's generated =main()= always
+declares them (see [[*Argument passing][Argument passing]] below), even though nothing in
+your file mentions =main=.
+
+Do *not* give the file its own =#include= lines or its own =main()=:
+=#= lines are swallowed by bacon's ordinary shell-comment rule ("Lines
+starting with =#= ... are silently ignored", per CLAUDE.md) rather
+than passed to the C compiler, and an explicit =main()= collides with
+the one bacon synthesizes around your accumulated statements,
+producing a real =gcc= "redefinition of 'main'" error. Confirmed:
+
+#+begin_example
+$ cat ~/.bacon/functions/greet2.c
+#!/usr/bin/env bacon
+#include <glib.h>
+int main(int argc, char **argv) {
+    g_print("hello, %s!\n", argc > 1 ? argv[1] : "world");
+    return 0;
+}
+$ bacon -c 'source ~/.bacon/functions/greet2.c'
+.../c-eval/<hash>.c:17:5: error: redefinition of 'main'
+   17 | int main(int argc, char **argv) {
+      |     ^~~~
+.../c-eval/<hash>.c:12:5: note: previous definition of 'main' with type 'int(int,  char **)'
+#+end_example
+
+*** Pattern B — the =BaconCrispyCommand= API, from an embedder
+
+If you link libbacon (see [[file:embedding.org][embedding.org]]), you can construct a
+=BaconCrispyCommand= directly and execute it as a =BaconExecutable=,
+bypassing shell lookup entirely:
+
+#+begin_src c
+BaconCrispyCommand *cmd = bacon_crispy_command_new("/path/to/function.c");
+gint status = bacon_executable_execute(BACON_EXECUTABLE(cmd),
+                                        argc, argv,
+                                        stdin_stream, stdout_stream, stderr_stream,
+                                        &error);
+#+end_src
+
+Here the file *is* expected to be a standalone C program with its own
+=main()= — this path compiles the file exactly as written
+(=src/executables/bacon-crispy-command.c:65-140=), so
+=#include=/=main()= are required, not forbidden. It has no cache (see
+above), so every call recompiles.
+
+* Inline C in the shell
+
+The C/shell discriminator lives in two places that must be read
+together: =src/core/bacon-c-detect.c= (the standalone, testable
+version, used by =src/core/bacon-tab-complete.c= for completion) and a
+line-for-line duplicate, =looks_like_c()=/=is_c_type_start()= etc.,
+inlined into =src/core/bacon-shell.c= (used for actual execution). As
+of this commit the two copies agree; see the note at the end of this
+section.
+
+** What triggers C mode
+
+A (whitespace-trimmed) line is classified as C if *any* of the
+following hold (=bacon_c_detect_looks_like_c()=,
+=src/core/bacon-c-detect.c:339-470=, mirrored in
+=src/core/bacon-shell.c:2201-2338=):
+
+- It starts with =\{= or =\}= (block delimiters).
+- It is a =return= statement (=return ...= or bare =return;=).
+- It is =else=, =else {=, or =else if= (keyword followed by end-of-line,
+  space, tab, or =\{=).
+- It is a =do= or =do {= (the C do/while form).
+- It starts with a known C type keyword or a GObject-style type name.
+  The type keyword list (=bacon_c_type_keywords[]=,
+  =bacon-c-detect.c:17-27=) is: =int char short long float double void
+  unsigned signed const static volatile register extern struct union
+  enum typedef gchar gint guint gboolean gdouble gfloat glong gulong
+  gsize gssize gpointer gconstpointer gint8 guint8 gint16 guint16
+  gint32 guint32 gint64 guint64 size_t ssize_t off_t pid_t uid_t gid_t
+  FILE=. GObject-style types are recognized structurally: an
+  identifier starting with an uppercase =G= followed by another
+  uppercase letter (=GList=, =GString=, =GHashTable=, ...), provided
+  it's followed by whitespace or =*= (so =GFoo(...)= alone, with no
+  space/star, does *not* count as a type-start — it would instead be
+  caught by the function-call rule below).
+- It looks like a C function call: an identifier immediately followed
+  by =(=, with a matching closing =)= found later in the line, *and*
+  the identifier is not one of the shell keywords =if then else elif
+  fi while do done for case esac until function test=. This is what
+  lets =fib(10)= or =g_print("hi")= be recognized while =if (x)= (bash
+  syntax bacon doesn't even use) or a real shell =test(...)`-shaped
+  line is not misdetected.
+- C control flow with a space before the paren: =for (=, =while (=,
+  =if (=, =switch (=, =else (= — shell's =for x in ...=/=if cmd;
+  then= use different syntax, so =keyword SPACE (= is unambiguously C.
+- A user-defined type declaration: an identifier starting with an
+  uppercase letter, optionally followed by =*= (pointer stars), then
+  another identifier, and — for the non-pointer form — confirmed by a
+  trailing =\= [ ; , {= (so =Point p = ...=, =MyStruct *ptr=, =GValue
+  val;= all match, but a bare capitalized word followed by something
+  that doesn't look like a declarator does not).
+- A C-style assignment: identifier optionally followed by array
+  subscript / =.= member access / =->= member access, then a space
+  before =\==, or a compound-assignment operator (=+= -= *= /== etc.),
+  or =++=/=--=. The *space before =\==* is the key discriminator
+  against shell's =FOO=bar= assignment syntax (see the Known
+  Issues/Gotchas entry in CLAUDE.md about =FOO=bar cmd=).
+
+**Not** recognized as C (falls through to the shell parser): a bare
+identifier with no following =(= or type shape (=echo=, =ls=,
+=hostname=), shell keyword lines (=if=, =for x in ...=, =while cmd;
+do=), and — importantly — anything that looks like a C construct only
+after the =(= check fails, e.g. a shell function call syntax such as
+=myfunc arg1 arg2= (no parens) is always shell.
+
+** Consecutive C lines and blocks compile together
+
+=bacon_shell_execute_lines()= (=src/core/bacon-shell.c:6289-...=)
+accumulates runs of consecutive C-looking lines (tracking brace depth
+so a =\{ ... \}= block spanning many lines, however it's indented,
+stays one unit) into a single =GString=, and only compiles+runs when a
+non-C (shell) line is reached or input ends. That's why
+=21-c-variables.strip= can declare =int x = 42;= on one line and use
+=x= on a later line without a shell round-trip in between — they're
+literally in the same generated =main()=. A shell line (like
+=echo "--- shell break ---"=) forces a flush: the accumulated C runs
+first, then the shell line runs.
+
+** File scope vs main body
+
+=bacon_c_detect_partition_code()= (used by both the real accumulator
+and by =--generate-c=) splits accumulated C into two buckets via
+=bacon_c_detect_is_file_scope()= (=src/core/bacon-c-detect.c:551-...=):
+preprocessor directives, =typedef=, =struct=/=union=/=enum=
+definitions, and function definitions/forward declarations go *before*
+the synthesized =main()=; everything else (declarations, expressions,
+control flow, blocks) goes *inside* it. This is what lets
+=26-c-functions.strip= define =int fib(int n) { ... }= at top level and
+then call =fib(10)= from a later "loose" line — confirmed via
+=--generate-c= (see [[*--generate-c][below]]), which shows =fib=, =repeat_str= and
+=min_max= emitted above =main=.
+
+** Verified against the examples
+
+Every C-flavored example (=21= through =33=) was run against
+=build/release/bacon= and exited 0 with output matching what the
+script's comments describe: variables persisting across lines (21),
+if/else/switch and do-while/ternary (22, 27), nested structs (23),
+=GString=/checksum GLib containers (24), the mixed C+shell pipeline
+(25 — see the caveat below), user functions with recursion (26),
+string processing with =GRegex= (28), a linked list (29), file I/O via
+=GFile= (30), math incl. the quadratic formula (31), tagged unions
+(32), and =GHashTable= foreach callbacks (33). None failed to compile
+or run.
+
+*Caveat found in 25-mixed-c-bash.strip*: the script's last shell
+section pipes to
+=awk '{printf "  %-10s %5s%%  %s\n", $1, $3, $11}'=. bacon mis-parses
+the single-quoted awk program when it contains an embedded
+double-quoted string — the double-quoted portion gets tokenized
+separately and awk receives multiple arguments instead of one program
+string, producing =awk: cmd. line:1: printf "..."= /
+=syntax error=. This reproduces stand-alone (not just inside 25) and
+with no pipe at all:
+
+#+begin_example
+$ bacon -c "awk '{printf \"x=%s\n\", \$1}'"
+awk: cmd. line:1: printf "x=%s\n"
+awk: cmd. line:1: ^ syntax error
+#+end_example
+
+This is a shell-quoting bug, not a C-detection bug (the line is pure
+shell), but it's exactly the kind of thing you'll hit mixing C output
+into an =awk=/=printf=-heavy pipeline, so it's flagged here rather
+than silently working around it in the example.
+
+** Two copies of the detector
+
+=src/core/bacon-c-detect.c= exists as an independently testable,
+header-exposed (=bacon-c-detect.h=) copy of the classification logic,
+and is exercised from =src/core/bacon-tab-complete.c= for completion
+decisions ("Bacon is a hybrid shell — C functions are valid at command
+position", per its comment). But the actual execution path in
+=src/core/bacon-shell.c= does *not* call into =bacon-c-detect.c= at
+all — it has its own =static= copies of =is_c_type_start()=,
+=looks_like_c()=, =is_c_block_start()=, etc. Nothing in
+=tests/test-docs-consistency.c= or elsewhere enforces that the two
+stay identical; a future change to one without the other will silently
+desync completion behavior from execution behavior.
+
+* Using GLib from a C function
+
+Because =BACON_C_HEADERS= (=src/core/bacon-shell.c:1279-1289=)
+prepends =glib.h=, =glib-object.h=, =gio/gio.h=, =stdio.h=,
+=stdlib.h=, =string.h=, =math.h= and =unistd.h= to every generated
+source, and the compile line links =glib-2.0 gobject-2.0 gio-2.0=
+(plus =-lm=), any of GLib/GObject/GIO's public API is available
+without an explicit =#include= — in fact an explicit =#include= in
+inline/sourced code is actively harmful (see above). The bundled
+examples exercise a representative slice:
+
+- =07-glib-string-ops.strip= — =strlen=, =g_ascii_strup=/=strdown=,
+  =g_strreverse=, =g_str_has_prefix=/=suffix=, printf-style formatting
+  through =g_print=.
+- =08-glib-data-structures.strip= — =GList= (=g_list_append=,
+  =g_list_length=, manual iteration, =g_list_free=), =GHashTable=
+  (=g_hash_table_new=, =_insert=, =_lookup=), =GString=, and GLib's
+  checksum helpers (=g_compute_checksum_for_string= with
+  =G_CHECKSUM_MD5=/=SHA256=).
+- =14-glib-random.strip= — =GRand=-backed =g_random_int_range()=,
+  =g_random_double_range()=.
+- =17-glib-datetime.strip= — =GDateTime= (=g_date_time_new_now_utc()=,
+  =g_date_time_format()=) alongside a shell =date= call for
+  comparison.
+- =24-glib-containers.strip= — =GString= mutation and
+  uppercasing/length.
+
+All five ran clean against the built binary; outputs match their
+in-script comments (e.g. 07: =uppercase: BACON=, =reversed: nocab=;
+14: five dice rolls in =[1,6]=, a =tails=/=heads= coin flip; 17: a
+=%Y-%m-%d %H:%M:%S= UTC stamp next to the shell =date= output).
+
+* Mixing C, external commands, and bash
+
+Bacon pipelines can freely interleave a compiled C stage, an external
+binary, and a bash snippet — each stage is just something implementing
+=BaconExecutable=, and the pipeline machinery doesn't care which kind
+produced or consumes a given file descriptor.
+
+** =bash()= and the =!= prefix
+
+=src/executables/bacon-bash-eval.c= implements =BaconBashEval=, a thin
+=BaconExecutable= wrapper that always execs literally =bash -c
+COMMAND= (=bacon-bash-eval.c:44-46=, =G_SPAWN_SEARCH_PATH |
+G_SPAWN_CHILD_INHERITS_STDIN=). So whatever a snippet passes as its
+command string runs under a real, separate =bash= process — not
+bacon's own parser, and not the =sh= used internally for compiling.
+The header documents it as callable both as a =BaconExecutable= for
+pipeline integration and via the static convenience functions
+=bacon_bash()= (returns a =BaconBashResult= boxed type with full
+stdout/stderr/status), =bacon_bash_output()= (trimmed stdout only),
+and =bacon_bash_status()= (exit code only) — all declared in
+=src/executables/bacon-bash-eval.h:41-76=, intended for use *from*
+compiled C code (e.g. a C function shelling out to a bash one-liner
+mid-computation) rather than as a shell-level builtin. There is no
+dedicated =!= prefix handler in the parser distinct from bash's own
+history-expansion =!= (=bacon-parser.c= has several =!= handlers, but
+they're for =!!=/history expansion and for negating a pipeline's exit
+status per POSIX =!= — =bacon-parser.c:3265-3268=, mirrored in
+=bacon-shell.c:3401=), i.e. bacon's =!= is the standard shell negation
+operator, not a bash-invocation shorthand.
+
+** GLib from C, external commands, and shell in one pipeline
+
+Nothing structurally stops a pipeline like
+=some_c_function() | grep foo | some_other_c_function()= — each stage
+resolves independently through =bacon_shell_lookup_command()= /
+inline-C compilation and the pipeline wires their stdio together the
+same way it would for any external command. =10-mixed-pipeline.strip=
+and =25-mixed-c-bash.strip= are the bundled demonstrations of this
+(25 was run above; its only issue was the unrelated awk-quoting bug).
+
+* Argument passing, exit status, stdin/stdout
+
+** Arguments
+
+Every generated =main()= — whether from the inline-C accumulator
+(=compile_c_expression()=, =compile_c_region()= in
+=bacon-shell.c=) or from =resolve_function_path()="s standalone path —
+declares the standard =int main(int argc, char **argv)= signature, so
+=argc=/=argv= are simply in scope for any statement you write, exactly
+as in the C standard library convention: =argv[0]= is the program
+name, =argv[1..]= are the words following the command on its bacon
+command line. (=greet friend= — were the lookup bug above not
+blocking it — would arrive as =argc == 2=, =argv[1] == "friend"=.)
+
+** Exit status
+
+The compiled binary's own =return= value (or an explicit =exit(N)=)
+becomes the C stage's process exit status, propagated to bacon's =$?=
+the same way any external command's exit status would be. There is
+one gotcha, confirmed live: if compilation *fails*,
+=flush_c_region()= (=bacon-shell.c:6255-6268=) simply doesn't run
+anything — =compile_c_region()= returns =NULL=, the =if (binary !=
+NULL)= guard skips execution, and *bacon's =$?= is left completely
+unchanged* (whatever it was before the failed C block). A =gcc=/=ld=
+diagnostic is printed to stderr, but the script's exit status does not
+reflect the failure:
+
+#+begin_example
+$ bacon -c 'g_print("%d\n", totally_undefined_function(3)); echo "exit code was: $?"'
+/usr/bin/ld.bfd: ...: undefined reference to `totally_undefined_function'
+collect2: error: ld returned 1 exit status
+exit code was: 0
+#+end_example
+
+If you need a script to actually stop on a broken C block, you cannot
+rely on =set -e= reacting to the compile failure — nothing sets a
+non-zero =$?= for it to react to.
+
+A related forgiving behavior: a missing trailing semicolon on an
+otherwise-complete statement (=int x = 5= with no =;=) did *not*
+produce a compile error in testing — it printed correctly, exit 0.
+The generated source evidently tolerates at least some malformed
+lines silently; don't rely on the compiler to catch a dropped
+semicolon the way it would in a normal =.c= file.
+
+** stdin/stdout
+
+=BaconCrispyCommand= advertises pipe-input support
+(=bacon_crispy_command_supports_pipe_input()= returns =TRUE=,
+=bacon-crispy-command.c:171-175=) and its =execute()= spawns the
+compiled child with =G_SPAWN_CHILD_INHERITS_STDIN= — i.e. the C
+program's own =stdin=/=stdout=/=stderr= (via normal C library I/O,
+=fread=/=g_print=/etc., or GIO streams if you use them explicitly) are
+the pipeline's real file descriptors, not something bacon
+intercepts and rewraps. The same is true of the inline-C compiled
+binaries — they're just executed as ordinary child processes via
+=bacon_shell_execute_line()= on the binary path, so redirection
+(=<=, =>=, =|=) works exactly as it would for any external command.
+
+* Debugging
+
+** =--generate-c NAME=
+
+Shows the exact C source bacon would compile, without compiling it.
+Real output for one of the function-directory examples above:
+
+#+begin_example
+$ bacon --generate-c greet
+/* Source: /home/zach/.bacon/functions/greet.c (standalone — no wrapping needed) */
+
+#include <glib.h>
+int main(int argc, char **argv) {
+    g_print("hello, %s!\n", argc > 1 ? argv[1] : "world");
+    return 0;
+}
+#+end_example
+
+Note the =(standalone — no wrapping needed)= annotation:
+=run_generate_c()= (=src/main.c:661-...=) uses =file_has_main()=
+(=src/main.c:630-659=, a simple non-identifier-boundary scan for
+=main(=) to detect whether the target file already defines its own
+=main=. If it does, the file is echoed back verbatim (this is the
+=BaconCrispyCommand= "standalone" shape); otherwise it goes through
+=bacon_shell_generate_c_source()=, which runs the same
+=bacon_c_detect_partition_code()= used by real execution and shows the
+full generated source, headers included. For an ordinary script (not
+a named function), pass the =.strip= path directly — real output for
+=data/examples/26-c-functions.strip= (truncated):
+
+#+begin_example
+$ bacon --generate-c data/examples/26-c-functions.strip
+/* Generated from: data/examples/26-c-functions.strip */
+
+/* Auto-generated by bacon */
+#include <glib.h>
+#include <glib-object.h>
+#include <gio/gio.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <unistd.h>
+
+int fib(int n) {
+if (n <= 1) return n;
+return fib(n - 1) + fib(n - 2);
+}
+gchar *repeat_str(const gchar *s, int n) {
+...
+#+end_example
+
+This is the single best tool for understanding exactly what bacon's
+partitioner did with your script — including confirming a suspected
+double-=main= collision or checking whether a line you expected to be
+file-scope actually landed inside =main()=.
+
+** =--gdb SCRIPT=
+
+Unlike =--generate-c=, =--gdb= does *no* partitioning or header
+injection — =run_gdb_mode()= (=src/main.c:490-548=) compiles the
+target file *exactly as it is on disk* with debug info:
+
+#+begin_src sh
+gcc -std=gnu89 -g -O0 -o <tmp> <script_path> $(pkg-config --cflags --libs glib-2.0 gio-2.0) 2>&1
+#+end_src
+
+then =execlp("gdb", "gdb", tmp_binary, NULL)=. This means the target
+must already be a standalone, compilable C file with its own
+=#include=s and =main()= — the same shape =BaconCrispyCommand=
+expects, not the shape of an ordinary bacon script or a sourced
+function file. Confirmed live: pointing =--gdb= at a standalone
+=greet.c= (own =#include <glib.h>= + =int main= — the same file that
+does *not* work when sourced without a shebang) compiled and dropped
+straight into an interactive GDB session:
+
+#+begin_example
+$ bacon --gdb ~/.bacon/functions/greet.c
+Launching gdb with /tmp/bacon-gdb-3552555633...
+GNU gdb (Fedora Linux) 17.2-2.fc44
+...
+#+end_example
+
+** Compile errors
+
+As shown above, a real compile/link failure prints raw =gcc=/=ld=
+output straight to stderr (bacon does not reformat or summarize
+compiler diagnostics), and the offending block is simply skipped —
+nothing else in the script's output changes, and =$?= is untouched.
+There is no separate "compile error mode" or structured error object
+surfaced to the script; you are reading the same diagnostics you'd get
+running =gcc= by hand on the generated source (which is exactly why
+=--generate-c= is worth reaching for first when a block won't
+compile).
+
+* Performance and caching guidance
+
+- The inline-C cache (=~/.cache/bacon/c-eval/=) is content-addressed
+  by the *full generated source*, so editing anything that changes the
+  generated text — including whitespace inside the accumulated block,
+  since the hash is over the literal string passed to
+  =compile_c_source()= — busts the cache entry and forces a recompile.
+  Identical scripts run from different paths, or identical inline
+  blocks appearing twice in one script, share a cache entry.
+- The cache is never pruned by bacon itself. Old entries accumulate
+  under =~/.cache/bacon/c-eval/= indefinitely; clear it by hand
+  (=rm -rf ~/.cache/bacon/c-eval=) to force a full rebuild or reclaim
+  space. There is no bacon-side purge command analogous to crispy's
+  own =CrispyFileCache= purge interface (which exists in the bundled
+  submodule but, per the section above, isn't invoked from bacon).
+- =BaconCrispyCommand= (the standalone-function path) has *no* cache
+  at all — every execution recompiles to a =/tmp= binary and deletes
+  it. If/when the =TODO= in =bacon_shell_lookup_command()= is filled
+  in and named functions become directly invokable, expect a
+  first-token latency hit on every call unless caching is added to
+  that path too.
+- =-O2= is used for the normal inline path, =-O0 -g= for =--gdb=.
+  There's no user-facing knob to change the optimization level or add
+  extra compiler flags for inline C blocks (contrast with crispy's own
+  =CRISPY_PARAMS= mechanism, which is not wired up here).
+
+* Limitations and gotchas
+
+- *Named function files don't work yet.* This is the single biggest
+  gap between the documented model and the current implementation —
+  see [[*Bug: named function files are not actually invokable by name][above]]. Use =source ~/.bacon/functions/NAME.c= for now.
+- *README.org's directory path is stale.* It says
+  =~/.config/bacon/functions/=; the real, primary directory is
+  =~/.bacon/functions/=. The XDG path is only a fallback used by
+  =--generate-c=/=--gdb=, not by normal command lookup.
+- *=#include= lines inside inline/sourced C are shell comments, not
+  preprocessor directives* — they're silently dropped by bacon's =#=
+  comment rule before the text ever reaches the compiler. Since
+  =BACON_C_HEADERS= already covers GLib/GObject/GIO/stdio/stdlib/
+  string/math/unistd, you usually don't need them; if you do need an
+  extra header, there is currently no supported way to add one to
+  inline/sourced C.
+- *Don't define your own =main()= in inline or sourced C.* Bacon
+  always synthesizes one around your accumulated statements; an
+  explicit =main()= collides with it (confirmed =gcc= "redefinition of
+  'main'" error above).
+- *A failed compile doesn't touch =$?=.* See the exit-status section
+  above — a =set -e= script will not stop on a broken C block.
+- *Two independent copies of the C/shell classifier exist*
+  (=bacon-c-detect.c= vs. static functions in =bacon-shell.c=) with no
+  automated check that they agree; a change to one without the other
+  will desync tab-completion from actual execution behavior.
+- *=BaconCrispyCommand= never caches and shells out to =gcc= on every
+  call* — fine for the debug/embedder paths it's currently used from,
+  but would need caching before becoming the backing implementation
+  for ordinary named-function invocation.
+- *Single-quoted strings containing embedded double quotes,
+  passed to an external command through a pipeline, can be
+  mis-tokenized* (the =awk '{printf "...", ...}'= case in
+  =25-mixed-c-bash.strip=, reproduced stand-alone above). This is a
+  general shell-parsing bug, not specific to C blocks, but it bites
+  hardest in exactly the kind of C-generates-data-then-pipes-to-awk
+  workflows this document is about.
+- The inline-C compiler always links =-lm= and GLib/GObject/GIO;
+  anything needing another library (curl, sqlite, ...) cannot be
+  expressed from an inline block — you would need a standalone file
+  compiled through the (currently only embedder-reachable)
+  =BaconCrispyCommand= path, or shell out via =bash()=.

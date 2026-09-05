@@ -1,0 +1,599 @@
+#+title: Embedding libbacon
+#+options: toc:3 num:nil ^:nil
+
+bacon is also a library, =libbacon-1.0=, built from the same source
+tree as the =bacon= binary (=src/main.c= is just a thin consumer of
+it). This document covers linking against it from another C
+program. Everything here was verified against the built artifacts in
+=build/release/= and by compiling and running a real embedding example
+against them (output included below).
+
+* Why embed it, and the real consumer
+
+The static-library target exists for one concrete reason, stated in
+its own commit message: embedding bacon inside *CMacs*. From
+=git show 453e970=:
+
+#+begin_example
+commit 453e97019e53f0974af6e1a3bc410c779adcd865
+    feat: add lib-static target for embedding in CMacs
+
+    Allows building just libbacon-1.0.a without the full binary,
+    for static linking into the CMacs binary.
+
+ Makefile | 6 ++++++
+#+end_example
+
+The diff adds exactly a =.PHONY= target with no new dependencies — it
+narrows what =make lib-static= builds, it doesn't change how the
+library itself is built:
+
+#+begin_src makefile
+# ── Build only the static library (for embedding in CMacs) ──────────
+
+.PHONY: lib-static
+lib-static: src/bacon-version.h deps/crispy/src/crispy-version.h \
+            $(OUTDIR)/$(LIB_STATIC)
+#+end_src
+
+The general shape this enables: an application that wants a real,
+job-control-capable Bourne-ish shell as an in-process component (a
+terminal emulator, an IDE's embedded shell pane, an orchestration
+tool) links =libbacon-1.0= instead of shelling out to =/bin/bash= and
+scraping its stdout. You get a =BaconShell= GObject you can drive
+programmatically, connect signals to, and feed lines to, all inside
+your own process and event loop.
+
+* Static vs. shared, and pkg-config
+
+=make lib= (the default full build) produces all three:
+
+- =build/release/libbacon-1.0.a= — static archive
+- =build/release/libbacon-1.0.so= → =libbacon-1.0.so.0= →
+  =libbacon-1.0.so.0.1.0= — the usual soname-versioned shared library
+  chain
+- =build/release/bacon-1.0.pc= — generated pkg-config file
+
+=make lib-static= builds only the =.a=, skipping the =.so= chain and
+the executable, for an embedder (like CMacs) that only ever wants
+static linking and doesn't want the shared library polluting its build
+tree.
+
+The generated pkg-config file, actually read from this tree
+(=build/release/bacon-1.0.pc=):
+
+#+begin_example
+prefix=/usr/local
+libdir=/usr/local/lib64
+includedir=/usr/local/include
+
+Name: bacon-1.0
+Description: Bourne-Ascended C Orchestration in a Nutshell - A GLib/GObject-native login shell library
+Version: 0.1.0
+Requires: glib-2.0 gobject-2.0 gio-2.0 gio-unix-2.0 gmodule-2.0
+Libs: -L${libdir} -lbacon-1.0
+Cflags: -I${includedir}/bacon
+#+end_example
+
+generated from =bacon-1.0.pc.in= (=@PREFIX@=, =@LIBDIR@=,
+=@INCLUDEDIR@=, =@API_VERSION@=, =@VERSION@= substituted at build
+time). Correct usage, once installed (or with =PKG_CONFIG_PATH=
+pointed at wherever the =.pc= lives):
+
+#+begin_src sh
+gcc -std=gnu89 myapp.c $(pkg-config --cflags --libs bacon-1.0) -o myapp
+#+end_src
+
+On this machine bacon happens to already be installed system-wide (a
+prior =make install=), so =pkg-config --cflags --libs bacon-1.0=
+resolves against =/usr/lib64/pkgconfig/bacon-1.0.pc= and pulls in
+=-lbacon-1.0 -lgio-2.0 -lgobject-2.0 -Wl,--export-dynamic -lgmodule-2.0
+-pthread -lglib-2.0= plus the =gio-unix-2.0=/=libmount=/=blkid=
+include paths GIO drags in on Linux. If you're embedding without
+installing, link the static archive directly instead (see the worked
+example below) — no pkg-config file is required for that, only the
+headers under =src/= and the =.a=.
+
+* The include rule: only =<bacon.h>=
+
+Every public header in the tree enforces this at the top:
+
+#+begin_src c
+#if !defined(BACON_INSIDE) && !defined(BACON_COMPILATION)
+#error "Only <bacon.h> can be included directly."
+#endif
+#+end_src
+
+(seen verbatim in, e.g., =src/core/bacon-shell.h= and
+=src/executables/bacon-crispy-command.h=). =BACON_COMPILATION= is
+defined by every =.c= file inside the library itself
+(=#define BACON_COMPILATION= before its own =#include=), so internal
+translation units can reach into individual headers directly.
+=BACON_INSIDE= is defined only by the umbrella header,
+=src/bacon.h=, for the duration of its own body:
+
+#+begin_src c
+#define BACON_INSIDE
+
+/* Common types and enumerations */
+#include "bacon-types.h"
+#include "bacon-enums.h"
+#include "bacon-version.h"
+
+/* Interfaces */
+#include "interfaces/bacon-executable.h"
+... (13 interface headers total)
+
+/* Module system */
+#include "module/bacon-module.h"
+#include "module/bacon-module-manager.h"
+#include "module/bacon-module-info.h"
+
+/* Core types */
+#include "core/bacon-shell.h"
+#include "core/bacon-builtins.h"
+#include "core/bacon-parser.h"
+#include "core/bacon-pipeline.h"
+#include "core/bacon-pipeline-stage.h"
+#include "core/bacon-environment.h"
+#include "core/bacon-history.h"
+#include "core/bacon-job-manager.h"
+#include "core/bacon-config.h"
+#include "core/bacon-io-context.h"
+#include "core/bacon-glob.h"
+
+/* Commands */
+#include "commands/bacon-command.h"
+
+/* Executable implementations */
+#include "executables/bacon-external-command.h"
+#include "executables/bacon-crispy-command.h"
+#include "executables/bacon-bash-eval.h"
+#include "executables/bacon-alias-exec.h"
+
+/* Boxed types */
+#include "boxed/bacon-token.h"
+#include "boxed/bacon-redirection.h"
+#include "boxed/bacon-completion.h"
+#include "boxed/bacon-pipeline-result.h"
+#include "boxed/bacon-bash-result.h"
+#include "boxed/bacon-structured-data.h"
+
+#undef BACON_INSIDE
+#+end_src
+
+So an external consumer =#include <bacon.h>= once, and the guard
+prevents (with a compile error) accidentally =#include
+<bacon-shell.h>= directly and getting an inconsistent partial view of
+the type system — every internal header is reachable transitively
+through the umbrella, in an order that respects their dependencies
+(types/enums first, then interfaces, then the module system, then core
+objects, then commands/executables, then boxed types).
+
+* A complete minimal embedding example
+
+This was written, compiled, and actually run against the tree's built
+=libbacon-1.0.a= (and, separately, against the installed shared
+library via =pkg-config=, with identical output).
+
+#+begin_src c
+/* embed-test.c - minimal libbacon embedding smoke test */
+#include <bacon.h>
+#include <stdio.h>
+
+int
+main(void)
+{
+    BaconShell *shell;
+    gint status;
+
+    shell = bacon_shell_new(BACON_FLAG_NONE);
+    bacon_shell_register_default_builtins(shell);
+
+    status = bacon_shell_execute_line(shell, "echo hello from embedded bacon; exit 7");
+
+    printf("execute_line returned: %d\n", status);
+    printf("last-exit-code property: %d\n", bacon_shell_get_last_exit_code(shell));
+
+    g_object_unref(shell);
+    return 0;
+}
+#+end_src
+
+Compiled and run two ways, both against this tree's real build:
+
+#+begin_example
+$ gcc -std=gnu89 -o embed-test embed-test.c $(pkg-config --cflags --libs bacon-1.0)
+$ ./embed-test
+hello from embedded bacon
+execute_line returned: 7
+last-exit-code property: 7
+#+end_example
+
+#+begin_example
+$ gcc -std=gnu89 -I src -o embed-test-static embed-test.c \
+      build/release/libbacon-1.0.a \
+      $(pkg-config --cflags --libs glib-2.0 gobject-2.0 gio-2.0 gio-unix-2.0 gmodule-2.0) \
+      -lyaml -ljson-glib-1.0 -lreadline
+$ ./embed-test-static
+hello from embedded bacon
+execute_line returned: 7
+last-exit-code property: 7
+#+end_example
+
+Both runs produced byte-identical output. Note the static link needed
+=-lyaml -ljson-glib-1.0 -lreadline= in addition to the GLib family —
+=libbacon-1.0.a= bundles the crispy and yaml-glib submodule objects
+(no separate =.a= to link for those; they're already inside
+=libbacon-1.0.a=) but does *not* bundle libyaml, json-glib, or
+readline themselves, so those remain external link dependencies for a
+static build. The installed shared library (=.so=) already carries
+its own =DT_NEEDED= entries for those, which is why the pkg-config
+invocation above didn't need to name them explicitly.
+
+A couple of things worth being honest about, since the API made the
+"complete, minimal" framing non-trivial:
+
+- =bacon_shell_new()= alone does *not* register any builtins — =cd=,
+  =echo=, =exit=, etc. all have to be added via
+  =bacon_shell_register_default_builtins(shell)=
+  (=src/core/bacon-builtins.h:24=) before =execute_line= can do
+  anything beyond running external =PATH= binaries. This isn't
+  mentioned in =bacon-shell.h='s docs for =bacon_shell_new()=, so it's
+  easy to embed bacon, call =execute_line("cd /tmp")=, and get
+  "command not found" with no clue why.
+- There is no explicit shell-teardown call beyond the ordinary
+  GObject =g_object_unref()= — no =bacon_shell_free()= /
+  =bacon_shell_destroy()=. That's consistent with GObject convention
+  but worth calling out since some shell libraries expect an explicit
+  shutdown call to flush history/state; here that's presumably done
+  in =finalize()=, not a separate public entry point.
+
+* Public API tour
+
+The signatures below are copied verbatim from the installed headers,
+not retyped from memory.
+
+** =BaconShell= (=src/core/bacon-shell.h=)
+
+#+begin_src c
+BaconShell *bacon_shell_new (BaconFlags flags);
+void        bacon_shell_run (BaconShell *self);
+void        bacon_shell_dispatch_pending_signals (BaconShell *self);
+gint        bacon_shell_execute_line (BaconShell *self, const gchar *text);
+void        bacon_shell_register_builtin (BaconShell *self, const gchar *name, BaconCommand *command);
+BaconExecutable *bacon_shell_lookup_command (BaconShell *self, const gchar *name);
+const gchar *bacon_shell_get_alias (BaconShell *self, const gchar *name);
+void        bacon_shell_set_alias (BaconShell *self, const gchar *name, const gchar *value);
+void        bacon_shell_remove_alias (BaconShell *self, const gchar *name);
+gboolean    bacon_shell_has_alias (BaconShell *self, const gchar *name);
+void        bacon_shell_clear_aliases (BaconShell *self);
+void        bacon_shell_foreach_alias (BaconShell *self, GHFunc func, gpointer user_data);
+void        bacon_shell_foreach_builtin (BaconShell *self, GHFunc func, gpointer user_data);
+gboolean    bacon_shell_source_file (BaconShell *self, const gchar *path, GError **error);
+BaconEnvironment   *bacon_shell_get_environment (BaconShell *self);
+BaconHistory       *bacon_shell_get_history (BaconShell *self);
+BaconJobManager    *bacon_shell_get_job_manager (BaconShell *self);
+BaconModuleManager *bacon_shell_get_module_manager (BaconShell *self);
+BaconConfig        *bacon_shell_get_config (BaconShell *self);
+BaconFlags  bacon_shell_get_flags (BaconShell *self);
+void        bacon_shell_set_flags (BaconShell *self, BaconFlags flags);
+gint        bacon_shell_get_last_exit_code (BaconShell *self);
+void        bacon_shell_set_last_exit_code (BaconShell *self, gint code);
+void        bacon_shell_quit (BaconShell *self);
+gint        bacon_shell_execute_c_block (BaconShell *self, const gchar *code);
+void        bacon_shell_execute_lines (BaconShell *self, gchar **lines);
+gchar      *bacon_shell_generate_c_source (const gchar *code);
+#+end_src
+
+=bacon_shell_run()= is the blocking REPL entry point (readline-driven,
+for a full interactive session); =bacon_shell_execute_line()= is the
+one-shot entry point an embedder will typically use instead, feeding
+one command string at a time and reading =bacon_shell_get_last_exit_code()=
+or the return value for status.
+
+** =BaconParser= (=src/core/bacon-parser.h=)
+
+#+begin_src c
+BaconParser *bacon_parser_new (BaconShell *shell);
+GPtrArray   *bacon_parser_parse (BaconParser *self, ...);
+GPtrArray   *bacon_parser_tokenize (BaconParser *self, ...);
+gchar       *bacon_parser_expand_variables (BaconParser *self, ...);
+long long    bacon_parser_eval_arithmetic (BaconParser *self, ...);
+GPtrArray   *bacon_parser_expand_glob (BaconParser *self, ...);
+gchar       *bacon_parser_expand_tilde (BaconParser *self, ...);
+gchar       *bacon_parser_expand_braces (BaconParser *self, ...);
+gchar       *bacon_parser_expand_history (BaconParser *self, ...);
+#+end_src
+
+(argument lists elided here for brevity — a =BaconShell= already owns
+one parser instance, reachable indirectly through the shell's own
+execution path; constructing a second one via =bacon_parser_new()=
+against the same shell is possible but not a pattern used anywhere in
+this tree, so treat it as unverified territory.)
+
+** =BaconPipeline= (=src/core/bacon-pipeline.h=)
+
+#+begin_src c
+BaconPipeline *bacon_pipeline_new (void);
+void       bacon_pipeline_add_stage (BaconPipeline *self, ...);
+GPtrArray *bacon_pipeline_get_stages (BaconPipeline *self);
+gboolean   bacon_pipeline_get_background (BaconPipeline *self);
+void       bacon_pipeline_set_background (BaconPipeline *self, gboolean background);
+gboolean   bacon_pipeline_get_negate (BaconPipeline *self);
+void       bacon_pipeline_set_negate (BaconPipeline *self, gboolean negate);
+BaconPipelineOperator bacon_pipeline_get_operator (BaconPipeline *self);
+void       bacon_pipeline_set_operator (BaconPipeline *self, BaconPipelineOperator op);
+gint       bacon_pipeline_execute (BaconPipeline *self, ...);
+BaconPipelineResult *bacon_pipeline_get_result (BaconPipeline *self);
+#+end_src
+
+** =BaconEnvironment= (=src/core/bacon-environment.h=)
+
+#+begin_src c
+BaconEnvironment *bacon_environment_new (void);
+const gchar *bacon_environment_get (BaconEnvironment *self, const gchar *name);
+void bacon_environment_set (BaconEnvironment *self, const gchar *name, const gchar *value);
+void bacon_environment_unset (BaconEnvironment *self, const gchar *name);
+void bacon_environment_export (BaconEnvironment *self, const gchar *name);
+void bacon_environment_unexport (BaconEnvironment *self, const gchar *name);
+gboolean bacon_environment_is_exported (BaconEnvironment *self, const gchar *name);
+gchar **bacon_environment_get_environ (BaconEnvironment *self);
+gchar **bacon_environment_to_strv (BaconEnvironment *self);
+gboolean     bacon_environment_is_nameref (BaconEnvironment *self, const gchar *name);
+const gchar *bacon_environment_get_nameref_target (BaconEnvironment *self, const gchar *name);
+void         bacon_environment_set_nameref (BaconEnvironment *self, ...);
+void       bacon_environment_set_array (BaconEnvironment *self, ...);
+GPtrArray *bacon_environment_get_array (BaconEnvironment *self, ...);
+void       bacon_environment_set_array_element (BaconEnvironment *self, ...);
+const gchar *bacon_environment_get_array_element (BaconEnvironment *self, ...);
+guint      bacon_environment_get_array_length (BaconEnvironment *self, ...);
+void       bacon_environment_set_assoc (BaconEnvironment *self, ...);
+GHashTable *bacon_environment_get_assoc (BaconEnvironment *self, ...);
+void       bacon_environment_set_assoc_element (BaconEnvironment *self, ...);
+const gchar *bacon_environment_get_assoc_element (BaconEnvironment *self, ...);
+#+end_src
+
+=bacon_environment_get_environ()= (a real =char **= suitable for
+=execve()=-family calls) and =bacon_shell_get_environment()= are the
+pair an embedder reaches for to inspect or seed the shell's variables
+from host application state before running any command.
+
+* Signals and properties
+
+Enumerated by grepping every =g_signal_new= and
+=g_object_class_install_propert*= call under =src/=. There is no
+"master" catalog elsewhere in the tree — this table is the actual set.
+
+** Signals
+
+| Object | Signal | Signature | Fires when |
+|--------+--------+-----------+------------|
+| =BaconShell= | =command-executed= | =(BaconPipelineResult *result)= | after a command pipeline finishes execution |
+| =BaconShell= | =directory-changed= | =(const gchar *old_path, const gchar *new_path)= | the working directory changes |
+| =BaconShell= | =pre-execute= | =(BaconPipeline *pipeline)= | before a pipeline is executed |
+| =BaconShell= | =post-execute= | =(BaconPipelineResult *result)= | after a pipeline finishes execution |
+| =BaconShell= | =line-received= | =(const gchar *text)= | a line of input is received from the user |
+| =BaconHistory= | =entry-added= | =(const gchar *text)= | a new entry is appended to the history |
+| =BaconJobManager= | =job-started= | =(guint id)= | a new background job is registered |
+| =BaconJobManager= | =job-finished= | =(guint id, gint exit_code)= | a background job exits |
+| =BaconJobManager= | =job-stopped= | =(guint id)= | a job is suspended (e.g. by =SIGTSTP=) |
+| =BaconEnvironment= | =variable-changed= | =(const gchar *name, const gchar *old_value, const gchar *new_value)= | a variable is set or unset (either value may be =NULL=) |
+
+All ten are declared with =G_SIGNAL_RUN_LAST= and no class-handler
+offset (=0=, no default handler, no accumulator/marshaller override
+beyond GLib's generated one) — plain, connect-only signals.
+
+** Properties
+
+| Object | Property | Type | Access |
+|--------+----------+------+--------|
+| =BaconShell= | =history= | object (=BaconHistory=) | read-only |
+| =BaconShell= | =job-manager= | object (=BaconJobManager=) | read-only |
+| =BaconShell= | =module-manager= | object (=BaconModuleManager=) | read-only |
+| =BaconShell= | =flags= | =guint= (=BaconFlags= bitmask) | read/write |
+| =BaconShell= | =last-exit-code= | =gint= | read/write |
+| =BaconBashEval= | =command= | string | (construct — see =bacon-bash-eval.c=) |
+| =BaconAliasExec= | (see =bacon-alias-exec.c=) | | |
+| =BaconCrispyCommand= | =source-path= | string | construct-only |
+| =BaconExternalCommand= | (see =bacon-external-command.c=) | | |
+| =BaconModule= | (see =module/bacon-module.c=) | | |
+
+The =BaconShell= row is the one most relevant to an embedder: connect
+to =notify::last-exit-code= (standard GObject property-change
+notification) as an alternative to polling
+=bacon_shell_get_last_exit_code()= after every =execute_line()= call,
+or bind =flags= to toggle interactive/monitor/errexit-style behavior
+at runtime. The remaining executable-wrapper properties
+(=BaconBashEval=, =BaconAliasExec=, =BaconCrispyCommand=,
+=BaconExternalCommand=) are mostly construct-time plumbing (source
+path, command string) rather than something an embedder observes at
+runtime; =BaconCrispyCommand='s =source-path= is the one worth
+knowing about if you're constructing one directly per the Pattern B
+example in [[file:c-scripting.org][c-scripting.org]].
+
+* Job control and terminal ownership when embedding
+
+This is the sharpest edge in embedding bacon, and it was the subject
+of the most recent commit in this tree, 2998dd0
+(=fix(job-control): prevent SIGTTOU suspension in embedded shells=).
+Its message states the problem plainly:
+
+#+begin_quote
+Require foreground terminal ownership and an ignored SIGTTOU before
+handing off terminal control. Keep background pipeline stages in their
+existing process group and reclaim the terminal only after a
+successful handoff.
+#+end_quote
+
+Before this fix, any code path that did =tcsetpgrp()= to hand the
+controlling terminal to a foreground job checked only =isatty(STDIN_FILENO)=
+— true for *any* process attached to a terminal, including an embedded
+bacon sharing its host application's terminal. If the host process
+group hadn't put =SIGTTOU= to =SIG_IGN=, the kernel would suspend the
+*host* (not just bacon) with =SIGTTOU= the moment bacon tried to steal
+the terminal out from under it, since a background-group process
+calling =tcsetpgrp()= on its controlling terminal is itself a
+=SIGTTOU=-generating action.
+
+The fix adds a single gate, =bacon_terminal_can_handoff()=
+(=src/core/bacon-terminal-private.h=, new in this commit):
+
+#+begin_src c
+static inline gboolean
+bacon_terminal_can_handoff(void)
+{
+    struct sigaction action;
+
+    return tcgetpgrp(STDIN_FILENO) == getpgrp()
+        && sigaction(SIGTTOU, NULL, &action) == 0
+        && action.sa_handler == SIG_IGN;
+}
+#+end_src
+
+and requires it before both =bacon_job_manager_foreground()= (bringing
+a stopped/backgrounded job to the foreground) and
+=bacon_pipeline_execute()="s interactive terminal handoff will touch
+=tcsetpgrp()= at all. The comment above the function spells out the
+embedding-relevant reasoning directly:
+
+#+begin_quote
+A TTY alone does not authorize job control: library callers may share
+their host's terminal, and background shell children inherit its fd.
+Require foreground ownership and the SIGTTOU disposition installed by
+interactive shell entry points. Do not change the host's signal
+policy. Check before handoff; ownership necessarily changes during the
+job.
+#+end_quote
+
+The =bacon-shell.h= doc comment for =bacon_shell_new()= was updated to
+match:
+
+#+begin_quote
+Terminal job control requires an interactive shell (or monitor mode),
+foreground terminal ownership, and SIGTTOU ignored by the caller.
+Setting %BACON_FLAG_INTERACTIVE alone does not change signal handlers
+or authorize taking a terminal from an embedding application.
+#+end_quote
+
+**What this means in practice for an embedder:**
+
+- Passing =BACON_FLAG_INTERACTIVE= (or =BACON_FLAG_MONITOR=) to
+  =bacon_shell_new()= is *not* sufficient, by itself, to get real job
+  control (=fg=, Ctrl-Z suspend/resume, background-then-foreground) —
+  bacon will simply skip the =tcsetpgrp()= handoff and keep the job in
+  its inherited process group if =bacon_terminal_can_handoff()=
+  returns =FALSE=, which it always will unless *you*, the embedding
+  application, have both (a) put your own process in the foreground
+  process group of the terminal you handed bacon, and (b) explicitly
+  set =SIGTTOU= to =SIG_IGN= in your process *before* calling into
+  bacon. Bacon will never do this on your behalf — the comment is
+  explicit that it must not change the host's signal policy.
+- If you don't do that setup, foreground/background job control
+  degrades gracefully rather than suspending your host: pipeline
+  stages stay in their existing process group and the terminal is
+  never touched (=job_control= is computed once per
+  =bacon_pipeline_execute()= call and gates every =setpgid()=/=tcsetpgrp()=
+  in that function — =src/core/bacon-pipeline.c=). You lose real
+  terminal job control (a backgrounded interactive full-screen program
+  launched through the embedded shell won't be able to be
+  =fg='d back to controlling the tty correctly) but you don't get your
+  host process stopped by the kernel.
+- If you *do* want full job control from an embedded shell (e.g. a
+  terminal-emulator-style embedding where bacon genuinely owns the
+  pane's pty), the setup burden is on you: allocate/attach the pty,
+  put your controlling process (or the one about to call into bacon)
+  in the foreground process group of that terminal, install
+  =signal(SIGTTOU, SIG_IGN)= yourself beforehand, and only then drive
+  bacon with =BACON_FLAG_INTERACTIVE | BACON_FLAG_MONITOR=. The new
+  =tests/test-terminal-control.c= (also added in 2998dd0) is worth
+  reading end to end if you're implementing this — it exercises eight
+  scenarios (embedded command, embedded source, embedded pipeline,
+  batch execution, interactive command, interactive pipeline,
+  background job, foreground-a-stopped-job) against a real PTY and
+  checks the literal process-group/foreground-group kernel state after
+  each, which is a more precise spec of the expected behavior than any
+  prose description.
+- The =struct sigaction= check is exact-match on =sa_handler ==
+  SIG_IGN= — a handler function that merely ignores the signal's
+  effect without literally being =SIG_IGN= (e.g. a custom empty
+  handler) will *not* satisfy the gate. It must be the literal
+  =SIG_IGN= sentinel.
+
+* Threading, reentrancy, memory ownership, and introspection
+
+** Threading/reentrancy
+
+Nothing in =BaconShell= or its sub-objects takes an internal lock —
+this is a plain GObject hierarchy with mutable instance state (hash
+tables for aliases/builtins, a =GPtrArray= of function directories,
+etc.), not a thread-safe service object. The safe assumption, absent
+any documented claim otherwise in the headers, is: confine one
+=BaconShell= (and its =BaconEnvironment=/=BaconHistory=/
+=BaconJobManager=/=BaconParser=) to a single thread, the same way you
+would any other non-threadsafe GObject. =bacon_shell_run()= drives its
+own =GMainLoop= (=priv->main_loop=, created in =bacon_shell_new()='s
+init path) — if your embedding application also runs a =GMainLoop=,
+you likely want =bacon_shell_execute_line()= (synchronous, one call
+per command) integrated into your own loop rather than calling
+=bacon_shell_run()= and trying to run two main loops in one thread.
+
+** Memory ownership
+
+Standard GObject/GLib conventions throughout, as documented per-function
+in the headers via gtk-doc =(transfer ...)= annotations:
+=bacon_shell_new()= is =(transfer full)= — you own the returned
+=BaconShell= and must =g_object_unref()= it. Getters like
+=bacon_shell_get_environment()=, =_get_history()=, =_get_job_manager()=,
+=_get_module_manager()=, =_get_config()= are all =(transfer none)= —
+borrowed references owned by the shell, valid for the shell's
+lifetime, not yours to unref. =bacon_shell_lookup_command()= is
+=(transfer full)= — the one shell method here that hands you a
+reference you must release yourself, an easy one to get wrong if
+you're used to the =(transfer none)= pattern of the rest of the
+getters on the same object. =bacon_shell_generate_c_source()= and
+similar string-returning functions are =(transfer full)= =gchar *=,
+freed with =g_free()=, per their doc comments.
+
+** GObject Introspection
+
+=BUILD_GIR=0= by default (=config.mk:48=); building with introspection
+support requires =make BUILD_GIR=1= (and, per =config.mk=, the
+platform-specific =*_DEPS_GIR= packages — =g-ir-scanner=/=g-ir-compiler=
+must be present, configurable via =GIR_SCANNER=/=GIR_COMPILER=). The
+Makefile wires a =gir= target (=gir: $(OUTDIR)/$(GIR_FILE)
+$(OUTDIR)/$(TYPELIB_FILE)=) which, from =config.mk='s naming variables
+(=GIR_NAMESPACE := Bacon=, =GIR_VERSION := $(API_VERSION)= i.e. =1.0=),
+would produce =Bacon-1.0.gir= and =Bacon-1.0.typelib= — letting
+bindings for other GObject-Introspection-aware languages (Python via
+PyGObject, JavaScript via GJS, etc.) call into libbacon without a C
+wrapper. *This was not built or verified in this session* — per the
+task's constraint, =make= was not re-run at the repo root, and
+=BUILD_GIR=1= is not the default build already sitting in
+=build/release/=, so the =.gir=/=.typelib= naming above is read
+directly from the Makefile/config.mk rather than observed on disk;
+treat it as documented-but-unverified.
+
+* Limitations and honest caveats
+
+- The embedding example above required =bacon_shell_register_default_builtins()=
+  as a *second* call after =bacon_shell_new()= to get a working shell
+  — this two-step construction isn't called out in =bacon_shell_new()='s
+  own doc comment, only inferable from =bacon-builtins.h=.
+- There's no dedicated "embedding mode" flag distinct from the
+  existing =BaconFlags= (=BACON_FLAG_LOGIN=, =_INTERACTIVE=, =_POSIX=,
+  =_RESTRICTED=, ... — see =src/bacon-types.h:95-114=); an embedder
+  just picks the ordinary flags that describe the behavior it wants
+  and separately handles the terminal-handoff prerequisites described
+  above if it wants real job control.
+- Static linking pulls in everything =libbacon-1.0.a= bundles
+  (including the crispy and yaml-glib submodules' object code) whether
+  or not your embedding application uses those code paths — there's
+  no way to link a slimmed-down subset of libbacon via the public
+  build system.
+- GIR generation is real in the build system but was not exercised in
+  this session; if GObject-Introspection bindings matter to your
+  embedding use case, build with =BUILD_GIR=1= yourself and confirm
+  the scanner successfully processes every header (13 interfaces + the
+  full core/commands/executables/boxed set is a lot of surface for
+  =g-ir-scanner= to get right on the first try).

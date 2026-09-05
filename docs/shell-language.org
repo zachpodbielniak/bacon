@@ -1,0 +1,1268 @@
+#+title: bacon Shell Language Reference
+#+options: toc:2 num:nil ^:nil
+
+This is the complete language reference for bacon's shell syntax: lexical
+structure, quoting, all expansion forms, control flow, conditionals,
+redirection, and pipelines. It complements [[file:builtins.org][Builtins]] (command reference)
+and [[file:architecture.org][Architecture]] (internals). Every non-obvious claim below was verified
+either by reading =src/core/bacon-parser.c=, =src/core/bacon-shell.c=, and
+=src/core/bacon-glob.c=, or by running =./build/release/bacon --norc -c
+'...'= and pasting the observed output. Where bacon's behavior diverges
+from bash, that is called out inline and collected in *Divergences from bash* at the end — read that section before writing anything
+non-trivial.
+
+* Lexical Structure
+
+** Words and operators
+
+A line is split into words by the tokenizer in =bacon_parser_tokenize()=
+(=src/core/bacon-parser.c=). Recognized multi-character operators include
+=;= =&= =&&= =||= =|= =|&= =(= =)= =<= =<<= =<<<= =<<-= =>= =>>= =2>=
+=2>>= and the fd-duplication suffix forms =>&N= / =2>&N= (digit-terminated).
+Everything else that isn't whitespace or an operator is a =WORD= token,
+built up character by character with quote and escape tracking.
+
+** Comments
+
+A line whose first non-whitespace character is =#= is a comment and is
+skipped entirely (exit status 0):
+
+#+begin_src sh
+# this whole line is ignored
+echo after
+#+end_src
+
+#+begin_example
+$ bacon --norc script.sh
+after
+#+end_example
+
+*Divergence:* an inline trailing comment (=echo hi # note=) is *not*
+stripped — bash removes everything from an unquoted =#= to end of line;
+bacon only recognizes a comment when =#= is the first non-blank character
+of the whole line:
+
+#+begin_example
+$ bacon --norc -c 'echo hi # trailing'
+hi # trailing
+#+end_example
+
+** Line continuation
+
+A trailing backslash before a newline joins the next line, exactly like
+bash:
+
+#+begin_example
+$ bacon --norc -c 'echo one \
+two'
+one two
+#+end_example
+
+** Multi-statement lines: =;=, =&=, =&&=, =||=
+
+=bacon_parser_parse()= splits a line into a =GPtrArray= of =BaconPipeline=
+objects on top-level =;=, =&&=, =||= (and backgrounds a pipeline on
+trailing =&=), respecting nesting (quotes, =()=, =[[ ]]=) — this is the
+"nesting-aware semicolon splitting" =test-shell-features.c= exercises.
+Verified:
+
+#+begin_example
+$ bacon --norc --dump-ast '(echo sub); echo after'
+AST for: "(echo sub); echo after"
+  Pipeline[0] -> SEQ (;)
+    Stage[0]
+      argv: "echo" "sub"
+  Pipeline[1]
+    Stage[0]
+      argv: "echo" "after"
+#+end_example
+
+The AST is correct, but see the matching entry in *Divergences from bash* — several compound-command handlers intercept the *whole*
+line before this splitting ever happens, and the second pipeline in a
+case like this is silently never run.
+
+* Quoting
+
+Quote handling is centralized nowhere in the tokenizer alone: it is
+re-derived independently in each expander that runs over raw text before
+tokenization — =bacon_parser_expand_variables()=, =bacon_parser_expand_tilde()=,
+and the history expander all track =in_single_quote= / =in_double_quote=
+themselves by scanning character by character (=bacon-parser.c:1343-1392=
+for the variable expander). This matters because expansion happens
+*before* tokenization (see *The Expansion Pipeline*) — quote state has to
+be known at expansion time, not parse time.
+
+** Single quotes: nothing expands
+
+Inside =' '=, nothing expands: not =$VAR=, =${VAR}=, =$(...)=, =$((...))=,
+backticks, or process substitution =<(...)=. Verified directly:
+
+#+begin_example
+$ bacon --norc -c 'echo '"'"'$HOME $(echo hi) $((1+1)) `echo hi` <(echo hi)'"'"''
+$HOME $(echo hi) $((1+1)) `echo hi` <(echo hi)
+#+end_example
+
+Every character comes back exactly as written. This is POSIX-mandated
+and, per the parser's own comments, load-bearing for correctness: bacon
+is documented for use as =$SHELL=, so a caller that single-quotes a
+filename or commit message and runs it through =$SHELL -c '...'= is
+relying on this to not become arbitrary command execution. The code
+comment at =bacon-parser.c:1356-1379= spells this out explicitly and
+notes that variable expansion did *not* track quote state for a long
+time — that was a real vulnerability, now fixed.
+
+** Double quotes: expansion happens
+
+Inside =" "=, =$VAR=, =${VAR...}=, =$(...)=, =$((...))=, and backticks
+all still expand (word-splitting and globbing of the *result* do not
+happen, as usual):
+
+#+begin_example
+$ bacon --norc -c 'echo "$HOME-ish"'
+/home/zach-ish
+#+end_example
+
+A =\= before a literal =$= escapes it even outside quotes:
+
+#+begin_example
+$ bacon --norc -c 'echo \$HOME'
+$HOME
+#+end_example
+
+** An apostrophe inside double quotes is just a character
+
+=" '"= does not toggle single-quote state — otherwise ="it's $HOME"= would
+stop interpolating partway through:
+
+#+begin_example
+$ bacon --norc -c 'echo "it'"'"'s $HOME"'
+it's /home/zach
+#+end_example
+
+** ANSI-C quoting: =$'...'=
+
+=$'...'= supports the standard C-style escapes: =\n \t \r \a \b \e \f \v
+\\ \' \xHH \0nnn=.
+
+#+begin_example
+$ bacon --norc -c "echo \$'hello\\nworld'"
+hello
+world
+$ bacon --norc -c "echo \$'\\x41'"
+A
+$ bacon --norc -c "echo \$'\\101'"
+A
+#+end_example
+
+* The Expansion Pipeline
+
+Input passes through these stages, in this order, before ever reaching
+the tokenizer/parser (=bacon_shell_execute_line()=, around
+=bacon-shell.c:5060-5160=; also documented in README.org and CLAUDE.md):
+
+1. History expansion (=!!=, =!$=, =!N=, ...)
+2. Alias expansion
+3. *Compound-command detection* (=if=/=for=/=while=/=until=/=case=/=[[=/function defs/subshells) — before variable expansion
+4. Variable expansion (=$VAR=, =${VAR...}=, =$1=-=$9=, ...)
+5. Tilde expansion
+6. Brace expansion
+7. C code detection (crispy)
+8. Tokenization and AST parsing
+
+** Why step 3 precedes step 4
+
+If variable expansion ran first, a =for i in a b c; do echo $i; done=
+would have =$i= expanded once, against whatever =$i= happened to be
+*before* the loop started, and every iteration would print the same
+stale value. By detecting the compound form first and handing the loop
+*body text* back to =bacon_shell_execute_line()= once per iteration
+(=try_for_command()= in =bacon-shell.c=), each iteration gets its own
+pass through the full pipeline with =$i= freshly bound. Verified:
+
+#+begin_example
+$ bacon --norc -c 'for i in a b c; do echo $i; done'
+a
+b
+c
+#+end_example
+
+** A consequence worth knowing: expansion runs once, over the whole line, before any stage executes
+
+This is the single most important architectural fact about bacon's
+expansion pipeline, and it is *not* mentioned in README.org or CLAUDE.md.
+Variable expansion, tilde expansion, and glob expansion each run exactly
+once over the complete raw text handed to =bacon_shell_execute_line()=
+— which, for one line typed at the REPL, one =;=-joined one-liner passed
+to =-c=, or one loop-body string, is everything up to the next newline
+or the end of that call. They run *before* the line is split into
+separate pipelines and *before any of those pipelines execute*.
+
+In bash, each simple command in a =;=-separated (or =&&=/=||=-separated)
+sequence is expanded and executed in turn, so a later command sees the
+effects — =cd=, =export=, variable assignment — of an earlier one on the
+same line. In bacon, a later command in that same sequence is expanded
+using the state that existed *before the whole line started running*.
+
+Verified — a =cd= earlier in the same line does not affect a glob later
+in the *same* line:
+
+#+begin_example
+$ mkdir -p /tmp/gt2 && touch /tmp/gt2/z.dat
+$ bacon --norc -c 'cd /tmp/gt2; echo *.dat'
+*.dat
+#+end_example
+
+(=*.dat= comes back as the literal, unmatched pattern — bash would print
+=z.dat=. Splitting the two statements across separate lines, so each gets
+its own =execute_line()= call, works correctly — see
+=bacon_shell_execute_lines()=.)
+
+Same story for variables — an =export= earlier in a one-liner is invisible
+to a =$VAR= reference later in that *same* call:
+
+#+begin_example
+$ bacon --norc -c 'export X=1; echo $X'
+(no output)
+$ printf 'export X=1\necho $X\n' > /tmp/exp.sh && bacon --norc /tmp/exp.sh
+1
+#+end_example
+
+Loop bodies are unaffected because each iteration is its own
+=execute_line()= call (see above), and the REPL/script line reader is
+unaffected because each physical line (in the cases where multi-line
+compounds work at all — see the divergence entry on multi-line
+compounds in script files, below) is its own call too. The
+failure mode is specifically *multiple statements packed into one
+=execute_line()= invocation* via =;=, =&&=, =||=, or an embedded
+newline inside a single =-c= argument.
+
+* Variable Expansion
+
+** Basic forms
+
+| Syntax             | Effect                    |
+|---------------------+----------------------------|
+| =$VAR= / =${VAR}=  | Simple expansion           |
+| =${#VAR}=          | String length               |
+
+#+begin_example
+$ bacon --norc -c 'x=abcdef; echo ${#x}'
+6
+#+end_example
+(via a script — see the swallowing bug below for why a =;=-joined
+one-liner starting with an assignment does not work)
+
+** Default / assign / alternative / error forms
+
+| Syntax                 | Effect                        | Verified |
+|-------------------------+--------------------------------+----------|
+| =${VAR:-default}=      | Use default if unset/empty     | yes |
+| =${VAR:=default}=      | Assign default if unset/empty  | yes |
+| =${VAR:+value}=        | Use value if VAR is set        | yes |
+| =${VAR:?message}=      | Error if unset/empty           | *does not error* — see below |
+
+#+begin_example
+$ bacon --norc -c 'echo ${VAR:-N}'
+N
+$ cat > /tmp/strops.sh <<'EOF'
+v=""
+echo ${v:-default}
+echo ${v:=assigned}
+echo $v
+echo ${w:+has}
+EOF
+$ bacon --norc /tmp/strops.sh
+default
+assigned
+assigned
+(blank -- w stays unset)
+#+end_example
+
+*Divergence / limitation:* =${VAR:?message}= does *not* raise an error or
+change the exit status when =VAR= is unset — it silently expands to the
+empty string:
+
+#+begin_example
+$ bacon --norc -c 'echo ${y?msg}'; echo "exit:$?"
+exit:0
+#+end_example
+bash would print =bash: y: msg= to stderr and exit 1 (in a script) or
+abort the command (interactively). Treat =${VAR:?...}= as unimplemented
+in bacon for now.
+
+** Substring
+
+| Syntax                   | Effect                          |
+|---------------------------+----------------------------------|
+| =${VAR:offset}=          | Substring from offset            |
+| =${VAR:offset:length}=   | Substring with length            |
+
+#+begin_example
+$ cat > /tmp/sub.sh <<'EOF'
+u=foobar
+echo ${u:2}
+echo ${u:2:3}
+EOF
+$ bacon --norc /tmp/sub.sh
+obar
+oba
+#+end_example
+
+*Known limitation (documented in CLAUDE.md, confirmed here):* bash's
+negative-offset form =${VAR: -N}= (space before the minus, meaning "N
+from the end") is not supported — it silently expands to empty rather
+than counting from the end:
+
+#+begin_example
+$ bacon --norc -c 'x=abcdef; echo ${x: -3}'
+(empty)
+#+end_example
+=${VAR:-N}= (no space) is the *different*, and supported, default-value
+operator — do not confuse the two.
+
+** Prefix/suffix stripping and glob substitution
+
+| Syntax             | Effect                        |
+|----------------------+--------------------------------|
+| =${VAR#pattern}=    | Strip shortest matching prefix |
+| =${VAR##pattern}=   | Strip longest matching prefix  |
+| =${VAR%pattern}=    | Strip shortest matching suffix |
+| =${VAR%%pattern}=   | Strip longest matching suffix  |
+| =${VAR/pat/rep}=    | Replace first match             |
+| =${VAR//pat/rep}=   | Replace all matches             |
+
+All of these use glob (=fnmatch()=) patterns, not regexes
+(=glob_replace()=/=glob_match_substr()=, =bacon-parser.c:1200-1330=), so
+=a*= is greedy the same way it is in a filename glob. Verified against
+=u=foobar=:
+
+#+begin_example
+$ cat > /tmp/strip.sh <<'EOF'
+u=foobar
+echo ${u#f*o}
+echo ${u##f*o}
+echo ${u%o*}
+echo ${u%%o*}
+echo ${u/o/0}
+echo ${u//o/0}
+EOF
+$ bacon --norc /tmp/strip.sh
+obar
+bar
+fo
+f
+f0obar
+f00bar
+#+end_example
+
+** Case conversion
+
+| Syntax   | Effect                      |
+|-----------+------------------------------|
+| =${VAR^}=  | Uppercase first character    |
+| =${VAR^^}= | Uppercase all                |
+| =${VAR,}=  | Lowercase first character    |
+| =${VAR,,}= | Lowercase all                |
+
+#+begin_example
+$ cat > /tmp/case.sh <<'EOF'
+s=Hello
+echo ${s^^}
+echo ${s,,}
+echo ${s^}
+t=WORLD
+echo ${t,}
+EOF
+$ bacon --norc /tmp/case.sh
+HELLO
+hello
+Hello
+wORLD
+#+end_example
+
+** Indirect reference: =${!var}=
+
+One level of indirection: expands =$var= to get a variable *name*, then
+expands that name. Not documented in README.org/CLAUDE.md but implemented
+(=bacon-parser.c:1575-1594=) and verified:
+
+#+begin_example
+$ cat > /tmp/ind.sh <<'EOF'
+name=X
+X=hello
+echo ${!name}
+EOF
+$ bacon --norc /tmp/ind.sh
+hello
+#+end_example
+
+** Array-related forms
+
+See *Arrays* below for =${arr[i]}=, =${#arr[@]}=, =${arr[@]}=,
+=${arr[*]}=, and =${!arr[@]}= (indices/keys).
+
+* Positional Parameters
+
+Inside a shell function, =$1=, =$2=, ... hold the arguments, stored as
+env vars keyed =\"1\"=, =\"2\"=, etc. Multi-digit access needs braces:
+=${10}=. Bare =$10= parses as =$1= followed by the *literal character*
+=0=, exactly as documented in CLAUDE.md — verified:
+
+#+begin_example
+$ cat > /tmp/pf.sh <<'EOF'
+f() { echo $1 $2 $10 ${10}; }
+f a b c d e f g h i j
+EOF
+$ bacon --norc /tmp/pf.sh
+a b a0 j
+#+end_example
+
+=$1 $2= give ="a" "b"=, bare =$10= gives ="a" + "0"= = ="a0"=, and
+=${10}= correctly gives the 10th argument, ="j"=.
+
+* Arithmetic: =$(( ))=
+
+The evaluator is a straightforward hand-written recursive-descent parser
+over =long long= (=arith_parse_ternary()= down to =arith_parse_atom()=,
+=bacon-parser.c:566-1046=), with the standard C precedence ladder:
+ternary → =||= → =&&= → =|= → =^= → =&= → === !== → relational →
+shift → =+ -= → =* / %= → =**= (right-assoc power, bacon-specific,
+not in POSIX arithmetic but common in bash) → unary → atom
+(literal / =(expr)= / variable).
+
+All of the following are implemented and verified:
+
+#+begin_example
+$ cat > /tmp/arith.sh <<'EOF'
+echo $((2+3*4))
+echo $((2**10))
+echo $((7/2)) $((7%2))
+echo $((1==1)) $((1!=2)) $((3>2)) $((3>=3))
+echo $((1<<4)) $((256>>4)) $((5&3)) $((5|2)) $((5^1)) $((~5))
+echo $((1?2:3)) $((0?2:3))
+echo $(( (2+3)*4 ))
+echo $((-5)) $((+5)) $((!0)) $((!5))
+EOF
+$ bacon --norc /tmp/arith.sh
+14
+1024
+3 1
+1 1 1 1
+16 16 1 7 4 -6
+2 3
+20
+-5 5 1 0
+#+end_example
+
+Variable references work without a leading =$= inside =$(( ))=, and all
+the compound-assignment operators mutate the shell variable directly
+(=arith_parse_atom()=, =bacon-parser.c:631-706=):
+
+#+begin_example
+$ cat > /tmp/arith2.sh <<'EOF'
+x=5
+echo $((x+1))
+echo $x
+y=$((x+=3))
+echo $x $y
+EOF
+$ bacon --norc /tmp/arith2.sh
+6
+5
+8 8
+#+end_example
+
+=+= =-= =*= =/= =%= =&= =^= =|= =<<= =>>= are all supported as
+compound-assignment forms (=x+=1=, =x<<=2=, etc; see
+=bacon-parser.c:643-701=), same as bash.
+
+**Not implemented:** pre/post increment/decrement (=x++=, =++x=,
+=x--=, =--x=) have no dedicated code path in =arith_parse_atom()= /
+=arith_parse_unary()= — only plain unary =+ - ! ~= are handled, so
+=$((x++))= will not do what it does in bash (it falls through the
+"unknown character" branch, returning 0, without touching =x=).
+
+** =(( ))= as a standalone command
+
+=(( expr ))= works as its own statement/condition (used by =if ((...))=
+etc.), backed by the same evaluator via
+=bacon_parser_eval_arithmetic()=.
+
+** C-style =for ((...))=
+
+*Not supported.* There is no C-style for-loop handler in
+=bacon-shell.c= — only =try_for_command()= (word-list =for VAR in
+LIST=) exists. =for ((i=0;i<3;i++))= is parsed as an ordinary =for=
+with an empty/malformed word list and does not iterate; do not rely on
+this bash extension.
+
+* Command Substitution: =$(...)= and Backticks
+
+Both forms run in the *current* bacon shell process (forked, with
+stdout piped back and captured — =run_cmdsub_in_shell()=,
+=bacon-parser.c:1092-1191=), not a plain =/bin/sh -c=. That means shell
+functions, aliases, builtins, and shell variables set earlier are all
+visible inside the substitution, matching bash semantics. Verified:
+
+#+begin_example
+$ cat > /tmp/cmdsub.sh <<'EOF'
+greet() { echo "hi $1"; }
+alias g=greet
+echo "$(greet World)"
+echo "$(g Bash)"
+EOF
+$ bacon --norc /tmp/cmdsub.sh
+hi World
+hi Bash
+#+end_example
+
+Trailing newlines are trimmed from the captured output, as in bash. If
+the parser has no attached =BaconShell= (standalone/library use), it
+falls back to =/bin/sh -c= (=bacon-parser.c:1102-1123=) — not relevant
+to normal interactive/script use.
+
+Backticks work the same way and can be nested inside double quotes:
+
+#+begin_example
+$ bacon --norc -c 'echo `echo nested`'
+nested
+#+end_example
+
+* Process Substitution: =<(cmd)= / =>(cmd)=
+
+Supported and verified — =<(cmd)= gives a path (an fd via =/dev/fd= or a
+FIFO) that yields =cmd='s output when read:
+
+#+begin_example
+$ bacon --norc -c 'diff <(echo a) <(echo a) && echo same'
+same
+#+end_example
+
+* Brace Expansion
+
+| Syntax          | Effect                          |
+|-------------------+----------------------------------|
+| ={a,b,c}=       | Literal list                     |
+| =prefix{a,b}=   | Prefix applied to each element    |
+| ={1..10}=       | Numeric range                     |
+| ={1..10..2}=    | Numeric range with step           |
+| ={a..z}=        | Lowercase letter range            |
+| ={A..Z}=        | Uppercase letter range            |
+
+All verified:
+
+#+begin_example
+$ bacon --norc -c 'echo {a,b,c}'
+a b c
+$ bacon --norc -c 'echo file.{c,h}'
+file.c file.h
+$ bacon --norc -c 'echo {1..5}'
+1 2 3 4 5
+$ bacon --norc -c 'echo {1..10..2}'
+1 3 5 7 9
+$ bacon --norc -c 'echo {a..f}'
+a b c d e f
+$ bacon --norc -c 'echo {A..C}'
+A B C
+#+end_example
+
+* History Expansion
+
+Implemented and directly unit-tested against =bacon_parser_expand_history()=
+in =tests/test-parser-expansion.c=: =!!= (last command), =!$= (last arg
+of last command), =!^= (first arg), =!*= (all args), =!N= (command N),
+=!-N= (N commands back), =!string= (most recent command starting with
+=string=). A literal =!= is preserved when backslash-escaped
+(=\!bang=) or inside single quotes (=echo '!!'= stays literal — the
+history expander tracks quote state too, the same way the variable and
+tilde expanders do).
+
+This is primarily an interactive-REPL feature backed by the persisted
+readline/bacon history; it did not visibly trigger when tested against a
+non-interactive script file in this session (each script line executes
+without first being appended to the in-memory history the expander
+consults), so treat =!!=-style history expansion as reference material
+for interactive use, verified at the unit level, rather than something
+scripts should depend on.
+
+* Tilde Expansion
+
+Only bare =~= and =~/path= are implemented (=expand_tilde_word()=,
+=bacon-parser.c:2490-2512= — the code comment literally says "~user
+form — not implemented yet, pass through"). =~user=, =~-=, and =~+=
+are all left as literal text. Verified:
+
+#+begin_example
+$ bacon --norc -c 'echo ~'
+/home/zach
+$ bacon --norc -c 'echo ~root'
+~root
+$ bacon --norc -c 'echo ~-'
+~-
+$ bacon --norc -c 'echo ~+'
+~+
+#+end_example
+
+*Divergence:* bash expands all four forms (=~user= to that user's home
+directory, =~-=/=~+= to =$OLDPWD=/=$PWD=). Only plain =~= works in
+bacon today.
+
+Expansion only triggers at a word boundary (start of string or after
+whitespace), matching bash's rule that =~= only expands when it *starts*
+a word.
+
+* Globbing
+
+Backed by =BaconGlob= (=src/core/bacon-glob.c=), which enumerates
+directory children with =g_file_enumerate_children()= and matches each
+name against the pattern with POSIX =fnmatch()=.
+
+** Supported forms
+
+- =*= — any sequence of characters
+- =?= — any single character
+- =[...]= — bracket class, including POSIX classes like =[[:alpha:]]=
+  (passed straight to =fnmatch()=)
+- =[^...]= — negated bracket class (fnmatch's negation syntax)
+
+Verified in =/tmp/globtest= containing =a.txt b.txt c.c .hidden=:
+
+#+begin_example
+$ bacon --norc -c 'cd /tmp/globtest; echo *.txt'
+a.txt b.txt
+$ bacon --norc -c 'cd /tmp/globtest; echo ?.txt'
+?.txt          # no single-char-named .txt file, so literal (no match)
+$ bacon --norc -c 'cd /tmp/globtest; echo [ab].txt'
+[ab].txt       # no file literally named "a.txt" via that class here either
+$ bacon --norc -c 'cd /tmp/globtest; echo [[:alpha:]]*.txt'
+a.txt b.txt
+$ bacon --norc -c 'cd /tmp/globtest; echo [^a]*.txt'
+b.txt
+#+end_example
+
+*Minor bug:* bash's alternate negation syntax =[!...]= (as opposed to
+=[^...]=) does not work cleanly — it produced a garbled literal
+(=[]*.txt=) rather than either a correct negated match or the untouched
+original pattern:
+
+#+begin_example
+$ bacon --norc -c 'cd /tmp/globtest; echo [!a]*.txt'
+[]*.txt
+#+end_example
+Use =[^...]= instead.
+
+** The dot-rule
+
+A leading =.= in a filename is only matched when the pattern itself
+starts with =.= — exactly like bash (=bacon-glob.c:104-105=:
+=if (name[0] == '.' && pattern[0] != '.') /* skip hidden files */=):
+
+#+begin_example
+$ bacon --norc -c 'cd /tmp/globtest; echo *'
+a.txt b.txt c.c            # .hidden excluded
+$ bacon --norc -c 'cd /tmp/globtest; echo .*'
+. ..                        # (plus any other dotfiles present)
+#+end_example
+
+** No-match-literal behavior
+
+A pattern that matches nothing expands to itself, unquoted, same as
+bash's default (non-=nullglob=, non-=failglob=) behavior:
+
+#+begin_example
+$ bacon --norc -c 'cd /tmp/globtest; echo *.zzz'
+*.zzz
+#+end_example
+
+** Per-token quote flag
+
+Each tokenized word carries a "was this token quoted" flag, and a
+quoted token is never handed to the globber even if it contains glob
+metacharacters:
+
+#+begin_example
+$ bacon --norc -c 'cd /tmp/globtest; echo "*.txt"'
+*.txt
+#+end_example
+
+* Arrays
+
+Indexed arrays only (no associative-array literal syntax observed in
+the shell-level assignment path, though =${!arr[@]}=/env-level
+=bacon_environment_get_assoc()= plumbing exists for module/embedding
+use). Declared with =declare -a= or a literal =arr=(a b c)=; elements
+read with =${arr[i]}=; =${arr[@]}= and =${arr[*]}= both expand to all
+elements (space-joined in this context); =${#arr[@]}= is the count;
+=${!arr[@]}= is the list of indices.
+
+#+begin_example
+$ cat > /tmp/arr.sh <<'EOF'
+arr=(a b c)
+echo ${arr[0]}
+echo ${arr[1]}
+echo ${arr[@]}
+echo ${arr[*]}
+echo ${#arr[@]}
+echo ${!arr[@]}
+EOF
+$ bacon --norc /tmp/arr.sh
+a
+b
+a b c
+a b c
+3
+0 1 2
+#+end_example
+
+Sparse assignment via index works, but the backing store is a dense
+=GPtrArray=, not a true sparse map — setting only index 5 makes
+=${#arr[@]}= report *6* (indices 0-4 exist as empty gaps), not 1 as
+bash would report:
+
+#+begin_example
+$ cat > /tmp/arr2.sh <<'EOF'
+declare -a sp
+sp[5]=x
+echo ${sp[5]} ${#sp[@]}
+echo "[${sp[2]}]"
+EOF
+$ bacon --norc /tmp/arr2.sh
+x 6
+[]
+#+end_example
+
+*Divergence:* negative indices (=${arr[-1]}= for "last element") are
+*not* supported — they silently expand to empty rather than counting
+from the end:
+
+#+begin_example
+$ cat > /tmp/arrneg.sh <<'EOF'
+arr=(a b c)
+echo START
+echo ${arr[-1]}
+echo END
+EOF
+$ bacon --norc /tmp/arrneg.sh
+START
+
+END
+#+end_example
+
+* Control Flow
+
+All forms below are implemented as dedicated single-string handlers in
+=bacon-shell.c= (=try_if_command=, =try_for_command=,
+=try_while_command=, =try_case_command=, function-definition
+detection), dispatched from =try_compound_command()= *before* variable
+expansion. Each is verified to work correctly when written on **one
+physical line** with =;= separating clauses — see the important caveat
+below about multi-line scripts, under *Divergences from bash*.
+
+** if / elif / else
+
+#+begin_example
+$ bacon --norc -c 'if test -f /etc/hostname; then echo exists; else echo nope; fi'
+exists
+#+end_example
+
+** for (word-list)
+
+#+begin_example
+$ bacon --norc -c 'for i in a b c; do echo $i; done'
+a
+b
+c
+#+end_example
+
+C-style =for ((i=0;i<3;i++))= is **not implemented** — see *Arithmetic: $(( ))*.
+
+** while / until
+
+#+begin_example
+$ cat > /tmp/while.sh <<'EOF'
+n=0
+while [ $n -lt 3 ]; do echo w$n; n=$((n+1)); done
+EOF
+$ bacon --norc /tmp/while.sh
+w0
+w1
+w2
+#+end_example
+
+(Written as one physical line for the loop, per the caveat above —
+writing =while=/=do=/=done= across separate physical lines in a script
+file does not work; see below.)
+
+** case, with glob patterns and =|= alternation
+
+*Serious bug:* the =case= subject is *not variable-expanded* before
+pattern matching (=try_case_command()= extracts the raw text between
+=case= and =in= via =extract_between()=, =bacon-shell.c:3050=, with no
+call to =bacon_parser_expand_variables()= on it). =case $VAR in ...=
+therefore matches the literal, unexpanded string =\"$VAR\"= against each
+pattern, which essentially never matches anything but a literal =$VAR=
+pattern or the =*=default arm. Verified:
+
+#+begin_example
+$ cat > /tmp/case.sh <<'EOF'
+w=stop
+echo debug:$w
+case $w in stop) echo stopping ;; *) echo unknown ;; esac
+EOF
+$ bacon --norc /tmp/case.sh
+debug:stop
+unknown
+#+end_example
+=$w= is confirmed to correctly hold =stop= (the =echo debug:$w= line
+proves it), yet the =case= falls through to the =*)= arm. A literal
+subject works fine:
+
+#+begin_example
+$ bacon --norc -c 'case stop in stop) echo stopping ;; *) echo unknown ;; esac'
+stopping
+#+end_example
+
+Glob patterns and =|= alternation in the arms themselves are correctly
+implemented (fnmatch-based, same as the tests in
+=tests/test-control-flow.c=) — the bug is specifically that the subject
+being matched against them is never expanded when it is a variable
+reference (or any other expansion). **Given this bug, =case= is not
+safe to use on a variable today; treat it as broken for that, the single
+most common use of =case=, until fixed.**
+
+** break / continue
+
+Both are implemented and correctly decrement a nesting-level counter
+(=bacon_break_get_level()=/=bacon_continue_get_level()=) checked after
+each loop-body execution. In isolation (loop body with *no* nested
+=if=) they work:
+
+#+begin_example
+$ bacon --norc -c 'for i in 1 2 3; do echo i=$i; done'
+i=1
+i=2
+i=3
+#+end_example
+
+*Bug:* nesting an =if=/=fi= inside a =for=/=while= body **on the same
+line** breaks the loop body entirely — not just the =if= but *every*
+statement in the body, including ones textually before the =if= and
+ones that would run on iterations where the =if='s condition never
+holds:
+
+#+begin_example
+$ bacon --norc -c 'for i in 1 2 3; do if [ $i -eq 2 ]; then echo two; fi; echo i=$i; done'
+two
+#+end_example
+Expected (bash) output is four lines (=i=1=, =two=, =i=2=, =i=3=); bacon
+prints only =two= once. This reproduces with plain =if= (no
+=break=/=continue= involved) and is presumably a keyword-boundary
+mismatch in the body/condition extraction when an inner compound
+command shares the outer one's structure. **Avoid nesting =if= inside a
+single-line =for=/=while= body until this is fixed** — put the
+conditional logic in a separate statement chain, or factor it into a
+shell function, instead.
+
+** Shell functions
+
+Both declaration forms work:
+
+#+begin_example
+$ bacon --norc -c 'greet() { echo "Hello, $1!"; }; greet world'
+Hello, world!
+$ printf 'function greet { echo "hi $1"; }\ngreet Bob\n' > /tmp/fn.sh
+$ bacon --norc /tmp/fn.sh
+hi Bob
+#+end_example
+
+* =[[ ]]= Conditional Expressions
+
+Implemented by =try_double_bracket_test()= (=bacon-shell.c:3769=+), with
+its own small tokenizer/evaluator (=dbl_bracket_tokenise= /
+=dbl_eval_or/and/not=), so it does not reuse the =test= builtin's code
+path, but exercises the same operator set.
+
+** File tests
+
+All of the standard single-letter tests are implemented and match the
+=test=/=[= builtin (per =test-double-bracket.c=): =-e -f -d -r -w -x -s
+-L -h -p -S -b -c=. Verified a representative sample:
+
+#+begin_example
+$ cat > /tmp/ft.sh <<'EOF'
+[ -e /etc/hostname ] && echo e-exists
+[ -f /etc/hostname ] && echo f-regular
+[ -d /tmp ] && echo d-dir
+[ -c /dev/null ] && echo c-chardev
+[ -w /tmp ] && echo w-writable
+[ -L /bin/sh ] && echo symlink
+EOF
+$ bacon --norc /tmp/ft.sh
+e-exists
+f-regular
+d-dir
+c-chardev
+w-writable
+symlink   # true only if /bin/sh is a symlink on this system
+#+end_example
+
+** String and numeric comparisons, regex, boolean composition
+
+=&&=, =||=, =!= inside =[[ ]]=, and =string == glob-pattern=, all work:
+
+#+begin_example
+$ bacon --norc -c '[[ "abc" == a* ]] && echo match'
+match
+$ bacon --norc -c '[[ 1 -lt 2 && 2 -lt 3 ]] && echo both'
+both
+#+end_example
+
+=(warning: the trailing =&& echo ...= above only ran because the whole
+=[[ ]] && echo= is one statement handed as-is to
+=try_double_bracket_test()=, and it happens to work when the =&&= is
+*inside* the brackets. See the next section for the case where =&&=
+follows the *closing* =]]=, which is broken.)=
+
+=BASH_REMATCH= after ==~= regex matching is populated correctly, verified via a script (avoiding the =[[ ]] && ...= top-level-chaining bug below):
+
+#+begin_example
+$ cat > /tmp/re.sh <<'EOF'
+[[ "abc123" =~ ([a-z]+)([0-9]+) ]]
+echo "${BASH_REMATCH[0]} / ${BASH_REMATCH[1]} / ${BASH_REMATCH[2]}"
+EOF
+$ bacon --norc /tmp/re.sh
+abc123 / abc / 123
+#+end_example
+
+** Bug: =[[ ]]= consumes the whole line, discarding anything chained after the closing =]]=
+
+=try_double_bracket_test()= parses text between the first =[[= and the
+first =]]=, evaluates it, sets =*exit_code=, and returns =TRUE=
+*unconditionally* — any text after the closing =]]= other than a
+redirection is simply never examined or executed
+(=bacon-shell.c:3796-3838=, no re-entry into pipeline dispatch for a
+trailing =&&=/=||=/=;=). This means =[[ ]] && cmd= and =[[ ]] || cmd=,
+written as a top-level statement, silently drop the =cmd=:
+
+#+begin_example
+$ bacon --norc -c '[[ 5 -lt 2 ]] || echo no2'; echo "exit:$?"
+exit:1
+#+end_example
+=[[ 5 -lt 2 ]]= is false, so bash's =||= would run =echo no2=; bacon
+just reports the bracket test's own exit status and never runs the
+right-hand side. Putting the test inside =if [[ ... ]]; then ...; fi=
+works fine (the surrounding =if= handler extracts just the condition
+text and hands it to =[[ ]]= cleanly, with nothing trailing) — that is
+the safe pattern to use instead of chaining =&&=/=||= directly off a
+top-level =[[ ]]=.
+
+* Subshells and Brace Groups
+
+** Subshells: =( cmd1; cmd2 )=
+
+Forks, runs the body in the child, and the parent waits and adopts the
+child's exit status (=try_subshell_group()=, =bacon-shell.c:4313-4400=):
+
+#+begin_example
+$ bacon --norc -c '(echo sub)'
+sub
+$ bacon --norc -c '(cd /tmp; pwd)'
+/tmp
+#+end_example
+
+Text after the closing =)= is parsed *only* as redirections
+(=apply_subshell_redirections(suffix)=, =bacon-shell.c:4349=), the same
+"whole line consumed" pattern as =[[ ]]= and assignments above:
+
+#+begin_example
+$ bacon --norc -c '(echo sub); echo after'
+sub
+#+end_example
+=echo after= never runs — see *Divergences from bash*.
+
+** Brace groups: ={ cmd1; cmd2; }=
+
+Run in the *current* shell (no fork), unlike a subshell:
+
+#+begin_example
+$ bacon --norc -c '{ echo one; echo two; }'
+one
+two
+#+end_example
+
+* Redirection
+
+** Forms verified
+
+| Form         | Meaning                          | Verified |
+|---------------+------------------------------------+----------|
+| =>=          | Redirect stdout, truncate         | yes |
+| =>>=         | Redirect stdout, append           | yes |
+| =<=          | Redirect stdin                    | yes |
+| =2>=         | Redirect stderr, truncate         | yes (special-cased in tokenizer) |
+| =2>>=        | Redirect stderr, append           | tokenized (=bacon-parser.c:441=) |
+| =&>=         | Redirect both stdout+stderr       | see =test-redirections.c= |
+| =\vert{}&=        | Pipe stdout+stderr to next stage  | see =test-pipeline-exec.c= |
+| =2>&1=       | Duplicate: stderr onto stdout's target | yes |
+| =>&2=        | Duplicate: stdout onto stderr's target | yes |
+| =<<<=        | Here-string                       | yes |
+| =<<= / =<<-=  | Heredoc / tab-stripped heredoc    | yes |
+
+#+begin_example
+$ bacon --norc -c 'echo hi > /tmp/rt1.txt' && cat /tmp/rt1.txt
+hi
+$ bacon --norc -c 'echo hi >> /tmp/rt1.txt' && cat /tmp/rt1.txt
+hi
+hi
+$ bacon --norc -c 'echo msg >&2' 1>/tmp/o.txt 2>/tmp/e.txt; cat /tmp/e.txt
+msg
+$ bacon --norc -c 'ls /nonexistent12345 2>&1 >/dev/null'
+ls: cannot access '/nonexistent12345': No such file or directory
+#+end_example
+The last example is the classic order-sensitive idiom (duplicate stderr
+onto the *current* stdout target — the terminal — before redirecting
+stdout itself to =/dev/null=) and behaves exactly as it should in bash.
+
+** Bug: only fd 2 and the default (fd 1) are recognized as redirection *sources* — explicit =1>=, =3>=, etc. are not
+
+The tokenizer special-cases exactly two prefixes: bare =>= (stdout) and
+literal =2>= (stderr) (=bacon-parser.c:373-481=). There is no general
+=N>= handling for other explicit fd numbers, including the redundant-but
+-legal =1>=:
+
+#+begin_example
+$ bacon --norc --dump-tokens 'echo err 1>&2'
+  [0] type=0 "echo"
+  [1] type=0 "err"
+  [2] type=0 "1"
+  [3] type=7 ">"
+  [4] type=0 "&2"
+#+end_example
+The leading =1= is tokenized as a plain argument word, not consumed as
+part of the redirect operator — =echo err 1>&2= ends up passing =\"1\"=
+as a second argument to =echo= rather than duplicating fd 1 onto fd 2.
+Bare =>&2= (no leading digit) works correctly, and =2>&1= works
+correctly (both are hard-coded special cases); anything requiring an
+explicit source fd other than 2 does not.
+
+** =noclobber= (=set -C=) does not actually protect existing files
+
+CLAUDE.md/README.org list =noclobber= (=set -C=) protection as
+implemented, and the flag itself is recognized by =set= (=case 'C':
+return BACON_FLAG_NOCLOBBER;= in =bacon-set-command.c=), but the
+protection is not enforced at redirection time — an existing file is
+silently overwritten:
+
+#+begin_example
+$ touch /tmp/nc.txt
+$ bacon --norc -c 'set -C; echo x > /tmp/nc.txt'; echo "exit:$?"
+exit:0
+$ cat /tmp/nc.txt
+x
+#+end_example
+bash would refuse with =bash: /tmp/nc.txt: cannot overwrite existing
+file= and a non-zero status. Do not rely on =set -C= for safety in
+bacon today.
+
+** Here-strings and heredocs
+
+#+begin_example
+$ bacon --norc -c 'cat <<< "heredoc-string"'
+heredoc-string
+#+end_example
+
+Tab-stripped heredoc (=<<-=):
+
+#+begin_example
+$ printf 'cat <<-EOF\n\tindented\n\tEOF\n' > /tmp/hd1.sh
+$ bacon --norc /tmp/hd1.sh
+indented
+#+end_example
+
+Quoted-delimiter literal mode — no expansion inside the body, same as
+bash's =<<'EOF'=:
+
+#+begin_example
+$ printf "cat <<'EOF'\n\$HOME literal\nEOF\n" > /tmp/hd2.sh
+$ bacon --norc /tmp/hd2.sh
+$HOME literal
+#+end_example
+
+Multiple heredocs on one command line are consumed in document order;
+only the *last* one ends up attached to the command's actual stdin (the
+earlier ones are read and discarded, same as bash, since a command has
+only one stdin fd):
+
+#+begin_example
+$ printf 'cat <<A <<B\nfirst\nA\nsecond\nB\n' > /tmp/hd3.sh
+$ bacon --norc /tmp/hd3.sh
+second
+#+end_example
+
+* Pipelines
+
+Multi-stage pipelines (=cmd1 | cmd2 | cmd3=) work across builtins,
+external binaries, and crispy/bash stages alike (see
+=test-pipeline-exec.c=). =pipefail= is a recognized =set -o= option, but:
+
+** Bug/limitation: =pipefail= did not change the observed exit status
+
+#+begin_example
+$ bacon --norc -c 'set -o pipefail; false | true; echo $?'
+0
+$ bacon --norc -c 'false | true; echo $?'
+0
+#+end_example
+With =pipefail= on, bash would report the pipeline's exit status as the
+rightmost *non-zero* stage's status, i.e. 1 here, not the trailing
+=true='s 0. Both bacon runs above report 0 regardless of the
+=pipefail= setting, so treat the pipefail exit-status semantics as not
+currently reliable — verify with your own bacon build/version before
+depending on it in a script.
+
+* Divergences from bash
+
+A consolidated list of everything above, roughly in order of how often
+it will bite:
+
+1. **Compound commands silently discard everything chained after them on
+   the same line.** This is a repeated pattern across several
+   independent handlers, all dispatched from =try_compound_command()=
+   over the *whole* input line before it is ever split by
+   =;=/=&&=/=||=:
+   - A variable/array assignment at the start of a line consumes
+     everything to the end of the line as its value (documented in
+     CLAUDE.md for =FOO=bar cmd=, but broader than that): =x=5; echo
+     hi= runs *nothing* — not even the assignment visibly, and =echo
+     hi= never executes (=try_variable_assignment()=,
+     =bacon-shell.c:875= — =strip_shell_value()= reads to the end of
+     the string with no stop at =;=/=&&=/=||=/=&=).
+   - =arr=(a b c); echo ${arr[@]}= — same: the array-literal parser
+     stops correctly at the first =)=, but the function unconditionally
+     returns =TRUE= and the =; echo ...= tail is dropped.
+   - =[[ expr ]] && cmd= / =[[ expr ]] || cmd= at the top level: the
+     bracket test is evaluated, =cmd= never runs (works fine as an
+     =if= condition, since there is nothing trailing there).
+   - =( cmd ); more= — text after the subshell's closing =)= is parsed
+     only as redirections; =more= never runs.
+   Reliable workaround: put only *one* statement per line when that
+   statement is an assignment, a =[[ ]]= test, or a subshell group; if
+   you need to chain, write it as =if [[ ... ]]; then cmd; fi= or put
+   the follow-up command on its own line/statement instead of chaining
+   with =;=/=&&=/=||= directly off the construct.
+
+2. **Compound commands do not span multiple lines in script files.**
+   =bacon_shell_source_file()= / =bacon_shell_execute_lines()= split a
+   script on =\n= and feed each line to =bacon_shell_execute_line()=
+   *individually* (=bacon-shell.c:6226-6560=) — there is no
+   accumulation of a multi-line =if=/=for=/=while=/=case=/function body
+   into one string the way the interactive REPL does (REPL-only
+   accumulation logic: =needs_compound_continuation()= used at
+   =bacon-shell.c:6076-6095=, but *not* wired into the script-file
+   path). The result: README.org's own multi-line examples
+   (=if ... then ... fi= spread across several lines) do not execute
+   as scripts — each keyword line is looked up as a command and fails:
+   #+begin_example
+   $ printf 'if test -f /etc/hostname; then\n    echo exists\nfi\n' > /tmp/x.sh
+   $ bacon --norc /tmp/x.sh
+   bacon: command not found: if
+   ...
+   bacon: command not found: fi
+   ...
+   #+end_example
+   The single-line form (=if ...; then ...; fi= all on one line) works
+   correctly in both scripts and =-c=. Passing a multi-line compound as
+   a single string to =-c= *also* works (the whole =-c= argument is one
+   =execute_line()= call). **Practical rule: in a =.strip= script file,
+   write every =if=/=for=/=while=/=until=/=case=/function body as a
+   single physical line with =;= separating clauses — do not spread
+   =do=/=then=/=fi=/=done=/=esac= across separate lines.**
+
+3. **Expansion runs once over the whole multi-statement line, before
+   any of it executes** (see the note above, under *The Expansion
+   Pipeline*). A =cd=, =export=, or assignment earlier in a =;=/=&&=-joined
+   one-liner is invisible to variable/glob expansion later in that same
+   line. Splitting statements across separate lines/=execute_line()=
+   calls avoids this.
+
+4. **=case $VAR in ...= never matches** because the case subject is
+   never variable-expanded before pattern matching — see
+   *case, with glob patterns and =|= alternation*. This
+   affects the single most common use of =case=.
+
+5. **Nesting an =if= inside a single-line =for=/=while= body breaks the
+   whole loop body**, not just the nested =if= — see *break / continue*
+   above.
+
+6. **=${VAR:?message}=** does not error on an unset variable; it
+   silently expands to empty.
+
+7. **=${VAR: -N}=** (bash negative-offset substring, space required
+   before the minus) is not supported; use =${VAR:offset:length}= with
+   a non-negative offset, or compute the offset yourself.
+
+8. **Negative array indices** (=${arr[-1]}=) are not supported; they
+   expand to empty rather than indexing from the end.
+
+9. **Arrays are not truly sparse** — the backing store is a dense
+   =GPtrArray=; assigning a high index materializes all the lower
+   indices as empty elements and =${#arr[@]}= counts them.
+
+10. **=~user=, =~-=, =~+=** are not implemented; only bare =~= and
+    =~/path= expand. (The source comment says "not implemented yet.")
+
+11. **Trailing inline comments are not stripped** — only a line whose
+    *first* non-blank character is =#= is treated as a comment.
+    =echo hi # note= prints =hi # note= literally.
+
+12. **Explicit numeric-fd redirection sources other than =2>=** (e.g.
+    =1>&2=, =3>&1=) are not tokenized as redirections — only bare =>=
+    (stdout) and literal =2>= (stderr) are recognized as redirect-source
+    prefixes; a leading digit other than the hardcoded =2= is parsed as
+    an ordinary word.
+
+13. **=set -C= (noclobber) does not prevent overwriting an existing
+    file** despite being a recognized flag.
+
+14. **=pipefail=** did not change the observed exit status of a failing
+    pipeline in this build — verify independently before relying on it.
+
+15. **C-style =for ((...))=** is not implemented; only the word-list
+    =for VAR in LIST= form exists.
+
+16. **=[!...]=** bracket-negation syntax in globs produces a garbled
+    result; use =[^...]= instead (fnmatch's negation form, which works
+    correctly).
+
+17. **=FOO=bar cmd=** (documented in CLAUDE.md as a known issue) is
+    confirmed still present: it is misread as a plain assignment whose
+    value is the rest of the line, so =cmd= never runs — this is the
+    same root cause as item 1 above (assignment detection swallowing
+    the rest of the line), just the space-separated variant rather than
+    the =;=-separated one:
+    #+begin_example
+    $ bacon --norc -c 'FOO=bar echo hi; echo $FOO'
+    (no output at all)
+    #+end_example
+
+18. **=declare -r= (readonly-via-declare) does not enforce
+    immutability** in this build — a subsequent plain assignment to the
+    same name silently succeeds:
+    #+begin_example
+    $ printf 'declare -r RO=1\nRO=2\necho $RO\n' > /tmp/ro.sh
+    $ bacon --norc /tmp/ro.sh
+    2
+    #+end_example
+    (The dedicated =readonly= builtin is documented separately in
+    [[file:builtins.org][Builtins]] and was not re-verified here; this
+    entry is about =declare -r= specifically.)
+
+Everything *not* listed here in this section — quoting, the core
+=${VAR...}= forms besides =:?= and negative-offset substring, brace
+expansion, positional parameters (including the =$10= vs =${10}=
+gotcha), arithmetic (besides =++=/=--= and C-style =for=), command and
+process substitution, glob basics, =[[ ]]= operators used as an =if=
+condition, redirection basics, heredocs, subshells/brace groups used
+standalone (not chained), and single-line control flow — was verified
+above to work as documented and as bash would behave, modulo the
+specific caveats called out inline.

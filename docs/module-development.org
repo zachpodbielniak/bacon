@@ -1,0 +1,1289 @@
+#+title: bacon Module Development and Extensibility Guide
+#+options: toc:3 num:nil ^:nil
+
+This is the reference for extending bacon: writing loadable =.so=
+modules, and the other three ways to extend the shell (builtins,
+=BaconExecutable= implementations, boxed types). Every claim below is
+checked against source; citations are ~file:LINE~. A verification log
+with the exact commands used to build and load a real module is at the
+end of the conversation this document was produced in, not in this
+file.
+
+* Overview: what a module is
+
+A bacon module is a shared object (=.so=) that exports exactly one
+required C symbol:
+
+#+begin_src c
+G_MODULE_EXPORT GType bacon_module_register(void);
+#+end_src
+
+verified at src/module/bacon-module-manager.h:50-60 (the
+~BaconModuleRegisterFunc~ typedef) and called at
+src/module/bacon-module-manager.c:427-428. The function takes no
+arguments and returns the ~GType~ of a concrete ~BaconModule~
+subclass (a final ~GObject~ type registered with
+~G_DEFINE_FINAL_TYPE~ or ~G_DEFINE_FINAL_TYPE_WITH_CODE~, the latter
+used to also implement one or more of the 13 hook ~GInterface~ types
+described below).
+
+There is no ~BaconModuleInfo~-returning entry point despite
+~BaconModuleInfo~ existing as a boxed type
+(src/module/bacon-module-info.h:33-41, fields ~name~, ~description~,
+~version~, ~author~). Nothing in
+src/module/bacon-module-manager.c calls
+~bacon_module_info_new()~ or looks for a second exported symbol —
+~BaconModuleInfo~ is a plain boxed type a module (or the shell) can
+construct and pass around internally, but it plays no role in the
+load protocol. **The only required export is
+~bacon_module_register~.** Do not invent a second entry point.
+
+The loader's exact steps (src/module/bacon-module-manager.c:363-461,
+function ~bacon_module_manager_load_module()~):
+
+1. ~g_module_open(path, G_MODULE_BIND_LAZY | G_MODULE_BIND_LOCAL)~ —
+   note ~G_MODULE_BIND_LOCAL~: each module's symbols, including its
+   own ~bacon_module_register~, are kept out of the process-global
+   symbol table, so ~dlsym~ resolves the *correct* module's entry
+   point even with many modules loaded (line ~373~).
+2. ~g_module_symbol(gmod, "bacon_module_register", ...)~ — missing
+   symbol is ~BACON_MODULE_ERROR_SYMBOL~ (lines 411-424).
+3. Call the resolved function to get a ~GType~.
+4. ~g_type_is_a(module_type, BACON_TYPE_MODULE)~ — a type that isn't
+   a ~BaconModule~ subclass is ~BACON_MODULE_ERROR_TYPE~ (lines
+   429-439).
+5. ~g_object_new(module_type, NULL)~ to instantiate.
+6. ~bacon_module_manager_register()~ — duplicate module *name*
+   (from ~bacon_module_get_name()~) is ~BACON_MODULE_ERROR_REGISTER~
+   (lines 445-457).
+7. ~g_module_make_resident(gmod)~ — the library is **never unloaded**
+   for the lifetime of the process, even if you later
+   ~bacon_module_manager_unregister()~ it (line 460, comment at
+   src/module/bacon-module-manager.c:83-84). There is no unload path.
+
+Because the module is never dlclose'd and every symbol it needs from
+bacon core resolves against the running executable itself (not
+against ~libbacon-1.0.so~ — modules do not link against that library
+at build time, see below), the =bacon= binary is linked with
+~-Wl,-export-dynamic~ (rules.mk:85) so that every ~bacon_*~ symbol in
+the statically-linked core is visible to ~dlsym~ from inside a
+module's ~G_MODULE_BIND_LOCAL~ handle.
+
+* Module discovery: search paths and precedence
+
+Verified end-to-end in ~create_shell()~, src/main.c:255-322. In
+**load order** (each directory is scanned for =*.so= files and every
+one is loaded via ~bacon_module_manager_load_from_directory()~,
+src/module/bacon-module-manager.c:465-509):
+
+1. ~BACON_DEV_MODULE_DIR~ — src/main.c:269-271, only if the directory
+   exists.
+2. ~BACON_MODULEDIR~ — src/main.c:275-293, skipped if
+   ~realpath()~-equal to the dev dir (avoids double-loading and the
+   resulting "duplicate name" warning during development).
+3. The ~-M~/~--module-dir~ CLI flag (~opt_module_dir~,
+   src/main.c:154-157) — src/main.c:298-322, skipped if
+   ~realpath()~-equal to either of the above.
+
+All loaded modules are then activated in one pass:
+~bacon_module_manager_activate_all(mm)~ (src/main.c:325).
+
+**~BACON_DEV_MODULE_DIR~ and ~BACON_MODULEDIR~ are compile-time C
+macros, not environment variables.** They come from
+~-D~ flags baked in at build time:
+
+#+begin_src makefile
+CFLAGS_BASE += -DBACON_MODULEDIR=\"$(MODULEDIR)\"          # config.mk:85
+CFLAGS_BASE += -DBACON_DEV_MODULE_DIR=\"$(CURDIR)/$(OUTDIR)/modules\"  # config.mk:88
+#+end_src
+
+~MODULEDIR~ defaults to ~$(LIBDIR)/bacon/modules~ (config.mk:31,
+typically =/usr/local/lib64/bacon/modules= or
+=/usr/local/lib/bacon/modules= depending on the lib/lib64 autodetect
+at config.mk:26). ~BACON_DEV_MODULE_DIR~ is always
+=<repo>/build/<debug|release>/modules= for that particular build.
+There is **no runtime environment variable** named
+~BACON_MODULEDIR~ or ~BACON_DEV_MODULE_DIR~ — grepping the whole
+source tree for ~g_getenv("BACON~ finds only ~BACON_ENV~
+(src/main.c:392) and ~BACON_ARGS~ (src/main.c:914), neither of which
+is module-related. If you want a documentation-time environment
+variable for module search paths, it does not exist yet; use ~-M~.
+
+**A ~BaconConfig~ object with a third, unused, module-path list
+exists** (src/core/bacon-config.c:88-101,
+~bacon_config_get_module_paths()~ at line 309): it seeds
+~BACON_MODULEDIR~, then ~$HOME/.bacon/modules~ (not an XDG data
+directory — a flat dotfile, line 93-97), then ~BACON_DEV_MODULE_DIR~,
+and ~bacon_config_load_from_file()~ can append more via a
+~module_path=~ key (line 177). **This list is never consulted by the
+loader.** ~bacon_config_get_module_paths()~ has no caller anywhere in
+=src/= or =tests/= outside its own header/implementation — confirmed
+by grep. Do not tell users to drop modules in =~/.bacon/modules= and
+expect them to load; only the three paths in the list above (dev
+dir, ~BACON_MODULEDIR~, ~-M~) are ever scanned. This looks like a
+half-wired feature; see the bug list at the end.
+
+* Module lifecycle
+
+#+begin_example
+dlopen (G_MODULE_BIND_LAZY | G_MODULE_BIND_LOCAL)
+  -> resolve "bacon_module_register"
+  -> call it -> GType
+  -> g_type_is_a(..., BACON_TYPE_MODULE)?
+  -> g_object_new(type)                     [instantiate]
+  -> bacon_module_manager_register()        [name uniqueness + hook-chain wiring]
+  -> g_module_make_resident()               [never dlclose'd]
+  -> ... (all modules loaded from all 3 dirs) ...
+  -> bacon_module_manager_set_config()      [if the shell distributes one; calls configure() on each]
+  -> bacon_module_manager_activate_all()    [activate() on every registered module]
+  -> ... shell runs, dispatching hooks ...
+  -> bacon_module_manager_deactivate_all()  [on shutdown, if called]
+#+end_example
+
+~bacon_module_configure(module, config)~ (src/module/bacon-module.h:97-108)
+forwards an opaque, module-defined ~gpointer~ blob — the manager does
+not interpret it, just calls ~klass->configure()~ if the subclass
+implemented it (~bacon_module_manager_set_config()~,
+src/module/bacon-module-manager.c:658-671 iterates every registered
+module unconditionally, calling ~configure~).
+
+~bacon_module_activate()~ (src/module/bacon-module.c:215-241) is a
+no-op if already active, and asserts ~klass->activate != NULL~ — **every
+concrete module must override ~activate~**, ~deactivate~ is optional
+(NULL-checked, src/module/bacon-module.c:257-259). Only *active*
+modules are considered during hook dispatch — every dispatch function
+in bacon-module-manager.c checks
+~bacon_module_is_active(entry->module)~ and skips inactive ones (e.g.
+src/module/bacon-module-manager.c:779-780).
+
+Registering hooks is automatic and interface-driven: when you call
+~bacon_module_manager_register()~, ~register_module_hooks()~
+(src/module/bacon-module-manager.c:196-221) walks a static table
+mapping each ~GInterface~'s ~GType~ to one or more
+~BaconHookType~ chains and inserts the module wherever
+~g_type_is_a(module_type, iface_type)~ holds. **You never register
+hooks by hand** — implementing the interface via
+~G_IMPLEMENT_INTERFACE~ in your ~G_DEFINE_FINAL_TYPE_WITH_CODE~ call
+is both necessary and sufficient.
+
+* Priority and dispatch semantics
+
+Priority is a plain ~gint~ GObject property, ~"priority"~
+(src/module/bacon-module.h:111-132), default
+~BACON_MODULE_PRIORITY_NORMAL~ = 0 (src/bacon-enums.h:107,
+src/module/bacon-module.c:210). Named constants
+(src/bacon-enums.h:104-110):
+
+| Constant                          | Value |
+|------------------------------------+-------|
+| ~BACON_MODULE_PRIORITY_FIRST~/~HIGHEST~ | -1000 |
+| ~BACON_MODULE_PRIORITY_HIGH~        |  -100 |
+| ~BACON_MODULE_PRIORITY_NORMAL~      |     0 |
+| ~BACON_MODULE_PRIORITY_LOW~         |   100 |
+| ~BACON_MODULE_PRIORITY_LAST~/~LOWEST~   |  1000 |
+
+*Lower runs first.* Each hook chain is a ~GPtrArray~ of
+~{module, cached_priority}~ pairs, re-sorted with
+~g_ptr_array_sort()~ every time an entry is inserted
+(~sort_hook_list()~, src/module/bacon-module-manager.c:170-221). Set
+priority with ~bacon_module_set_priority()~ *before* the module is
+registered — the docstring (src/module/bacon-module.h:121-131)
+explicitly warns that changing it after registration does not
+re-sort existing chains (the cached priority in the ~BaconHookEntry~
+is a snapshot taken at ~register_module_hooks()~ time, line 210 of
+the .c file).
+
+~tests/test-module-dispatch.c~ is ground truth for ordering and
+consumption. It builds inline ~BaconModule~ subclasses per interface
+and asserts against a global call-order counter
+(~g_call_counter~, tests/test-module-dispatch.c:67). Confirmed by
+~test_priority_order~ (tests/test-module-dispatch.c:682-706): setting
+priority -100 vs 100 makes the low-priority module's
+~call_order == 1~ and the high-priority module's ~call_order == 2~.
+
+Two dispatch families:
+
+- **Consumable / first-claim**: the manager walks the sorted chain
+  and stops at the first *active* module whose vfunc returns a
+  non-NULL/TRUE "claimed" result; later modules in the chain are
+  never called for that event. Applies to: input filter (first
+  non-NULL string wins,
+  src/module/bacon-module-manager.c:762-793), command interceptor
+  (first TRUE wins, lines 796-825), output filter (first non-NULL
+  wins, lines 828-859), error handler (first TRUE wins, lines
+  862-892, comment at 878-882 makes the semantics explicit), signal
+  handler (first TRUE wins, lines 895-928, comment at 913-919 notes
+  dispatch normally happens from a self-pipe-drained safe context,
+  not the raw signal handler).
+- **Non-consumable / broadcast**: every active module in the chain is
+  called, in priority order, and results (if any) are accumulated.
+  Applies to: prompt provider (segments concatenated into a
+  ~GPtrArray~, lines 931-961), completion provider (candidates from
+  every provider merged into one ~GPtrArray~, lines 964-1006),
+  directory-changed, variable-changed, job started/finished/stopped,
+  pipeline-stage started/completed, startup, shutdown (all call every
+  active module unconditionally, lines 1009 onward).
+
+** Which hooks the shipped shell core actually fires
+
+This matters more than it should, and CLAUDE.md/README do not
+mention it. Grepping every call site of each
+~bacon_module_manager_dispatch_*~ function outside
+=src/module/bacon-module-manager.c= itself:
+
+| Dispatch function                      | Called from core?                          |
+|-----------------------------------------+---------------------------------------------|
+| ~dispatch_command_interceptor~          | Yes — src/core/bacon-shell.c:5413            |
+| ~dispatch_prompt~                       | Yes — src/core/bacon-shell.c:5932            |
+| ~dispatch_completion~                   | Yes — src/core/bacon-tab-complete.c:1157     |
+| ~dispatch_error~                        | Yes — src/core/bacon-shell.c:5369, 5468      |
+| ~dispatch_signal~                       | Yes — src/core/bacon-shell.c:5714             |
+| ~dispatch_startup~                      | Yes — src/main.c:1048, src/core/bacon-shell.c:5806 |
+| ~dispatch_shutdown~                     | Yes — src/core/bacon-shell.c:6210 (**only reached from the interactive REPL loop's fall-through after it exits — see caveat below**) |
+| ~dispatch_input_filter~                 | **No call site outside the manager itself** |
+| ~dispatch_output_filter~                | **No call site outside the manager itself** |
+| ~dispatch_directory_changed~            | **No call site outside the manager itself** |
+| ~dispatch_variable_changed~             | **No call site outside the manager itself** |
+| ~dispatch_job_started/finished/stopped~ | **No call site outside the manager itself** |
+| ~dispatch_pipeline_stage_started/completed~ | **No call site anywhere, and see below — worse than unfired** |
+
+Verified live: a module implementing ~BaconDirectoryHook~, loaded
+and activated in a real bacon process, receives *zero* calls to
+~on_directory_changed~ across ~cd~, script execution, and piped
+stdin — see the tutorial build/run log at the end. ~BaconInputFilter~,
+~BaconOutputFilter~, ~BaconVariableHook~, and ~BaconJobHook~ are in
+the same position by inspection (no call site exists to reach them).
+
+~bacon_shell_execute_line()~ (the ~-c~ path,
+src/main.c:1083-1086) and the piped-stdin script path
+(src/main.c:1096-1116) both return before ever calling
+~bacon_shell_run()~ — the function containing the *only*
+~dispatch_shutdown~ call in the shell's normal control flow
+(src/core/bacon-shell.c:6208-6210, at the tail of the interactive
+REPL's ~while~ loop). So shutdown hooks fire for a real interactive
+session but *not* for ~bacon -c '...'~ or ~script.strip~/piped-stdin
+execution. Startup hooks, by contrast, are dispatched unconditionally
+early in ~main()~ (src/main.c:1044-1049) *and* again inside
+~bacon_shell_run()~ for interactive sessions (src/core/bacon-shell.c:5806)
+— the second call is safe only because ~bacon_shell_register_builtin()~
+is idempotent (~g_hash_table_replace~); a module's own ~on_startup~
+is not automatically idempotent and may run twice in an interactive
+session. Write it that way defensively.
+
+*** BaconPipelineObserver is entirely inert
+
+~BaconPipelineObserver~ (src/interfaces/bacon-pipeline-observer.h)
+is implemented by the shipped ~timer~ module
+(modules/timer/bacon-timer-module.c) expecting
+~on_stage_started~/~on_stage_completed~ to fire around every pipeline
+stage. It never will, for two independent reasons, both verified
+against src/module/bacon-module-manager.c:
+
+1. The interface-to-hook mapping table, ~interface_hook_map[]~
+   (src/module/bacon-module-manager.c:92-107), has **no entry** for
+   ~bacon_pipeline_observer_get_type~. ~register_module_hooks()~ only
+   inserts a module into ~hook_lists[h]~ if its type matches an entry
+   in that table — so a ~BaconPipelineObserver~ module is never
+   placed in ~hook_lists[BACON_HOOK_PIPELINE_STAGE]~ at all,
+   regardless of what interfaces it implements.
+2. Even if it were registered by hand, nothing calls
+   ~bacon_module_manager_dispatch_pipeline_stage_started()~ or
+   ~..._completed()~ from anywhere in =src/core/=.
+
+Net effect: the ~timer~ module currently never shows an elapsed-time
+prompt segment in a real bacon session, because its
+~on_stage_started~/~on_stage_completed~ vfuncs are simply never
+invoked. See the bug list at the end.
+
+* The 13 hook GInterfaces
+
+Every interface follows the same shape: a
+~G_DECLARE_INTERFACE~-declared GObject interface with one vtable
+struct (~Bacon<Name>Interface~, one ~GTypeInterface parent_iface~
+plus function pointers) and a public wrapper function per vfunc that
+does the vtable lookup. Implement an interface in a module by adding
+a ~G_IMPLEMENT_INTERFACE(BACON_TYPE_<NAME>, my_module_<name>_iface_init)~
+clause to your ~G_DEFINE_FINAL_TYPE_WITH_CODE~ and filling in the
+vtable inside that ~iface_init~ function — see the ~timer~ module
+(modules/timer/bacon-timer-module.c:37-46, 141-175) for the two-
+interface pattern.
+
+** BaconStartupShutdown
+
+src/interfaces/bacon-startup-shutdown.h:35-46:
+
+#+begin_src c
+struct _BaconStartupShutdownInterface
+{
+    GTypeInterface parent_iface;
+
+    void (*on_startup)  (BaconStartupShutdown *self, gpointer shell);
+    void (*on_shutdown) (BaconStartupShutdown *self, gpointer shell);
+};
+#+end_src
+
+Both return ~void~; ~shell~ is the ~BaconShell*~, passed as
+~gpointer~ (no ownership transfer either direction). Fires: startup —
+early in ~main()~ for every mode, and again inside
+~bacon_shell_run()~ for interactive sessions (see caveat above:
+possible double-fire, write ~on_startup~ idempotently). Shutdown —
+only when ~bacon_shell_run()~'s REPL loop exits normally (real
+interactive sessions; not ~-c~, not piped-stdin/script mode). Real
+examples (confirmed by grep — five of the shipped modules implement
+it): ~dbus~ (modules/dbus/bacon-dbus-module.c) connects to the
+session bus on startup; ~fzf~, ~sudo_bang~, ~systemd~, and
+~typo_correction~ also implement it, typically to lazily probe for
+an external binary/cache once rather than on every invocation.
+
+Minimal implementation:
+
+#+begin_src c
+static void
+my_module_on_startup(BaconStartupShutdown *self, gpointer shell)
+{
+    (void)self; (void)shell;
+    g_message("my-module: hello");
+}
+static void
+my_module_on_shutdown(BaconStartupShutdown *self, gpointer shell)
+{
+    (void)self; (void)shell;
+    g_message("my-module: bye");
+}
+static void
+my_module_startup_shutdown_init(BaconStartupShutdownInterface *iface)
+{
+    iface->on_startup  = my_module_on_startup;
+    iface->on_shutdown = my_module_on_shutdown;
+}
+#+end_src
+
+** BaconPromptProvider
+
+src/interfaces/bacon-prompt-provider.h:33-41:
+
+#+begin_src c
+struct _BaconPromptProviderInterface
+{
+    GTypeInterface parent_iface;
+
+    gchar * (*render_prompt) (BaconPromptProvider *self, gpointer shell);
+};
+#+end_src
+
+~render_prompt~ returns ~(transfer full)~ — the string is
+~g_free()~'d by the caller. Concretely: in
+~bacon_module_manager_dispatch_prompt()~
+(src/module/bacon-module-manager.c:941-961) every non-NULL segment
+returned is added directly (not copied again) into a ~GPtrArray~
+created with ~g_ptr_array_new_with_free_func(g_free)~ — so the
+module hands over ownership and must not free or reuse the string
+afterward. A ~NULL~ return means "no segment this round" and is
+silently skipped (not an error). Fires on every prompt render inside
+~bacon_shell_run()~ (call site at src/core/bacon-shell.c:5932). Real
+examples: ~timer~ module (modules/timer/bacon-timer-module.c:150-175,
+returns NULL unless the last command exceeded a 2s threshold),
+~starship~ module (modules/starship/bacon-starship-module.c, shells
+out to the =starship= prompt binary).
+
+Minimal implementation:
+
+#+begin_src c
+static gchar *
+my_module_render_prompt(BaconPromptProvider *self, gpointer shell)
+{
+    (void)self; (void)shell;
+    return g_strdup(" [my-module]");
+}
+static void
+my_module_prompt_provider_init(BaconPromptProviderInterface *iface)
+{
+    iface->render_prompt = my_module_render_prompt;
+}
+#+end_src
+
+** BaconInputFilter
+
+src/interfaces/bacon-input-filter.h:33-43:
+
+#+begin_src c
+struct _BaconInputFilterInterface
+{
+    GTypeInterface parent_iface;
+
+    gchar * (*filter_input) (BaconInputFilter *self, const gchar *text,
+                             gsize len, gsize *out_len);
+};
+#+end_src
+
+~(transfer full)~ return, ~g_free()~'d by the caller
+(dispatch site: src/module/bacon-module-manager.c:762-793, first
+non-NULL result short-circuits the chain and is returned directly to
+the caller of ~dispatch_input_filter~). **Not currently reachable
+from a real bacon session** — no call site exists outside the module
+manager itself (confirmed by grep across =src/core= and =src/main.c=).
+One shipped module implements it anyway: ~syntax_highlight~
+(modules/syntax_highlight/bacon-syntax-highlight-module.c:51,
+~BACON_TYPE_INPUT_FILTER~) — its highlighting logic is currently
+dead for the same reason as the ~direnv~/~git~ directory hooks
+above. Treat this interface as speculative/forward-looking until it
+is wired up; do not rely on it firing.
+
+Minimal implementation (illustrative only, given the above):
+
+#+begin_src c
+static gchar *
+my_module_filter_input(BaconInputFilter *self, const gchar *text,
+                       gsize len, gsize *out_len)
+{
+    (void)self; (void)len;
+    if (out_len) *out_len = 0;
+    return NULL; /* NULL = "didn't touch it", let the next filter try */
+}
+#+end_src
+
+** BaconOutputFilter
+
+src/interfaces/bacon-output-filter.h:33-43, same shape as
+~BaconInputFilter~ (~filter_output~ instead of ~filter_input~),
+~(transfer full)~ return. Also **not currently reachable** — no
+call site outside the manager (confirmed by grep). No shipped module
+implements ~BaconOutputFilter~ specifically — the obvious candidate,
+~syntax_highlight~, actually implements ~BaconInputFilter~ instead
+(see above), not this interface; verify a module's actual
+~G_IMPLEMENT_INTERFACE~ list rather than assuming from its name, as
+this doc did on a first pass before checking.
+
+** BaconCompletionProvider
+
+src/interfaces/bacon-completion-provider.h:33-42:
+
+#+begin_src c
+struct _BaconCompletionProviderInterface
+{
+    GTypeInterface parent_iface;
+
+    GPtrArray * (*complete) (BaconCompletionProvider *self,
+                             const gchar *line, guint cursor_pos);
+};
+#+end_src
+
+**Return contract, verified loudly because it was previously
+violated in three shipped modules (commit df52e3b):** the interface
+doc says ~(element-type utf8)~ — every element of the returned
+~GPtrArray~ **must be a plain, NUL-terminated ~gchar*~ string**, not
+a ~BaconCompletion*~ boxed struct
+(src/boxed/bacon-completion.h — a *different* type used elsewhere for
+readline-facing completion metadata with kind/description fields).
+The dispatcher, ~bacon_module_manager_dispatch_completion()~
+(src/module/bacon-module-manager.c:964-1006), does:
+
+#+begin_src c
+g_ptr_array_add(merged,
+    g_strdup((const gchar *)g_ptr_array_index(completions, j)));
+#+end_src
+
+If your ~complete()~ returns ~BaconCompletion*~ pointers instead of
+strings, ~g_strdup()~ reinterprets the struct's raw bytes as a C
+string and copies garbage — exactly the bug fixed in commit
+df52e3bf9c73140b5730f8abb6b5780ac7fc2a01 ("fix(modules): return plain
+strings from completion providers, not BaconCompletion structs"),
+which touched exactly the ~autosuggestions~, ~git~, and ~systemd~
+modules, replacing
+~g_ptr_array_new_with_free_func((GDestroyNotify)bacon_completion_free)~
++ ~bacon_completion_new(...)~ with
+~g_ptr_array_new_with_free_func(g_free)~ + ~g_strdup(*iter)~ in each.
+**Always build the array with ~g_ptr_array_new_with_free_func(g_free)~
+and add ~g_strdup()~'d plain strings.** Return ~NULL~ if you have no
+completions for this line/cursor (skipped, not an error). Individual
+provider results are ~(transfer full)~, freed by the dispatcher
+after copying (~g_ptr_array_unref(completions)~ at line 1000);
+dispatch broadcasts to every active provider and merges (not
+first-claim). Fires from real tab-completion:
+src/core/bacon-tab-complete.c:1157. Real examples (post-fix): ~git~
+(branch name completion, modules/git/bacon-git-module.c:270-291),
+~systemd~ (unit/subcommand completion,
+modules/systemd/bacon-systemd-module.c:224-265), ~autosuggestions~
+(modules/autosuggestions/bacon-autosuggestions-module.c:178-193).
+
+Minimal (correct) implementation:
+
+#+begin_src c
+static GPtrArray *
+my_module_complete(BaconCompletionProvider *self, const gchar *line,
+                   guint cursor_pos)
+{
+    GPtrArray *out;
+    (void)self; (void)cursor_pos;
+
+    if (!g_str_has_prefix(line, "my"))
+        return NULL;
+
+    out = g_ptr_array_new_with_free_func(g_free);   /* plain strings! */
+    g_ptr_array_add(out, g_strdup("mycommand"));
+    return out;
+}
+#+end_src
+
+** BaconCommandInterceptor
+
+src/interfaces/bacon-command-interceptor.h:33-42:
+
+#+begin_src c
+struct _BaconCommandInterceptorInterface
+{
+    GTypeInterface parent_iface;
+
+    gboolean (*intercept_command) (BaconCommandInterceptor *self,
+                                   gpointer pipeline, gint *exit_code);
+};
+#+end_src
+
+~pipeline~ is the parsed ~BaconPipeline*~ passed as ~gpointer~ (no
+ownership transfer — the interceptor may inspect or mutate it
+in-place but does not own it). Return ~TRUE~ and set ~*exit_code~ to
+fully replace normal execution for this command; return ~FALSE~ to
+let it (or the next interceptor) proceed normally. First-claim
+dispatch, priority order (src/module/bacon-module-manager.c:796-825).
+Fires before a pipeline runs: src/core/bacon-shell.c:5413. Real,
+working examples (this is the most widely implemented hook —
+confirmed by grep across every module in =modules/=: ~bookmarks~,
+~clipboard~, ~fzf~, ~http_client~, ~sandbox~, ~inotify_watch~,
+~dbus~, ~gobject_inspector~, ~pipelog~, ~structured_pipeline~): the
+~fzf~ module intercepts specific command forms to hand off to
+=fzf= (modules/fzf/bacon-fzf-module.c:406-420,
+~bacon_fzf_module_intercept_command~), and the ~sandbox~ module
+intercepts commands to run them through a sandboxing wrapper
+(modules/sandbox/bacon-sandbox-module.c:480-...,
+~bacon_sandbox_module_intercept_command~).
+
+Minimal implementation:
+
+#+begin_src c
+static gboolean
+my_module_intercept(BaconCommandInterceptor *self, gpointer pipeline,
+                    gint *exit_code)
+{
+    (void)self; (void)pipeline;
+    /* inspect pipeline (cast to BaconPipeline*, see bacon-pipeline.h)
+     * and decide whether to fully handle it here */
+    if (FALSE) {
+        *exit_code = 0;
+        return TRUE;
+    }
+    return FALSE;
+}
+#+end_src
+
+** BaconDirectoryHook
+
+src/interfaces/bacon-directory-hook.h:33-42:
+
+#+begin_src c
+struct _BaconDirectoryHookInterface
+{
+    GTypeInterface parent_iface;
+
+    void (*on_directory_changed) (BaconDirectoryHook *self,
+                                  const gchar *old_path,
+                                  const gchar *new_path);
+};
+#+end_src
+
+~old_path~/~new_path~ are ~(transfer none)~ — do not free them.
+**Not currently fired anywhere, despite two shipped modules
+implementing it for real functionality that depends on it.**
+~bacon_module_manager_dispatch_directory_changed()~ exists
+(src/module/bacon-module-manager.c:1022-1044) and is fully functional
+(broadcast to every active ~BaconDirectoryHook~, in priority order)
+but has no caller in ~cd~, ~pushd~, ~popd~, or anywhere else in
+=src/=; confirmed both by grep and by a live load (see the tutorial
+section — the ~greeter~ module's ~on_directory_changed~, wired to
+~g_debug()~, never printed across repeated ~cd~ commands in a running
+shell). The ~direnv~ module
+(modules/direnv/bacon-direnv-module.c:187-...,
+~bacon_direnv_module_on_directory_changed~) exists specifically to
+auto-load =.envrc= on directory change, and the ~git~ module
+(modules/git/bacon-git-module.c:207-223) uses it to refresh branch
+state for its prompt segment — **neither one's directory-change
+logic currently runs**, because the hook that would drive it is
+never dispatched. This is the most consequential instance of the
+dead-hook problem: it silently defeats real, intended behavior in
+two first-party modules, not just a theoretical gap. If you need
+directory-change notifications today, watch ~$PWD~ via
+~BaconVariableHook~ instead — though that too is currently unfired
+(next section) — or poll ~bacon_shell_get_environment()~ from a timer
+of your own.
+
+** BaconVariableHook
+
+src/interfaces/bacon-variable-hook.h:33-43:
+
+#+begin_src c
+struct _BaconVariableHookInterface
+{
+    GTypeInterface parent_iface;
+
+    void (*on_variable_changed) (BaconVariableHook *self,
+                                 const gchar *name,
+                                 const gchar *old_value,
+                                 const gchar *new_value);
+};
+#+end_src
+
+All three strings ~(transfer none)~; ~old_value == NULL~ means the
+variable was just created, ~new_value == NULL~ means it was deleted.
+**Not currently fired anywhere** — same situation as
+~BaconDirectoryHook~: ~bacon_module_manager_dispatch_variable_changed()~
+(src/module/bacon-module-manager.c:1047-1071) is broadcast and fully
+working when called directly (as the unit test does,
+tests/test-module-dispatch.c:656-674), but nothing in ~export~,
+~declare~, plain assignment, or ~unset~ calls it. No shipped module
+implements it.
+
+** BaconJobHook
+
+src/interfaces/bacon-job-hook.h:35-50:
+
+#+begin_src c
+struct _BaconJobHookInterface
+{
+    GTypeInterface parent_iface;
+
+    void (*on_job_started)  (BaconJobHook *self, gpointer job);
+    void (*on_job_finished) (BaconJobHook *self, gpointer job, gint exit_code);
+    void (*on_job_stopped)  (BaconJobHook *self, gpointer job);
+};
+#+end_src
+
+~job~ is a ~BaconJob*~ passed as ~gpointer~, ~(transfer none)~. Three
+vfuncs map to three distinct hook chains
+(~BACON_HOOK_JOB_STARTED~/~FINISHED~/~STOPPED~) via three separate
+rows in ~interface_hook_map[]~
+(src/module/bacon-module-manager.c:100-102) — implementing
+~BaconJobHook~ registers the module in all three chains at once
+(there's no way to subscribe to only one). **Not currently fired
+anywhere** — same gap as the hook above; the job manager
+(=src/core/bacon-job*.c=) never calls
+~bacon_module_manager_dispatch_job_started/finished/stopped~. The
+~notify~ module (modules/notify/bacon-notify-module.c:53-55)
+implements ~BaconJobHook~ (and, worse, also ~BaconPipelineObserver~
+— see below) for desktop notification on job completion; that
+functionality is currently dead for the same reason as ~direnv~'s
+and ~git~'s directory hooks above.
+
+** BaconPipelineObserver
+
+src/interfaces/bacon-pipeline-observer.h:34-48:
+
+#+begin_src c
+struct _BaconPipelineObserverInterface
+{
+    GTypeInterface parent_iface;
+
+    void (*on_stage_started)   (BaconPipelineObserver *self,
+                                gpointer pipeline, guint stage_index);
+    void (*on_stage_completed) (BaconPipelineObserver *self,
+                                gpointer pipeline, guint stage_index,
+                                gint exit_code);
+};
+#+end_src
+
+~pipeline~ ~(transfer none)~, ~stage_index~ zero-based.
+**This is the most broken hook in the codebase**: it is not merely
+unfired, it is not even *registerable* — see "BaconPipelineObserver
+is entirely inert" above.
+~interface_hook_map[]~ has no row for
+~bacon_pipeline_observer_get_type~, so ~register_module_hooks()~
+never inserts an implementing module into any hook chain regardless
+of activation state, and no core code calls
+~dispatch_pipeline_stage_started/completed~ regardless. Two shipped
+modules implement it expecting per-stage callbacks that never arrive:
+~timer~ (modules/timer/bacon-timer-module.c:37-46, 85-138 —
+elapsed-time prompt segment) and ~notify~
+(modules/notify/bacon-notify-module.c:53-55, alongside
+~BaconJobHook~ — see above).
+
+** BaconErrorHandler
+
+src/interfaces/bacon-error-handler.h:33-43:
+
+#+begin_src c
+struct _BaconErrorHandlerInterface
+{
+    GTypeInterface parent_iface;
+
+    gboolean (*handle_error) (BaconErrorHandler *self, gpointer pipeline,
+                              const GError *error, gint exit_code);
+};
+#+end_src
+
+~pipeline~/~error~ ~(transfer none)~. Return ~TRUE~ to fully handle
+the error (suppresses bacon's own error message); ~FALSE~ passes it
+to the next handler and eventually to default reporting. First-claim,
+priority order (src/module/bacon-module-manager.c:865-892, explicit
+comment at 878-882). Fires on pipeline execution failure:
+src/core/bacon-shell.c:5369 and :5468 (two call sites — a normal
+"command not found"/exec-failure path and a second failure path;
+read both before assuming only one fires per error). Real example:
+~typo_correction~ module
+(modules/typo_correction/bacon-typo-correction-module.c — "did you
+mean ...?" suggestions) and ~command_not_found~
+(modules/command_not_found/bacon-command-not-found-module.c).
+
+Minimal implementation:
+
+#+begin_src c
+static gboolean
+my_module_handle_error(BaconErrorHandler *self, gpointer pipeline,
+                       const GError *error, gint exit_code)
+{
+    (void)self; (void)pipeline;
+    if (exit_code == 127) {
+        g_printerr("my-module: command not found (%s)\n",
+                  error ? error->message : "?");
+        return TRUE; /* suppress bacon's own message */
+    }
+    return FALSE;
+}
+#+end_src
+
+** BaconSignalHandler
+
+src/interfaces/bacon-signal-handler.h:34-43:
+
+#+begin_src c
+struct _BaconSignalHandlerInterface
+{
+    GTypeInterface parent_iface;
+
+    gboolean (*handle_signal) (BaconSignalHandler *self, gint signum);
+};
+#+end_src
+
+Return ~TRUE~ to fully handle the signal (no further handlers, no
+shell default). First-claim, priority order
+(src/module/bacon-module-manager.c:895-928). The header and the
+manager's own comment (lines 913-919) both note dispatch normally
+happens from a safe self-pipe-drained context, not the raw ~signal()~
+handler — src/core/bacon-shell.c:5714 confirms the call site is deep
+in the shell's main-loop signal draining, not an async-signal
+context, so ordinary GLib/GObject calls are safe inside
+~handle_signal~. Fires for signals the shell forwards through its
+self-pipe (see the comment block at src/core/bacon-shell.c:82 for
+which those are). No shipped module implements this interface —
+grep for ~BACON_TYPE_SIGNAL_HANDLER~ under =modules/= to confirm
+before citing an example; write your own if you need one, following
+the pattern of any other single-vfunc interface above.
+
+** BaconExecutable
+
+src/interfaces/bacon-executable.h:36-55 — the "something that can be
+run" contract every builtin, external command, function, and alias
+satisfies:
+
+#+begin_src c
+struct _BaconExecutableInterface
+{
+    GTypeInterface parent_iface;
+
+    gint          (*execute)             (BaconExecutable *self, gint argc,
+                                          gchar **argv, GInputStream *stdin_stream,
+                                          GOutputStream *stdout_stream,
+                                          GOutputStream *stderr_stream,
+                                          GError **error);
+    const gchar * (*get_name)            (BaconExecutable *self);
+    const gchar * (*get_description)     (BaconExecutable *self);
+    gboolean      (*supports_pipe_input) (BaconExecutable *self);
+};
+#+end_src
+
+Any of the three stream parameters may be ~NULL~ (use the default
+stream in that case). ~execute()~ returns the exit code, or ~-1~ with
+~error~ set on a hard failure (not just a non-zero exit). This is not
+one of the 13 module hook interfaces — it is the base execution
+contract, implemented directly by ~BaconCommand~ (every builtin, see
+"Adding a new BaconExecutable implementation" below) and by whatever
+represents external processes/functions/aliases internally. It is
+not something a plugin module typically implements on its own type —
+a module that wants to add a *runnable thing* should register a new
+~BaconCommand~-derived builtin (below) rather than implementing
+~BaconExecutable~ from scratch, unless it genuinely needs to bypass
+the builtin-lookup path.
+
+* Tutorial: a real module, built and loaded
+
+This builds the ~greeter~ module used to produce the verification log
+at the end: a module implementing ~BaconStartupShutdown~ (prints a
+greeting — fires) and ~BaconDirectoryHook~ (logs directory changes
+via ~g_debug()~ — does not fire, per the table above; kept in to
+demonstrate that fact live rather than only by grep).
+
+** bacon-greeter-module.h
+
+#+begin_src c
+/*
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+/* bacon-greeter-module.h - Tutorial module: startup greeting + directory
+ * change logger.
+ */
+
+#ifndef BACON_GREETER_MODULE_H
+#define BACON_GREETER_MODULE_H
+
+#define BACON_COMPILATION
+#include <glib-object.h>
+#include <module/bacon-module.h>
+
+G_BEGIN_DECLS
+
+#define BACON_TYPE_GREETER_MODULE (bacon_greeter_module_get_type())
+
+G_DECLARE_FINAL_TYPE(BaconGreeterModule, bacon_greeter_module, BACON, GREETER_MODULE, BaconModule)
+
+G_END_DECLS
+
+#endif /* BACON_GREETER_MODULE_H */
+#+end_src
+
+** bacon-greeter-module.c
+
+#+begin_src c
+/*
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+/* bacon-greeter-module.c - Tutorial module for docs/module-development.org. */
+
+#define BACON_COMPILATION
+#include "bacon-greeter-module.h"
+#include <interfaces/bacon-startup-shutdown.h>
+#include <interfaces/bacon-directory-hook.h>
+#include <bacon-types.h>
+
+#include <gmodule.h>
+
+struct _BaconGreeterModule
+{
+	BaconModule parent_instance;
+};
+
+static void bacon_greeter_module_startup_shutdown_init(BaconStartupShutdownInterface *iface);
+static void bacon_greeter_module_directory_hook_init(BaconDirectoryHookInterface *iface);
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(BaconGreeterModule, bacon_greeter_module, BACON_TYPE_MODULE,
+    G_IMPLEMENT_INTERFACE(BACON_TYPE_STARTUP_SHUTDOWN,
+                          bacon_greeter_module_startup_shutdown_init)
+    G_IMPLEMENT_INTERFACE(BACON_TYPE_DIRECTORY_HOOK,
+                          bacon_greeter_module_directory_hook_init))
+
+/* ── BaconModule virtual methods ────────────────────────────────────── */
+
+static gboolean
+bacon_greeter_module_activate(BaconModule *module)
+{
+	(void)module;
+	return TRUE;
+}
+
+static void
+bacon_greeter_module_deactivate(BaconModule *module)
+{
+	(void)module;
+}
+
+static const gchar *
+bacon_greeter_module_get_name(BaconModule *module)
+{
+	(void)module;
+	return "greeter";
+}
+
+static const gchar *
+bacon_greeter_module_get_description(BaconModule *module)
+{
+	(void)module;
+	return "Tutorial module: greets on startup, logs directory changes";
+}
+
+/* ── BaconStartupShutdown ──────────────────────────────────────────── */
+
+static void
+bacon_greeter_module_on_startup(BaconStartupShutdown *self, gpointer shell)
+{
+	(void)self;
+	(void)shell;
+	g_message("greeter: bacon is starting up, hello!");
+}
+
+static void
+bacon_greeter_module_on_shutdown(BaconStartupShutdown *self, gpointer shell)
+{
+	(void)self;
+	(void)shell;
+	g_message("greeter: bacon is shutting down, bye!");
+}
+
+static void
+bacon_greeter_module_startup_shutdown_init(BaconStartupShutdownInterface *iface)
+{
+	iface->on_startup  = bacon_greeter_module_on_startup;
+	iface->on_shutdown = bacon_greeter_module_on_shutdown;
+}
+
+/* ── BaconDirectoryHook ────────────────────────────────────────────── */
+
+static void
+bacon_greeter_module_on_directory_changed(BaconDirectoryHook *self,
+                                          const gchar        *old_path,
+                                          const gchar        *new_path)
+{
+	(void)self;
+	g_debug("greeter: cwd changed '%s' -> '%s'", old_path, new_path);
+}
+
+static void
+bacon_greeter_module_directory_hook_init(BaconDirectoryHookInterface *iface)
+{
+	iface->on_directory_changed = bacon_greeter_module_on_directory_changed;
+}
+
+/* ── GObject class / instance init ─────────────────────────────────── */
+
+static void
+bacon_greeter_module_class_init(BaconGreeterModuleClass *klass)
+{
+	BaconModuleClass *module_class = BACON_MODULE_CLASS(klass);
+
+	module_class->activate        = bacon_greeter_module_activate;
+	module_class->deactivate      = bacon_greeter_module_deactivate;
+	module_class->get_name        = bacon_greeter_module_get_name;
+	module_class->get_description = bacon_greeter_module_get_description;
+}
+
+static void
+bacon_greeter_module_init(BaconGreeterModule *self)
+{
+	(void)self;
+}
+
+/* ── module entry point ────────────────────────────────────────────── */
+
+G_MODULE_EXPORT GType
+bacon_module_register(void)
+{
+	return BACON_TYPE_GREETER_MODULE;
+}
+#+end_src
+
+** Makefile
+
+Modeled directly on ~modules/timer/Makefile~ (identical shape across
+every shipped module — see also ~modules/git/Makefile~,
+~modules/fzf/Makefile~):
+
+#+begin_src makefile
+MODULE_NAME := greeter
+MODULE_SRC  := bacon-greeter-module.c
+
+CC      ?= gcc
+
+.PHONY: all
+all: $(OUTDIR)/$(MODULE_NAME).so
+
+$(OUTDIR)/$(MODULE_NAME).so: $(MODULE_SRC)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+#+end_src
+
+Drop a directory containing these three files under =modules/= (e.g.
+=modules/greeter/=) and =make modules= builds it automatically —
+~Makefile:168~ globs ~MODULE_DIRS := $(wildcard modules/*)~ and
+~rules.mk:221-231~ invokes ~$(MAKE) -C $$dir~ for every directory
+that has a ~Makefile~, passing ~OUTDIR~, ~LIBDIR~, ~CFLAGS~, and
+~LDFLAGS~. ~MODULE_LDFLAGS~ is just ~-shared -fPIC~
+(config.mk:166) — **modules do not link against
+~libbacon-1.0.so~ at build time**; their bacon symbol references are
+left unresolved until ~dlopen~, and resolve against the running
+=bacon= binary because of ~-Wl,-export-dynamic~ (see Overview,
+above). ~MODULE_CFLAGS~ (config.mk:163-165) uses *absolute*
+~-I$(CURDIR)/...~ include paths precisely because each module
+Makefile is invoked with a different ~$(CURDIR)~ (the module's own
+subdirectory) via ~$(MAKE) -C~ — relative paths from
+~modules/<name>/~ back to the repo root would differ per module and
+be fragile. This is the CLAUDE.md gotcha ("Module CFLAGS must use
+single-quoted paths in Makefiles to avoid make variable expansion"):
+~rules.mk~ passes ~CFLAGS='$(MODULE_CFLAGS)'~ to the recursive
+~$(MAKE)~ invocation with the whole value **single-quoted on the
+recipe's shell command line**. Reproduced live below: passing the
+same flags *without* preserving that single-quoting (e.g. capturing
+~$(MODULE_CFLAGS)~ through an intermediate ~echo "..."~ and re-using
+the printed text) strips the backslash from
+~-DG_LOG_DOMAIN=\"Bacon\"~ (config.mk:84, itself backslash-escaped
+so the double quote survives normal recipe-line shell parsing) down
+to a bare, unquoted ~-DG_LOG_DOMAIN=Bacon~, which fails to compile
+because the C preprocessor then treats ~Bacon~ as an undeclared
+identifier everywhere ~G_LOG_DOMAIN~ expands (including inside
+~<glib-2.0/gobject/gobject.h>~'s own inline functions). Always thread
+~$(MODULE_CFLAGS)~/~$(MODULE_LDFLAGS)~ straight through Make
+variable substitution into a single-quoted recipe argument; never
+round-trip it through an echo or a shell variable capture.
+
+** Build and load, live
+
+Built the module exactly as ~rules.mk~'s ~modules:~ target would (a
+driver ~.mk~ that ~include~s ~config.mk~ so ~$(MODULE_CFLAGS)~/
+~$(MODULE_LDFLAGS)~ are Make's own live values, then invokes the
+module's ~Makefile~ with them single-quoted, mirroring
+rules.mk:221-231 exactly):
+
+#+begin_src sh
+$ cat > /tmp/builddriver.mk <<'EOF'
+include config.mk
+SCRATCH_DIR := <scratchpad>
+build-scratch:
+	$(MAKE) -C $(SCRATCH_DIR) \
+		OUTDIR=$(SCRATCH_DIR) \
+		LIBDIR=$(abspath build/release) \
+		CFLAGS='$(MODULE_CFLAGS)' \
+		LDFLAGS='$(MODULE_LDFLAGS)'
+EOF
+$ make -f /tmp/builddriver.mk build-scratch
+cc -std=gnu89 -Wall -Wextra -Wno-unused-parameter -Wformat=2 -Wshadow -fPIC \
+   -DBACON_VERSION=\"0.1.0\" ... -DG_LOG_DOMAIN=\"Bacon\" -O2 -DNDEBUG \
+   -I/var/home/zach/source/projects/bacon -I.../src ... \
+   -o <scratchpad>/greeter.so bacon-greeter-module.c -shared -fPIC
+#+end_src
+
+This produced =<scratchpad>/greeter.so= with no warnings (the repo
+enforces a zero-warnings policy; ~-Wall -Wextra -Wformat=2 -Wshadow~
+are all on and this compiled clean). Copied into the real dev module
+directory under a scratch name so it is picked up by
+~BACON_DEV_MODULE_DIR~ discovery (see Discovery, above):
+
+#+begin_src sh
+$ cp <scratchpad>/greeter.so build/release/modules/zzz-scratch-greeter.so
+$ G_MESSAGES_DEBUG=Bacon ./build/release/bacon --norc -c 'cd /tmp && cd /'
+Bacon-Message: 09:59:39.339: greeter: bacon is starting up, hello!
+#+end_src
+
+The startup hook fired — proof the module loaded, registered,
+activated, and its ~BaconStartupShutdown~ vfunc ran, all through the
+real ~-M~-independent dev-dir discovery path with no other flags
+involved. Confirmed no crash/warning and exit code 0. Consistent with
+the dispatch table above, the ~cd /tmp && cd /~ produced **no**
+~"greeter: cwd changed"~ debug line despite ~G_MESSAGES_DEBUG=Bacon~
+being set (which would have shown ~g_debug()~ output if the hook had
+fired) — live confirmation that ~BaconDirectoryHook~ is unwired.
+Repeating in a real interactive PTY session (via a small pty-driven
+harness) showed the startup message twice (once from ~main()~'s
+unconditional early dispatch, once from ~bacon_shell_run()~'s
+interactive dispatch — see the double-dispatch note above) and,
+again, no directory-changed line across two real ~cd~s.
+
+Cleaned up immediately afterward — confirmed removed before finishing
+this document:
+
+#+begin_src sh
+$ rm build/release/modules/zzz-scratch-greeter.so
+$ ls build/release/modules/ | grep zzz   # (no output)
+#+end_src
+
+* Debugging modules
+
+- **Did it load at all?** Run with ~-M <dir>~ pointing only at the
+  directory you care about, or check
+  ~bacon_module_manager_load_from_directory()~'s ~g_warning()~ output
+  (src/module/bacon-module-manager.c:494-498) — load failures for
+  individual =.so= files are logged as warnings and do not abort
+  startup; a typo'd symbol name or an unresolved dependency shows up
+  there, on stderr, unconditionally (warnings are always shown,
+  unlike ~g_debug~/~g_message~).
+- **~G_LOG_DOMAIN~**: every core and module translation unit compiles
+  with ~-DG_LOG_DOMAIN=\"Bacon\"~ (config.mk:84 for core,
+  propagated into ~MODULE_CFLAGS~ at config.mk:165 for modules) — so
+  ~g_message()~/~g_warning()~/~g_debug()~ calls in your module tag
+  themselves ~Bacon-Message~/~Bacon-WARNING~/~Bacon-DEBUG~ in the
+  default log handler's output, same as core.
+- **~G_MESSAGES_DEBUG=Bacon~**: GLib suppresses ~g_debug()~ output by
+  default; this environment variable (read by GLib itself, not
+  bacon-specific code) turns it on for the ~Bacon~ domain. Use
+  ~G_MESSAGES_DEBUG=all~ to also see debug output from GLib/GIO
+  internals if you suspect the problem is below your module.
+- **gdb**: since ~g_module_make_resident()~ is called immediately
+  after a successful load (src/module/bacon-module-manager.c:460),
+  breakpoints inside a module's functions set *after* it loads (e.g.
+  ~break bacon_greeter_module_on_startup~ once the process is
+  running, or a pending breakpoint set before ~run~ — gdb resolves
+  pending breakpoints against newly loaded shared objects
+  automatically) work normally; the module is never unloaded mid-run
+  so there is no risk of the breakpoint going stale.
+- **ASAN**: build with ~make DEBUG=1 ASAN=1~
+  (config.mk:96-99, adds ~-fsanitize=address -fno-omit-frame-pointer~
+  to ~CFLAGS_BUILD~, which flows into both core and — via
+  ~MODULE_CFLAGS := $(CFLAGS_BASE) $(CFLAGS_BUILD) ...~,
+  config.mk:165 — every module build too). Rebuild your module after
+  changing ~ASAN~/~DEBUG~; there's no dependency tracking between the
+  =bacon= binary's flags and an already-built module =.so=, so a
+  stale non-ASAN module loaded into an ASAN =bacon= (or vice versa)
+  will not be flagged as inconsistent by the build system — check
+  ~file build/debug/modules/*.so~ or simply rebuild everything with
+  ~make clean && make DEBUG=1 ASAN=1 && make modules DEBUG=1 ASAN=1~
+  to be sure.
+- **UBSAN**: ~make UBSAN=1~ similarly (config.mk:101-104).
+
+* Packaging and installing a third-party module
+
+Install a built =.so= into ~BACON_MODULEDIR~ — the compiled-in
+default is ~$(LIBDIR)/bacon/modules~ (config.mk:31), i.e. typically
+=/usr/local/lib64/bacon/modules= or =/usr/local/lib/bacon/modules=
+depending on the lib/lib64 autodetect (config.mk:26) and whatever
+~PREFIX~/~LIBDIR~ the running =bacon= binary was actually built with
+— check with ~bacon --version~ or ~make show-config~
+(config.mk:181, prints ~MODULEDIR:~) *for the exact build in
+question*, since a locally-built =bacon= almost always has
+~BACON_DEV_MODULE_DIR~ pointing at its own =build/<mode>/modules= and
+will pick modules up from there before ~BACON_MODULEDIR~ is even
+consulted (see Discovery, above). The project's own install target,
+~install-modules~ (rules.mk:260-266), does exactly this: creates
+~$(DESTDIR)$(MODULEDIR)~ and copies every =$(OUTDIR)/modules/*.so=
+into it.
+
+For a one-off or per-user module with no install step, ~-M <dir>~ is
+the only reliable mechanism verified against source — there is no
+env var and the ~~/.bacon/modules~ path in ~BaconConfig~ is unwired
+(see Discovery, above); do not tell users to rely on it.
+
+**ABI considerations**: a module is compiled against a specific
+snapshot of bacon's headers (~BaconModuleClass~,
+~BaconCommandClass~, and every interface vtable are plain C structs
+with fixed, ABI-significant field order — ~BaconModuleClass~ reserves
+~gpointer padding[7]~ (src/module/bacon-module.h:51) and
+~BaconCommandClass~ reserves ~gpointer padding[4]~
+(src/commands/bacon-command.h:51) for future virtuals, the standard
+GObject trick to let the base class grow without an ABI break for
+subclasses that were compiled against an older layout — but the
+*interface* structs (e.g. ~BaconStartupShutdownInterface~) have no
+such padding, so adding a vfunc to an existing hook interface would
+be an ABI break for every module implementing it). Because modules
+never link against ~libbacon-1.0.so~ (they resolve symbols
+dynamically against the running executable via
+~-Wl,-export-dynamic~, see Overview above) there is no ~soname~-based
+protection at all — a module built against one bacon version can
+load into and misbehave silently against a different one as long as
+the symbol names it references still exist. There is currently no
+version check anywhere in ~bacon_module_manager_load_module()~ (no
+call to ~bacon_module_info_new()~/a version field is inspected at
+load time — confirmed by reading the whole function). **A version
+bump today has no enforcement mechanism**: rebuild every third-party
+module against the new headers and redeploy; nothing will stop an
+incompatible one from loading and crashing or misbehaving at runtime.
+
+* Extending bacon the other ways
+
+** Adding a new builtin command
+
+Subclass ~BaconCommand~ (src/commands/bacon-command.h:22, a
+~G_DECLARE_DERIVABLE_TYPE~ deriving from ~GObject~ and — via
+~bacon-command.c:84-86~ — implementing ~BaconExecutable~
+automatically) and override ~run~, ~get_name~, ~get_usage~,
+~get_help~. Base-class defaults exist for all four
+(src/commands/bacon-command.c:90-121: ~run~ returns 1, ~get_name~
+returns ~"unknown"~, ~get_usage~/~get_help~ return ~""~) so an
+incomplete override still compiles and links, just uselessly.
+
+Walking the real ~cd~ builtin (src/commands/bacon-cd-command.c) as
+the model: a trivial final type with no instance data beyond the
+parent (~struct _BaconCdCommand { BaconCommand parent_instance; };~,
+line 30), ~G_DEFINE_FINAL_TYPE(BaconCdCommand, bacon_cd_command,
+BACON_TYPE_COMMAND)~ (line 33), and four static vfunc overrides
+wired up in ~class_init~ (pattern shared by every builtin in
+=src/commands/=). ~run()~ receives ~gpointer shell_ptr~ — cast with
+~BACON_SHELL(shell_ptr)~ to reach ~bacon_shell_get_environment()~ and
+friends (src/commands/bacon-cd-command.c:70-77).
+
+Register it in ~bacon_shell_register_default_builtins()~
+(src/core/bacon-builtins.c:57 onward — the function iterates through
+one ~cmd = BACON_COMMAND(bacon_<x>_command_new()); bacon_shell_register_builtin(shell, "<name>", cmd); g_object_unref(cmd);~
+triple per builtin). ~bacon_shell_register_builtin()~
+(src/core/bacon-shell.c:581-595) stores the command by name in a
+hash table with ~g_hash_table_replace~ — registering the same name
+twice silently replaces the earlier one (this is what makes the
+double startup-hook dispatch harmless for builtins specifically, see
+above).
+
+**Required doc update**: ~tests/test-docs-consistency.c:29-34~
+hardcodes ~DOCUMENTED_BUILTINS[]~ mirroring CLAUDE.md's "Built-in
+Commands" list and asserts (via
+~bacon_shell_lookup_command()~/~test_builtins_registered~,
+tests/test-docs-consistency.c:38-51) that every name in that array
+resolves. **Adding a builtin without adding its name to both
+~DOCUMENTED_BUILTINS[]~ in that test file and the "Built-in Commands"
+list in CLAUDE.md fails ~make test~** — this is intentional
+drift-guarding, not an oversight; do both edits in the same change.
+
+** Adding a new BaconExecutable implementation
+
+Only needed if you want something runnable that is *not* a
+~BaconCommand~-style builtin (a builtin gets you ~BaconExecutable~
+for free via ~bacon-command.c:84-86~). Implement the four-method
+vtable directly (src/interfaces/bacon-executable.h:36-55) on your own
+~GObject~ type with ~G_IMPLEMENT_INTERFACE(BACON_TYPE_EXECUTABLE, ...)~,
+same pattern as any hook interface above. The only consumer contract
+that matters is ~execute()~'s signature — it must accept ~NULL~ for
+any of the three streams and return the exit code (or ~-1~ with
+~error~ set). Look at how ~BaconCommand~'s
+~bacon_command_executable_iface_init~ (src/commands/bacon-command.c,
+around line 60-80 — read the file directly, the exact adapter
+function name may shift) bridges ~BaconCommand~'s ~run(argc, argv,
+shell, error)~ signature onto ~BaconExecutable~'s ~execute(argc,
+argv, stdin, stdout, stderr, error)~ signature as the reference
+adapter pattern if your own type needs a similar bridge from a
+different internal shape.
+
+** Adding a new boxed type
+
+Every boxed type in the codebase (src/boxed/*.c and
+src/module/bacon-module-info.c) follows the same four-function shape:
+~<type>_new()~ (transfer full, allocates and deep-copies inputs),
+~<type>_copy()~ (transfer full, deep copy — this is the copy func
+GBoxed needs), ~<type>_free()~ (frees the struct and every owned
+string/pointer field, NULL-safe), and accessor getters returning
+~(transfer none)~. Registered with:
+
+#+begin_src c
+G_DEFINE_BOXED_TYPE(BaconRedirection, bacon_redirection,
+                    bacon_redirection_copy, bacon_redirection_free)
+#+end_src
+
+(src/boxed/bacon-redirection.c:22, and identically shaped in
+~bacon-pipeline-result.c:21~, ~bacon-completion.c:21~,
+~bacon-structured-data.c:29~, ~bacon-module-info.c:26~,
+~bacon-bash-result.c:21~, ~bacon-token.c:23~). ~BaconRedirection~
+(src/boxed/bacon-redirection.h:33-38) is a good minimal template: a
+plain struct with an enum field, an int, an owned ~gchar*~, and a
+bool, plus the four functions above and nothing else. Put the header
+under =src/boxed/= (or, for module-adjacent metadata like
+~BaconModuleInfo~, under the owning subsystem's directory), guard it
+with the ~#if !defined(BACON_INSIDE) && !defined(BACON_COMPILATION)~
+umbrella-header check every other public header uses, and add the
+=.c=/=.h= pair to the library's source list the same way every other
+file in that directory is picked up (check ~Makefile~'s wildcard
+patterns rather than assuming — do not hand-list files if the build
+already globs the directory).
+
+* Sources consulted
+
+src/interfaces/*.{c,h} (all 13), src/module/*.{c,h},
+modules/*/*.c (read in full: timer, git, autosuggestions, systemd,
+for the completion-provider fix; skimmed the rest for interface
+usage), modules/*/Makefile (timer, git, fzf — all byte-identical in
+shape), tests/test-module.c, tests/test-module-dispatch.c,
+tests/test-docs-consistency.c, config.mk, rules.mk, Makefile,
+src/main.c, src/core/bacon-shell.c, src/core/bacon-config.c,
+src/core/bacon-builtins.c, src/commands/bacon-command.h/.c,
+src/commands/bacon-cd-command.h/.c, src/boxed/bacon-redirection.h,
+src/boxed/bacon-completion.h, git show df52e3b.

@@ -1,0 +1,1006 @@
+#+title: bacon Cookbook
+#+options: toc:3 num:nil ^:nil
+
+This is the "why would I use this" document. It is written from actually
+running every script in =data/examples/= and a couple dozen ad-hoc
+one-liners against =./build/release/bacon= on this machine, and reporting
+what really happened — including the parts that didn't work. Where a
+recipe or example is broken, it says so instead of quietly routing around
+it.
+
+* Who bacon is for
+
+bacon is a login shell where C is a first-class scripting language: write
+a C expression, block, or function directly in a script, and it gets
+compiled on the fly (via [[https://gitlab.com/zachpodbielniak/crispy][crispy]], content-hash cached, so the second run is
+instant) and its stdout feeds into the next pipeline stage exactly like
+any other command. There is no FFI, no bindings layer, no separate build
+step — you write real C with the full GLib/GObject stack available
+(=GString=, =GList=, =GHashTable=, =GVariant=, =GDateTime=, =GChecksum=,
+=math.h=...) and it sits in a shell pipeline next to =grep=, =sort=, and
+=wc=.
+
+Concretely, bacon is worth reaching for over bash or Python when:
+
+- *You need real numeric/string performance without spawning a
+  subprocess per line.* A C block compiled once and looped in-process
+  beats `awk`/`sed` forked per record, and beats Python's interpreter
+  overhead, while still being pipeable text in and text out (see
+  [[*C-and-bash mixed pipelines][the mixed pipeline recipe]] and
+  =data/examples/28-c-string-processing.strip=).
+- *You want GLib's data structures (GHashTable, GList, GVariant,
+  GChecksum, GRand, GDateTime) without writing a Python C extension or
+  reaching for =ctypes=.* They're just there — see
+  =data/examples/08-glib-data-structures.strip= and
+  =data/examples/24-glib-containers.strip=.
+- *You want typed structured data flowing through a pipeline* (JSON in,
+  filter, project, table out) instead of parsing fragile whitespace-split
+  text — see =structured_pipeline= below (with an important caveat, see
+  [[*Bug: piping into a module-provided command breaks the previous stage][the pipeline bug]]).
+- *You're building on GObject-based software already* (GTK apps,
+  GStreamer pipelines, systemd/D-Bus tooling) and want a shell that
+  speaks the same object model, including a plugin system where modules
+  are GInterfaces with signal/property dispatch, not ad-hoc shell
+  functions.
+- *You want C-level introspection of a running C program while
+  debugging* — =--gdb= compiles your C block with debug symbols and
+  drops you straight into gdb.
+
+Where bash or Python still win, honestly: see [[*When NOT to use bacon]] at
+the end. This document does not oversell bacon — several capabilities
+documented in the source comments (JSON structured pipelines, module
+commands whose names resemble real binaries, multi-line shell control
+flow) are currently broken in this build, and are called out explicitly
+below with reproduction steps rather than hidden.
+
+* A guided tour of data/examples/
+
+All 40 scripts were run with:
+
+#+begin_src sh
+./build/release/bacon --norc data/examples/NN-....strip
+#+end_src
+
+Every script exits 0 — bacon is very forgiving about failed external
+commands inside a script (no implicit =set -e=) — but "exits 0" is not
+the same as "worked correctly." The table below is the honest verdict,
+established by reading each script's actual stdout/stderr, not just its
+exit code.
+
+| # | Script                       | Demonstrates                              | Verdict |
+|---+-------------------------------+--------------------------------------------+---------|
+| 01 | hello-world                 | Mixing C calls and shell commands          | OK |
+| 02 | c-to-shell-pipes             | Piping C stdout into shell tools           | OK |
+| 03 | variables-and-env            | Shell variables, export, env               | OK |
+| 04 | conditionals                 | =&&=, =\vert\vert=, =;= chains             | OK |
+| 05 | aliases                      | =alias=/=unalias=, =type=                  | Partially broken — last line ("pipe into alias") fails, see below |
+| 06 | redirections                 | =>=, =>>=, =2>=, =&>=                      | OK |
+| 07 | glib-string-ops              | GLib string functions from shell context   | OK |
+| 08 | glib-data-structures         | GList/GHashTable in a C block              | OK |
+| 09 | math-and-types                | C arithmetic, =math.h=                    | OK |
+| 10 | mixed-pipeline                | C functions as pipeline stages             | OK |
+| 11 | file-operations               | GLib file I/O utilities                   | OK |
+| 12 | error-handling                 | Exit codes, =\vert\vert=/=&&= patterns   | OK |
+| 13 | glob-expansion                 | Pathname globs                            | OK |
+| 14 | glib-random                    | =GRand=                                   | OK |
+| 15 | shell-builtins                 | Builtin showcase                          | OK |
+| 16 | practical-sysinfo               | System info dashboard                    | OK |
+| 17 | glib-datetime                   | =GDateTime=                              | OK |
+| 18 | text-processing                 | C string gen piped into unix text tools  | Partially broken — the =awk '{printf ...}'= stage fails, see below |
+| 19 | encoding                        | Base64, MD5/SHA1/SHA256 via GLib         | OK |
+| 20 | showcase                        | One script touching most features        | OK |
+| 21 | c-variables                     | Persisting C vars across lines            | OK |
+| 22 | c-blocks                        | Multi-line ={ ... }= C blocks             | OK |
+| 23 | structs                         | C structs in a block                     | OK |
+| 24 | glib-containers                 | GList/GHashTable/GPtrArray/GString       | OK |
+| 25 | mixed-c-bash                    | C blocks interleaved with shell           | Partially broken — same =awk= issue as #18 |
+| 26 | c-functions                     | File-scope C function definitions        | OK |
+| 27 | c-control-flow                  | C =for=/=while=/=switch= outside blocks  | OK |
+| 28 | c-string-processing             | =GString=/=GRegex= manipulation          | OK |
+| 29 | c-linked-list                   | =GList= of custom structs, sorting       | OK |
+| 30 | c-file-io                       | C writes files, shell verifies           | OK |
+| 31 | c-math                          | =math.h=, =-lm= auto-linked              | OK |
+| 32 | c-enums-unions                  | Enums/unions at file scope               | OK |
+| 33 | c-callbacks                     | Function pointers, =qsort=, GLib foreach | OK |
+| 34 | structured-pipelines            | =from-json \vert where \vert to-table=  | *Broken* — every stage fails, see below |
+| 35 | gobject-introspection           | =gi= command (GIRepository)              | *Broken* — =gi= is never reached, see below |
+| 36 | dbus-integration                 | =dbus= command                          | *Broken* — =dbus= is never reached, see below |
+| 37 | error-recovery                   | Typo correction ("Did you mean...?")    | OK (by design — see note) |
+| 38 | file-watches                     | =watch= command (GFileMonitor)          | OK |
+| 39 | sandboxed-execution              | =sandbox= command (clone() namespaces)  | OK |
+| 40 | http-client                      | =http= command (libsoup3)               | *Broken* — =http= is never reached, see below |
+
+7 of 40 (18%) are broken or partially broken as shipped. The breakage
+clusters into three root causes described in detail after the tour.
+
+** Shell basics (01–06, 12–15)
+
+These are the cleanest introduction to bacon and all work exactly as
+advertised. =01-hello-world.strip=:
+
+#+begin_src sh
+#!/usr/bin/env bacon
+g_print("Hello from C!\n")
+echo "Hello from bash!"
+g_print("Sum: %d\n", 2 + 2)
+#+end_src
+
+Real output:
+
+#+begin_example
+Hello from C!
+Hello from bash!
+Sum: 4
+#+end_example
+
+=02-c-to-shell-pipes.strip= shows the actual novelty — a bare C
+expression's stdout is a pipeline stage:
+
+#+begin_src sh
+g_print("hello world\n") | tr 'a-z' 'A-Z'
+#+end_src
+
+#+begin_example
+HELLO WORLD
+#+end_example
+
+=05-aliases.strip= mostly works (=alias=, =type=, listing aliases) but
+its last line fails — this is the pipeline/alias bug described below, not
+an aliasing problem per se.
+
+** GLib and C in the shell (07–09, 11, 14, 17, 19, 21–33)
+
+This is the largest and most instructive group — GLib's data structures
+and algorithms used directly from shell context, either as one-line C
+expressions or multi-line ={ }= blocks. =24-glib-containers.strip= is a
+good example of the block form:
+
+#+begin_src c
+{
+    GHashTable *ht = g_hash_table_new(g_str_hash, g_str_equal);
+    g_hash_table_insert(ht, "apple", GINT_TO_POINTER(3));
+    g_hash_table_insert(ht, "banana", GINT_TO_POINTER(7));
+    GHashTableIter iter;
+    gpointer key, value;
+    g_hash_table_iter_init(&iter, ht);
+    while (g_hash_table_iter_next(&iter, &key, &value))
+        g_print("%s: %d\n", (char*)key, GPOINTER_TO_INT(value));
+}
+#+end_src
+
+=29-c-linked-list.strip= combines structs, a custom comparator, and
+=GList= sorting into a small task manager — real output:
+
+#+begin_example
+=== Task list with GList ===
+Unsorted:
+  [ ] (P2) Write examples
+  [ ] (P1) Fix parser bug
+  [ ] (P3) Update docs
+  [ ] (P1) Add tests
+  [ ] (P2) Code review
+
+Sorted by priority:
+  [ ] (P1) Fix parser bug
+  [ ] (P1) Add tests
+  [ ] (P2) Write examples
+  [ ] (P2) Code review
+  [ ] (P3) Update docs
+#+end_example
+
+=19-encoding.strip= is a good demonstration of GLib checksums standing in
+for =md5sum=/=sha256sum=, cross-checked against the real shell tool in
+the same script:
+
+#+begin_example
+--- Base64 ---
+encoded: YmFjb24gaXMgZGVsaWNpb3Vz
+decoded: bacon is delicious
+
+--- Checksums ---
+MD5:    7813258ef8c6b632dde8cc80f6bda62f
+SHA1:   8abf15bef376e0e21f1f9e9c3d74483d5018f3d5
+SHA256: 9cca0703342e24806a9f64e08c053dca7f2cd90f10529af8ea872afb0a0c77d4
+
+--- Shell verification ---
+9cca0703342e24806a9f64e08c053dca7f2cd90f10529af8ea872afb0a0c77d4  -
+#+end_example
+
+The C and GLib halves of this whole 20-script run (07-09, 11, 14, 17, 19,
+21-33 minus the =awk= line in 25) are, without exception, correct and
+fast — this is bacon's strongest, most trustworthy territory.
+
+** Pipelines (10, 16, 18, 20, 25)
+
+=16-practical-sysinfo.strip= is the best "why bacon" pitch in the whole
+set — real output on this machine:
+
+#+begin_example
+==============================
+  System Information (bacon)
+==============================
+
+--- User ---
+User: zach (Zach Podbielniak)
+Home: /home/zach
+Shell: /bin/bash
+
+--- System ---
+Hostname: mob-zach
+Kernel: Linux 7.1.13-200.fc44.x86_64
+Arch: x86_64
+GLib: 2.88.3
+
+--- Resources ---
+Uptime:up 22 minutes
+Load: 2.89 2.02 1.35
+Mem:            62Gi       9.8Gi        41Gi       315Mi        11Gi        52Gi
+#+end_example
+
+It gets the user/host/kernel fields from GLib calls (=g_get_user_name=,
+=g_get_home_dir=, =uname=(2) via C) and the resource fields by shelling
+out to =uptime=/=free= — exactly the "C where it's better, shell where
+it's better" mix bacon is for.
+
+=18-text-processing.strip= and =25-mixed-c-bash.strip= both pipe a C-block
+report into =awk '{printf "%-10s...", $1, $4, $11}'= to format columns,
+and both fail identically:
+
+#+begin_example
+awk: cmd. line:1: printf "%-10s %5s%% %s\n"
+awk: cmd. line:1: ^ syntax error
+#+end_example
+
+This is not an awk problem — see [[*Bug: brace expansion runs inside single quotes]]
+below for the root cause and a working substitute.
+
+** Modules and advanced features (34–40)
+
+This is where things fall apart. Of the six "advanced module" examples,
+four are fully broken and the fifth (=37=) is working as designed but
+worth understanding. Only =38= (file watches) and =39= (sandboxing) work.
+
+=38-file-watches.strip= (inotify, via the =inotify_watch= module) works
+well — real output:
+
+#+begin_example
+--- Watch /tmp for any changes ---
+Watching '/tmp' (watcher #1, 'watch stop 1' to cancel)
+...
+--- List all watchers ---
+ID    Directory                       Pattern          Command
+----  ------------------------------  ---------------  -------
+1     /tmp                            *                echo Something changed in /tmp!
+2     /tmp                            *                --pattern *.log echo A log file changed!
+...
+--- Stop all ---
+Stopped 4 watcher(s).
+No active watchers.
+#+end_example
+
+=39-sandboxed-execution.strip= (Linux namespaces via =clone()=, the
+=sandbox= module) also works well; the sandbox correctly gets its own
+UTS namespace (=sandbox hostname= prints the literal string
+=sandbox=, which is the isolated hostname set inside the child, not a
+failure), a private PID namespace (=PID 1= confirmed via =/proc/self/status=),
+and a working =--timeout=:
+
+#+begin_example
+--- Sandboxed: PID 1 inside ---
+Name:	cat
+...
+Pid:	96809
+NSpid:	96809	1
+...
+--- Sandbox with 2-second timeout ---
+sandbox: command timed out after 2 seconds
+Command timed out (expected)
+#+end_example
+
+=34-structured-pipelines.strip=, =35-gobject-introspection.strip=,
+=36-dbus-integration.strip=, and =40-http-client.strip= all fail
+completely — every single command in each script prints
+=bacon: command not found=. Example, from =36=:
+
+#+begin_example
+--- Session bus names ---
+bacon: command not found: dbus
+Did you mean one of these?
+  1) gdbus
+  2) ibus
+  3) dirs
+Run 'gdbus'? [Y/n/a/2/3]
+#+end_example
+
+The root cause (verified with gdb, see below) is the same for =gi=,
+=dbus=, and =http=: their command names happen to closely resemble real
+binaries already on =$PATH= (=gdbus=/=ibus=, =gio=/=ai=, =htop=/=httpd=),
+and bacon's typo-correction module claims the command as a probable typo
+*before* the module that actually implements it ever gets a chance to
+run. =34='s failures are the separate pipeline/alias bug (see below) —
+the very first stage in every line is a plain =echo=, and =echo=, piped
+into a module-intercepted command like =from-json=, fails for the same
+reason =05='s last line does.
+
+=37-error-recovery.strip= is the one example whose "command not found"
+noise is *intentional* — it deliberately mistypes =gti=, =ech=, =catt=,
+=exporr= to demonstrate Damerau-Levenshtein typo suggestions:
+
+#+begin_example
+--- Typo: 'gti' instead of 'git' ---
+bacon: command not found: gti
+Did you mean one of these?
+  1) git
+  2) gtr
+  3) sbi
+Run 'git'? [Y/n/a/2/3]
+#+end_example
+
+This is the exact mechanism that, ironically, breaks =gi=/=dbus=/=http=
+above — the same feature is a nice UX touch for real typos and a
+liability for module commands with typo-shaped names.
+
+** Discovered bugs, precisely
+
+These were root-caused with gdb and =strace= while building the examples
+above, not guessed at. Reproductions use =./build/release/bacon --norc=.
+
+*** Bug: brace expansion runs inside single quotes
+
+CLAUDE.md documents (and every other expander in the parser honors) that
+"Inside =\'...\'= nothing expands." Brace expansion is the one exception:
+
+#+begin_src sh
+$ ./build/release/bacon --norc -c "printf '[%s]\n' '{a,b,c}'"
+[a]
+[b]
+[c]
+#+end_src
+
+instead of the single literal argument =[{a,b,c}]=. This is exactly what
+breaks the =awk= examples above — the awk program
+='{printf "%-10s %5s%% %s\n", $1, $4, $11}'= gets shredded on its commas
+before it ever reaches =awk=:
+
+#+begin_src sh
+$ strace -f -e trace=execve ./build/release/bacon --norc -c \
+    "echo x | awk '{printf \"%-10s %5s%% %s\n\", \$1, \$4, \$11}'"
+execve("/usr/sbin/awk", ["awk",
+  "printf \"%-10s %5s%% %s\\n\"", " $1", " $4", " $11"], ...)
+#+end_src
+
+=awk= receives four broken arguments instead of one program. The same
+bug mangles inline JSON literals — ='[{"name":"alice","age":30}]'=
+becomes two garbled words instead of one string, which is most of why
+=34-structured-pipelines.strip= is unusable with literal JSON on the
+command line. *Workaround: put the awk program or JSON in a file and
+read it, never inline it in single quotes containing a brace group.*
+See the [[*JSON/YAML parsing via structured_pipeline (with a workaround)][structured_pipeline recipe]] below.
+
+*** Bug: piping into a module-provided command breaks the previous stage
+
+Any pipeline where a later stage resolves through an alias or a
+command-interceptor module (rather than a plain builtin/=$PATH= lookup)
+causes the *earlier* stage's command to fail to resolve, even when that
+earlier stage works perfectly on its own:
+
+#+begin_src sh
+$ ./build/release/bacon --norc -c 'alias mycat="cat"; echo hi | mycat'
+bacon: command not found: echo
+Did you mean one of these?
+  1) echo
+  2) gecho
+  3) exch
+#+end_src
+
+=echo= is a normal builtin and works everywhere else. Swap in any real
+external command and it still breaks:
+
+#+begin_src sh
+$ ./build/release/bacon --norc -c 'alias mycat="cat"; ls | mycat'
+bacon: command not found: ls
+#+end_src
+
+This is exactly why =data/examples/05-aliases.strip='s last line
+(=echo "how many bytes?" | ccount=, where =ccount= is an alias for
+=wc -c=) fails, and why every line of =34-structured-pipelines.strip=
+fails (=from-json=, =where=, =select=, =to-table= are module-intercepted
+commands, not aliases, but trigger the identical symptom). *Workaround:
+avoid piping into an alias or module command; write a file and have the
+module command read the file directly* (structured_pipeline commands
+all read stdin, so redirect a file to stdin with =<= instead of piping,
+which sidesteps the multi-stage pipeline path entirely).
+
+*** Bug: `set -euo pipefail` (the bash idiom) does not parse
+
+See [[*Writing a .strip script]] below — this one directly affects how you
+should write the shebang line of every real =.strip= script.
+
+*** Limitation: multi-line if/while/for/case in a script file
+
+Every control-flow construct above was tested in its natural, everyday
+multi-line form (as you'd actually type it in an editor) as well as
+compressed onto one semicolon-joined line. The multi-line form is
+broken:
+
+#+begin_src sh
+$ cat /tmp/if1.strip
+#!/usr/bin/env bacon
+if true; then
+  echo yes
+fi
+$ ./build/release/bacon --norc /tmp/if1.strip </dev/null
+bacon: command not found: if
+Did you mean one of these?
+  1) df
+  2) id
+  3) ip
+Run 'df'? [Y/n/a/2/3] bacon: command not found: then
+...
+yes
+bacon: command not found: fi
+...
+#+end_src
+
+The block *does* execute correctly (=yes= prints), but the boundary
+keyword lines (=if=, =then=, =fi=, and likewise =while=/=do=/=done=,
+=for=/=do=/=done=, =case=/=esac=) are *also* separately dispatched as
+plain commands and fail lookup, hitting the interactive typo-correction
+prompt shown above. Two consequences:
+
+1. Every multi-line control-flow script gets noisy, confusing stderr.
+2. *If stdin is not redirected, this hangs* — the "Run 'df'? [Y/n/a/2/3]"
+   prompt blocks on a real read. This was discovered the hard way: a
+   =getopts= test script with a =while getopts ...; do ... done= loop
+   hung for a full two-minute timeout with no output until stdin was
+   explicitly closed with =</dev/null=.
+
+None of the 40 shipped examples exercise shell (not C) =if=, =while=, or
+=case= at all — only && / \vert\vert / =;= chains and C's own =for=/=while=/=switch=
+inside C blocks/regions are used, which is presumably why this has gone
+unnoticed. The single-line, semicolon-joined form (which is also all the
+test suite ever exercises, e.g. =tests/test-control-flow.c=) works
+correctly:
+
+#+begin_src sh
+$ ./build/release/bacon --norc -c 'for i in a b c; do echo "item: $i"; done'
+item: a
+item: b
+item: c
+#+end_src
+
+*Every recipe and every worked script in this document uses the
+single-line form for shell control flow, deliberately, because it is the
+only form verified to work.* =for VAR in GLOB= and =for VAR in $(cmd)=
+also don't expand their list (confirmed: =for f in *.JPG; do ...= sees
+the literal string =*.JPG=, not the matched files) — glob and command
+substitution both work fine as plain words (=echo *.JPG= expands
+correctly), just not inside a =for=\'s =in= list. Recipes below that need
+to iterate matched files use a small C block with =GDir= instead, which
+sidesteps the bug entirely and is arguably more in bacon's spirit anyway.
+
+*** Limitation: `case $var in ...` never matches
+
+#+begin_src sh
+$ ./build/release/bacon --norc -c \
+    'x=hello; case $x in hello) echo matched;; *) echo default;; esac'
+(no output at all, exit 0)
+$ ./build/release/bacon --norc -c \
+    'case hello in hello) echo matched;; *) echo default;; esac'
+matched
+#+end_src
+
+=case= against a literal word works; =case= against a variable (quoted
+or not) silently matches nothing and prints nothing. Combined with the
+multi-line bug above, shell =case= is not currently usable for anything
+data-driven. Recipes below use =[[ =~ ]]=/=if=/=elif= one-liners or C
+=switch= instead.
+
+*** Limitation: `set -u` (nounset) and standalone `trap` interact badly with `set -e`
+
+See [[*Writing a .strip script]].
+
+* Recipes
+
+Every recipe here was actually run against =./build/release/bacon= and
+the output below is real, not illustrative.
+
+** Text processing with a C function instead of awk
+
+Given the =awk= brace-quoting bug above, a C block sidesteps it entirely
+and is faster besides (no per-line fork/exec of =awk=, no format-string
+quoting to get past the shell at all):
+
+#+begin_src sh
+#!/usr/bin/env bacon
+ps aux --no-headers | sort -rnk3 | head -3 > /tmp/topcpu.txt
+{
+    FILE *f = fopen("/tmp/topcpu.txt", "r");
+    char line[512];
+    char user[64], cmd[256];
+    int pid; double cpu, mem;
+    while (fgets(line, sizeof(line), f)) {
+        sscanf(line, "%63s %d %lf %lf %*s %*s %*s %*s %*s %*s %255[^\n]",
+               user, &pid, &cpu, &mem, cmd);
+        g_print("%-10s %5.1f%%  %s\n", user, cpu, cmd);
+    }
+    fclose(f);
+}
+#+end_src
+
+Real output on this machine (columns line up, no awk quoting to fight —
+this is the honest replacement for the broken =awk '{printf ...}'= line
+in =18-text-processing.strip= and =25-mixed-c-bash.strip=; the actual
+top process names on a real desktop are long, hence the ragged right
+edge, which is =ps='s data, not a bug):
+
+#+begin_example
+zach       500.0%  ps aux --no-headers
+zach       157.0%  /usr/bin/syncthing serve --no-browser --no-restart ...
+zach        18.3%  /bin/bash -c source ~/.claude/shell-snapshots/...
+#+end_example
+
+** JSON/YAML parsing via structured_pipeline (with a workaround)
+
+The =structured_pipeline= module's =from-json=/=where=/=select=/=sort-by=/=to-table=
+commands work fine individually when they read stdin from a redirected
+*file* rather than being fed through a pipe (which triggers the
+pipeline/alias bug above) or an inline single-quoted literal (which
+triggers the brace-expansion bug):
+
+#+begin_src sh
+$ cat data.json
+[{"name":"alice","age":30,"role":"engineer"},{"name":"bob","age":25,"role":"designer"},{"name":"carol","age":35,"role":"engineer"}]
+#+end_src
+
+Reading it directly by redirection (=<=, not a pipe) was the next thing
+tried, since that avoids the multi-stage pipeline path entirely:
+
+#+begin_src sh
+$ ./build/release/bacon --norc -c "from-json < data.json"
+from-json: no input on stdin
+Usage: from-json < file.json
+#+end_src
+
+Even a single =from-json= command with a plain =<= file redirection and
+no pipe at all reports no input, despite the file existing and being
+non-empty — so this is not solely the pipeline/alias bug, there is a
+second, separate problem in how stdin reaches this module's command
+handler under redirection. Treat structured_pipeline as *currently
+broken for practical use* in this build, full stop, rather than papering
+over it with a workaround. The row-filtering/projection logic itself is
+well-implemented (see =modules/structured_pipeline/='s
+=where=/=select=/=sort-by= predicate code) — this is purely an I/O wiring
+problem. Until it's fixed, prefer =GRegex=/JSON-GLib (=json-glib= is
+already a required bacon dependency) in a C block for structured data in
+bacon scripts.
+
+** A system-info report
+
+=data/examples/16-practical-sysinfo.strip= is directly usable as-is; see
+the excerpt and real output above under the guided tour.
+
+** Batch file renaming with a C block (GDir)
+
+The documented recipe would be =for f in *.JPG; do mv "$f" "${f/IMG_/photo_}"; done=,
+but per the for-loop-glob limitation above, the glob in the =in= list is
+never expanded (the loop body sees the literal string =*.JPG= once,
+never the matched files). A small C block does the same job correctly
+and is a good demonstration of dropping into C exactly where the shell
+falls short:
+
+#+begin_src sh
+#!/usr/bin/env bacon
+{
+    GDir *d = g_dir_open(".", 0, NULL);
+    const gchar *name;
+    while ((name = g_dir_read_name(d)) != NULL) {
+        if (g_str_has_prefix(name, "IMG_") && g_str_has_suffix(name, ".JPG")) {
+            gchar *newname = g_strdup_printf("photo_%s", name + 4);
+            g_rename(name, newname);
+            g_print("renamed %s -> %s\n", name, newname);
+            g_free(newname);
+        }
+    }
+    g_dir_close(d);
+}
+#+end_src
+
+Real output, against =IMG_001.JPG=, =IMG_002.JPG=, =IMG_003.JPG=:
+
+#+begin_example
+renamed IMG_003.JPG -> photo_003.JPG
+renamed IMG_002.JPG -> photo_002.JPG
+renamed IMG_001.JPG -> photo_001.JPG
+#+end_example
+
+=${VAR/pat/rep}= substitution itself (outside of a for-loop glob list)
+works fine and is used throughout the example suite, e.g. in
+=07-glib-string-ops.strip=-adjacent scripts and =03-variables-and-env.strip=.
+
+** Watching files with inotify_watch
+
+=data/examples/38-file-watches.strip= is directly usable. A minimal
+version:
+
+#+begin_src sh
+#!/usr/bin/env bacon
+watch /tmp --pattern "*.log" echo "A log file changed!"
+watch list
+watch stop 1
+#+end_src
+
+Real output for the pattern above (from the full example run):
+
+#+begin_example
+Watching '/tmp' (watcher #2, 'watch stop 2' to cancel)
+ID    Directory                       Pattern          Command
+----  ------------------------------  ---------------  -------
+2     /tmp                            *                --pattern *.log echo A log file changed!
+#+end_example
+
+(Note the =Pattern= column shows =*= with the actual =--pattern= flag
+folded into the =Command= column — a minor display quirk, not a
+functional bug; the pattern is honored at match time.)
+
+** Sandboxed execution
+
+=data/examples/39-sandboxed-execution.strip= is directly usable. Minimal
+form:
+
+#+begin_src sh
+#!/usr/bin/env bacon
+sandbox hostname
+sandbox --net curl -s ifconfig.me
+sandbox --fs-ro /etc cat /etc/hostname
+sandbox --timeout 2 sleep 10 || echo "timed out as expected"
+#+end_src
+
+=sandbox hostname= prints the literal string =sandbox= — that is
+correct: the sandbox sets its own UTS namespace hostname to =sandbox=
+before running the command, so the isolated =hostname= call reports it.
+Requires unprivileged user namespaces
+(=cat /proc/sys/kernel/unprivileged_userns_clone= should read =1=).
+
+** Using mapfile to slurp lines
+
+=mapfile= (=readarray=) works correctly reading from a real file
+redirection in a script:
+
+#+begin_src sh
+#!/usr/bin/env bacon
+mapfile -t arr < lines.txt
+echo "count=${#arr[@]}"
+echo "first=${arr[0]}"
+echo "last=${arr[2]}"
+#+end_src
+
+Given =lines.txt= containing =one\ntwo\nthree\n=, real output:
+
+#+begin_example
+count=3
+first=one
+last=three
+#+end_example
+
+(=mapfile= inside a =-c= one-liner with =< file= reported =count=0= in
+testing — use it from a script file, not =-c=, until that's
+investigated.)
+
+** Job control patterns with & / wait / jobs
+
+Single-line form, verified working:
+
+#+begin_src sh
+$ ./build/release/bacon --norc -c 'sleep 1 & echo "started job"; jobs; wait; echo "done waiting"'
+[1] 183763
+started job
+[1]  Running        sleep 1 & echo "started job"; jobs; wait; echo "done waiting"
+done waiting
+#+end_src
+
+=jobs=, =wait=, =wait %N=, =kill %N=, =disown=, and =bg=/=fg= are all
+implemented (see =tests/test-job-runtime.c= for the exhaustive suite);
+use them from single-line command sequences given the multi-line
+control-flow limitation above.
+
+** Heredoc-driven config generation
+
+Heredocs work correctly in a script file (multi-line heredoc *bodies*
+are fine — it's control-flow *keyword* lines that are the problem, not
+heredocs):
+
+#+begin_src sh
+#!/usr/bin/env bacon
+NAME=myapp
+PORT=8080
+cat <<CFG > /tmp/myapp.conf
+[server]
+name=$NAME
+port=$PORT
+CFG
+cat /tmp/myapp.conf
+#+end_src
+
+#+begin_example
+[server]
+name=myapp
+port=8080
+#+end_example
+
+(A heredoc typed inline inside a =-c= string with literal embedded
+newlines did not print anything in testing — as with control flow, put
+heredocs in an actual script file, not a =-c= argument.)
+
+** [[ ]] and =~ validation
+
+Simple non-regex =[[ ]]= tests (string/file comparisons) work reliably
+in single-line form, e.g. from =04-conditionals.strip=:
+
+#+begin_src sh
+$ ./build/release/bacon --norc -c \
+    'test -f /etc/hostname && echo "hostname file exists" || echo "no hostname file"'
+hostname file exists
+#+end_src
+
+=[[ VAR =~ REGEX ]]= specifically was *not* confirmed working during
+verification — both a literal-string regex test and a variable-based one
+produced no output at all rather than the expected =valid=/=invalid=
+branch:
+
+#+begin_src sh
+$ ./build/release/bacon --norc -c '[[ hello =~ ^h ]]; echo "rc=$?"'
+(no output)
+#+end_src
+
+CLAUDE.md documents =BASH_REMATCH= support for ==~=, and
+=tests/test-double-bracket.c= presumably exercises it via
+=bacon_shell_execute_line= directly — but as invoked from =-c= in this
+build, it silently swallows the rest of the line. Until this is
+understood, prefer the =test=/=[= builtin's glob-based =*=/=?=  matching
+or a C =GRegex= block (=data/examples/28-c-string-processing.strip= has
+a working =GRegex= example) for validation logic.
+
+** C-and-bash mixed pipelines
+
+=data/examples/25-mixed-c-bash.strip= (minus its broken =awk= line) and
+=10-mixed-pipeline.strip= are the cleanest demonstrations: a C
+expression's stdout is exactly as pipeable as any Unix command.
+
+#+begin_src sh
+g_print("HELLO\n") | tr A-Z a-z
+#+end_src
+
+#+begin_example
+hello
+#+end_example
+
+** Using CDPATH for a project layout
+
+=CDPATH= is honored and, per bash behavior, prints the resolved path
+when a match comes from CDPATH rather than a direct relative/absolute
+path:
+
+#+begin_src sh
+$ ./build/release/bacon --norc -c \
+    'export CDPATH=/var/home/zach/source/projects; cd bacon && pwd'
+/var/home/zach/source/projects/bacon
+/var/home/zach/source/projects/bacon
+#+end_src
+
+(The first line is =cd='s CDPATH-resolved-path announcement, the second
+is the actual =pwd=.) Tab completion is CDPATH-aware too — see
+=tests/test-cdpath.c=.
+
+* Writing a .strip script
+
+** Shebang and structure
+
+#+begin_src sh
+#!/usr/bin/env bacon
+#+end_src
+
+then =chmod +x script.strip= and run it directly, or run explicitly with
+=bacon deploy.strip=.
+
+** `set -euo pipefail` — verified, with an important caveat
+
+Each flag was tested individually and in combination:
+
+| Form                          | Result |
+|--------------------------------+--------|
+| =set -e= alone                | Works — script stops after the first failing command. |
+| =set -u= alone                | *Accepted but not enforced* — referencing an undefined variable silently expands to empty instead of erroring. |
+| =set -o pipefail= alone       | Works when set as its own statement — =false \vert true; echo $?= correctly prints =1=. |
+| =set -eu -o pipefail= (separate flags) | Works — both =-e= and pipefail take effect. |
+| =set -euo pipefail= (the common bash idiom, one cluster) | *Fails to parse*: =set: -o: invalid option=. The =-o= flag cannot be combined with other short flags in one cluster; it must be split out. |
+
+Verified directly:
+
+#+begin_src sh
+$ ./build/release/bacon --norc -c 'set -euo pipefail; echo ok'
+set: -o: invalid option
+ok
+#+end_src
+
+(the script did *not* stop despite the invalid =set= invocation — worth
+knowing, since a typo'd =set= line silently keeps going rather than
+aborting the script). And the working split form:
+
+#+begin_src sh
+$ ./build/release/bacon --norc -c 'set -eu -o pipefail; echo ok; false | true; echo "pipe rc=$?"'
+ok
+pipe rc=1
+#+end_src
+
+*Use this at the top of every real =.strip= script instead of the bash
+idiom:*
+
+#+begin_src sh
+#!/usr/bin/env bacon
+set -eu -o pipefail
+#+end_src
+
+Also verified and worth knowing: once a script calls =trap= (any signal,
+any handler), =set -e= stops actually terminating the script on a
+failing command, even for a =trap= call made *after* =set -e=:
+
+#+begin_src sh
+$ cat t.strip
+#!/usr/bin/env bacon
+set -e
+trap "echo got INT" INT
+echo before
+false
+echo after
+$ ./build/release/bacon --norc t.strip
+before
+after
+#+end_src
+
+=after= should not print under =set -e=, but does once a =trap= is
+registered. =trap ... EXIT= was also verified to never fire at normal
+script termination (with or without an explicit =exit 0=), and
+=trap ... ERR= is rejected outright (=trap: ERR: invalid signal
+specification= — only real signal names are accepted, not the bash
+pseudo-signal =ERR=). *Practical implication: don't rely on =trap= for
+cleanup or on =set -e= to stop a script once a =trap= is registered —
+check =$?= manually after commands that must not fail.*
+
+** Argument handling
+
+Top-level =.strip= scripts do *not* currently receive their
+command-line arguments as =$1=/=$2=/=$#= — those positional parameters
+are populated for shell *function* calls only (confirmed: a script
+invoked as =bacon script.strip hello world= sees =$#=0= and empty
+=$1=/=$2= inside the script body). If your script needs argument
+parsing, wrap the body in a function and call it with literal arguments,
+which does populate positional parameters correctly — but keep the
+function body on the *same physical line* as its signature
+(=name() { body; }=, all one line); a function whose body is spread over
+several lines hits the same multi-line-parsing bug as =if=/=while=/=case=
+above and silently produces no output at all (confirmed while developing
+this example: splitting the =echo= onto its own line inside the braces
+made the whole call print nothing). Also confirmed: this only works from
+an actual script *file* — calling a function defined and invoked on the
+same =-c= command-line string produced no output either, for reasons not
+fully isolated during this pass; use a =.strip= file.
+
+#+begin_src sh
+#!/usr/bin/env bacon
+parse_args() { echo "1=$1 2=$2 count=$#"; }
+parse_args hello world
+#+end_src
+
+#+begin_example
+1=hello 2=world count=2
+#+end_example
+
+=getopts= is implemented and unit-tested
+(=tests/test-new-builtins-3.c=) against explicit =getopts optstring name
+[args]= invocations, but a real top-level =$@=-driven CLI parser loop
+(=while getopts "vn:" opt; do ... done=) hits the multi-line
+control-flow bug above and was not gotten working end to end during
+verification.
+
+** Exit codes
+
+Standard: =0= for success, non-zero otherwise; =false=, failed =test=/=[=,
+and external command failures all propagate their real exit status
+(=data/examples/12-error-handling.strip=). =$?= after a pipeline reflects
+the last stage unless =pipefail= is set (verified above).
+
+** A complete worked script
+
+This is real, was actually run, and its output below is unedited. It
+backs up a directory of =.txt= files into a timestamped directory, using
+only patterns verified above: =set -eu -o pipefail= (split form), a C
+block instead of a for-loop glob (sidesteps both the glob-in-=for=
+limitation and the multi-line =while= issue), and an exported shell
+variable to hand a path from shell into the C block via =g_getenv=
+(plain, unexported shell variables are not visible to =g_getenv=,
+confirmed while developing this example — a first attempt without
+=export DEST= silently backed up into a directory =ls= reported as
+empty):
+
+#+begin_src sh
+#!/usr/bin/env bacon
+# backup.strip — copy *.txt files into a timestamped backup dir
+set -eu -o pipefail
+
+STAMP=$(date +%Y%m%d-%H%M%S)
+export DEST="/tmp/backup-$STAMP"
+mkdir -p "$DEST"
+
+{
+    GDir *d = g_dir_open(".", 0, NULL);
+    const gchar *name;
+    gint count = 0;
+    const gchar *destdir = g_getenv("DEST");
+    while ((name = g_dir_read_name(d)) != NULL) {
+        if (g_str_has_suffix(name, ".txt")) {
+            gchar *dst = g_strdup_printf("%s/%s", destdir, name);
+            gchar *contents = NULL;
+            gsize len = 0;
+            if (g_file_get_contents(name, &contents, &len, NULL)) {
+                g_file_set_contents(dst, contents, len, NULL);
+                g_free(contents);
+                count++;
+            }
+            g_free(dst);
+        }
+    }
+    g_dir_close(d);
+    g_print("backed up %d .txt files\n", count);
+}
+
+echo "backup dir: $DEST"
+ls "$DEST" | wc -l
+#+end_src
+
+Run against a directory with three =.txt= files (=a.txt=, =b.txt=,
+=c.txt=), real unedited output:
+
+#+begin_example
+backed up 3 .txt files
+backup dir: /tmp/backup-20260905-102054
+3
+#+end_example
+
+Notice this script deliberately avoids a shell =while= loop entirely
+(even a piped one-liner) — everything that needs to iterate goes through
+the C block, both to sidestep the multi-line control-flow bug and
+because it is genuinely the more natural bacon idiom for this kind of
+work.
+
+* When NOT to use bacon
+
+- *You need portable POSIX sh* that runs unmodified on whatever shell
+  ships on the target box. bacon is a specific binary you must build and
+  install; a bash/POSIX script is closer to "runs everywhere."
+- *Your script is mostly text munging with no numeric hot loop.* Real
+  =sed=/=awk=/=jq=/=grep= are more concise and battle-tested for that,
+  and — as documented above — =awk= one-liners containing a brace group
+  and JSON literals piped through =structured_pipeline= currently hit
+  real parser bugs in bacon. Don't fight the tool; use plain external
+  =awk=/=jq= for that slice of the script.
+- *You need real multi-line shell control flow* (=if=/=while=/=for=/=case=
+  spread across several lines, the way virtually every real shell script
+  is written) in a script file or piped input — this is currently broken
+  (see above). Everything works if compressed to one semicolon-joined
+  line, which is workable for small scripts but is a real ergonomic cost
+  for anything nontrivial, and is not how anyone naturally writes shell.
+- *You need the D-Bus, GObject-introspection, or HTTP-client modules*
+  (=dbus=, =gi=, =http=) — all three are unreachable in this build due to
+  the typo-correction shadowing bug above. Use =gdbus=/=busctl=,
+  =python3 -c 'import gi'=, or =curl= directly instead, until that's
+  fixed.
+- *You want a stable, widely-documented scripting target for a team.*
+  bacon is a single-maintainer project with sharp edges (this document
+  found and root-caused five distinct parser/dispatch bugs in a single
+  pass); bash's warts are at least extremely well documented and Stack
+  Overflow has already hit every one of them.
+- *Startup latency matters for very short-lived invocations* and the
+  script has no C in it at all — you're paying for a GObject-based shell
+  with none of its benefit; plain =/bin/sh= starts faster for a
+  one-liner.

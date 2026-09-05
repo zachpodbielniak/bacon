@@ -1,0 +1,849 @@
+#+title: bacon Modules
+#+options: toc:3 num:nil ^:nil
+
+This document covers the 22 first-party modules shipped in =modules/= and
+built by =make modules=. It is a *user's* guide: what each module does,
+what it needs to work, and the exact commands/keybindings/variables it
+provides. If you want to write your own module, see
+[[file:module-development.org][Module Development]] instead.
+
+* What is a module?
+
+A module is a shared library (=.so=) that is a GObject subclass of
+=BaconModule=, implementing one or more of the 13 hook GInterfaces
+(=BaconInputFilter=, =BaconOutputFilter=, =BaconCommandInterceptor=,
+=BaconPromptProvider=, =BaconCompletionProvider=, =BaconDirectoryHook=,
+=BaconVariableHook=, =BaconJobHook=, =BaconPipelineObserver=,
+=BaconSignalHandler=, =BaconErrorHandler=, =BaconStartupShutdown=). The
+=BaconModuleManager= auto-detects which interfaces a loaded module
+implements and inserts it into the matching priority-sorted hook chain
+(=src/module/bacon-module-manager.c=). Lower priority numbers run first
+(=BACON_MODULE_PRIORITY_HIGHEST= = -1000 ... =BACON_MODULE_PRIORITY_LOWEST=
+= 1000, default =BACON_MODULE_PRIORITY_NORMAL= = 0; see
+=src/bacon-enums.h=). Most modules leave the default priority; only
+=starship= (HIGH, so it wins the prompt) and =typo_correction= (LOW, so
+other error handlers get first crack) set one explicitly.
+
+** Where modules live and how they load
+
+Verified by reading =create_shell()= in =src/main.c= (around line 253):
+at startup bacon scans, *in this order*, every =.so= file (via
+=bacon_module_manager_load_from_directory()=, which only looks one level
+deep and matches the literal suffix =.so=) in:
+
+1. The build tree's module output directory (=BACON_DEV_MODULE_DIR=,
+   only if it exists on disk) --- this is what makes
+   =./build/release/bacon= automatically pick up
+   =build/release/modules/*.so= without installing anything.
+2. The installed system module directory, baked in at compile time as
+   =BACON_MODULEDIR= (=config.mk=: =MODULEDIR ?= $(LIBDIR)/bacon/modules=,
+   i.e. typically =/usr/local/lib/bacon/modules= or
+   =/usr/lib/bacon/modules= depending on how bacon was configured/packaged)
+   --- skipped if it resolves (via =realpath=) to the same directory as
+   #1, to avoid double-loading and duplicate-name warnings.
+3. An extra directory given with =-M PATH= / =--module-dir=PATH= on the
+   command line, again skipped if it's a duplicate of #1 or #2.
+
+Every =.so= found in those directories is loaded and then
+*all* loaded modules are activated unconditionally with
+=bacon_module_manager_activate_all()=. There is no distinction between
+"installed" and "enabled" --- a module that is present in a scanned
+directory *and* whose =activate()= vfunc returns =TRUE= is active for the
+rest of the session.
+
+This happens for every invocation mode: interactive, =-c=, script file,
+and piped stdin. Modules load and activate even with =--norc= (verified:
+=./build/release/bacon --norc -c 'echo x'= loads all 22 bundled modules
+exactly the same as a normal run --- =--norc= only skips sourcing the
+various rc files, it has nothing to do with module loading).
+
+** Checking which modules are active
+
+*There is no introspection builtin.* Neither =type= nor =help= lists
+module-provided pseudo-commands (verified: =type bm=, =type fzf-select=,
+=type timer= all print "not found" even though the corresponding modules
+are loaded and active --- command-interceptor-provided commands are not
+registered the way real builtins are, so =type= never sees them). There
+is also no =module=/=modules= builtin in
+=src/core/bacon-builtins.c=/=bacon_shell_register_default_builtins()=.
+Grepping the module manager and shell core turns up
+=bacon_module_manager_list_modules()= as a C API, but nothing in the
+shell surfaces it to a builtin command. In practice, to see what is
+active you either:
+
+- Run with a build that has =-M= pointed only at the directories you
+  care about, or
+- Watch stderr at startup: =bacon_module_manager_load_from_directory()=
+  logs a =g_warning= for any =.so= it fails to open or register, and a
+  module's own =activate()= may =g_warning= if a runtime dependency (e.g.
+  the =fzf= or =starship= binary) is missing, so a clean, warning-free
+  startup is your best signal that everything you expected to load did.
+- Read the source of =modules/*/bacon-*-module.c= and cross-reference
+  against this document.
+
+** Enabling, disabling, and configuring modules
+
+*The only real mechanism is which =.so= files exist in a scanned
+directory.* To disable a single first-party module, remove or rename its
+=.so= (e.g. =rm build/release/modules/typo_correction.so=, or for an
+installed build, the corresponding file under =$MODULEDIR=) --- there is
+no config setting, environment variable, or CLI flag that turns an
+individual module off by name. To use a curated subset without touching
+the install, copy the =.so= files you want into a private directory and
+point at it with =-M=; note this is *additive* (the system directory is
+still scanned too, so this does not exclude system modules), so a true
+"only these modules" setup means removing the unwanted =.so= from
+=$MODULEDIR= itself, or building/installing without them.
+
+There is one piece of dead configuration worth flagging: =bacon-config.c=
+defines a =module_path= config key (parsed at
+=src/core/bacon-config.c:176-177= and exposed via
+=bacon_config_get_module_paths()=) and seeds a default list that includes
+=~/.bacon/modules=. *None of this is consulted by the module-loading code
+in =src/main.c=* --- =create_shell()= never calls
+=bacon_config_get_module_paths()=. Setting =module_path= in your config
+file, or creating =~/.bacon/modules=, currently has no effect on which
+modules load. See the verification log at the end of this document.
+
+* Quick reference
+
+| Module               | What it does                                             | Hooks implemented                                              | Extra runtime deps                | Adds builtins?                    |
+|----------------------+-----------------------------------------------------------+------------------------------------------------------------------+------------------------------------+-------------------------------------|
+| autosuggestions      | Fish-style ghost-text suggestions from history            | InputFilter, CompletionProvider                                 | none                                | no                                  |
+| bookmarks            | Named directory bookmarks                                 | CommandInterceptor, CompletionProvider                          | none                                | =bookmark=                         |
+| clipboard            | Pipe stdin to/from the system clipboard                   | CommandInterceptor, CompletionProvider                          | =wl-copy=/=wl-paste= or =xclip=    | =clip=                             |
+| command_not_found    | Suggests the package that provides a missing command      | ErrorHandler                                                    | =dnf= (Fedora/RHEL only)           | no                                  |
+| dbus                 | D-Bus session/system client + exposes the shell on D-Bus   | StartupShutdown, CommandInterceptor, CompletionProvider          | none (uses GIO)                    | =dbus=                             |
+| direnv               | Auto-sources =.envrc= on =cd=, unwinds it on leaving       | DirectoryHook                                                   | none (does not shell out to direnv)| no                                  |
+| fzf                  | Fuzzy history/file/directory picker on keybindings         | CommandInterceptor, StartupShutdown                              | =fzf=, =find=                      | no (internal pseudo-commands only) |
+| git                  | Git branch/dirty status in the prompt + branch completion  | PromptProvider, DirectoryHook, CompletionProvider                | =git=                              | no                                  |
+| gobject_inspector    | Inspect live GTypes and call into GI typelibs              | CommandInterceptor, CompletionProvider                          | libgirepository-2.0                | =inspect=, =gi=                    |
+| http_client          | Built-in HTTP client                                       | CommandInterceptor, CompletionProvider                          | libsoup3, json-glib                | =http=                             |
+| inotify_watch        | Run a command when files under a directory change          | CommandInterceptor, CompletionProvider                          | none (uses GIO GFileMonitor)       | =watch=                            |
+| notify               | Desktop notification for long/background commands          | PipelineObserver, JobHook                                       | =notify-send=                      | no                                  |
+| pipelog              | Logs every pipeline run to JSONL + stats command            | PipelineObserver, CommandInterceptor, CompletionProvider          | json-glib                          | =pipelog=                          |
+| sandbox              | Run a command in isolated Linux namespaces                 | CommandInterceptor, CompletionProvider                          | Linux user namespaces (kernel)     | =sandbox=                          |
+| smart_paste          | Detects multi-line paste, offers to convert to =;=-joined  | InputFilter                                                     | none                                | no                                  |
+| starship             | Delegates prompt rendering to the =starship= binary         | PromptProvider                                                  | =starship=                         | no                                  |
+| structured_pipeline  | Typed, tabular data flowing through pipelines (JSON/GVariant)| CommandInterceptor, CompletionProvider                         | none (uses GIO for =ls --structured=)| =where=, =select=, =sort-by=, =from-json=, =to-json=, =to-table=, =builtins=, =ls --structured= |
+| sudo_bang            | Esc,Esc toggles a =sudo = prefix on the current line        | StartupShutdown                                                 | readline                           | no                                  |
+| syntax_highlight     | Colors the command word as you type (color/builtin/alias/unknown)| InputFilter                                                | none                                | no                                  |
+| systemd              | Tab-completion for =systemctl= subcommands and unit names   | StartupShutdown, CompletionProvider                              | =systemctl=                        | no                                  |
+| timer                | Shows elapsed time in the prompt for slow commands          | PipelineObserver, PromptProvider                                 | none                                | no                                  |
+| typo_correction      | "Did you mean...?" suggestions on command-not-found         | ErrorHandler, StartupShutdown, CompletionProvider                | readline                           | no (can invoke =alias= internally) |
+
+"Adds builtins" here means a command registered through
+=BaconCommandInterceptor=, which behaves like a builtin from the user's
+perspective but is *not* visible to =type= or =help= (see above) and is
+subject to the shadowing gotcha described in [[*Command interceptors can be shadowed by typo_correction][Troubleshooting]].
+
+* Modules
+
+** autosuggestions
+
+Renders the rest of the most recent matching history entry as dim gray
+"ghost text" after your cursor, fish-shell style
+(=modules/autosuggestions/bacon-autosuggestions-module.c=).
+
+- *Implements:* =BaconInputFilter= and =BaconCompletionProvider=.
+- *How it works:* on each keystroke, =filter_input()= searches history
+  for the most recent entry that has the current input as a proper
+  prefix (must be strictly longer) and renders the remainder wrapped in
+  =\033[38;5;240m= ... =\033[0m=. The completion provider offers the same
+  suggestion as a completion candidate if it's still a prefix match.
+- *Requirements:* none — pure GLib/history logic, no external process.
+- *Builtins / keybindings / variables:* none. There is no dedicated
+  "accept suggestion" keybinding installed by this module; acceptance
+  goes through the normal completion-provider/readline path.
+- *Gotchas:* degrades silently to a no-op filter (returns input
+  unchanged) if there's no shell reference, no history, or no match.
+
+** bookmarks
+
+Named directory bookmarks, stored one =NAME=PATH= pair per line at
+=$XDG_DATA_HOME/bacon/bookmarks= (typically
+=~/.local/share/bacon/bookmarks=), created on first use.
+
+- *Implements:* =BaconCommandInterceptor= and =BaconCompletionProvider=.
+- *Builtin:* =bookmark= (singular), with subcommands:
+  #+begin_src sh
+  bookmark add NAME [PATH]   # default PATH = current directory
+  bookmark go NAME           # cd's to the bookmarked path
+  bookmark list
+  bookmark rm NAME
+  bookmark --help
+  #+end_src
+- *Requirements:* none.
+- *Gotchas:*
+  - Lines starting with =#= or blank lines in the bookmarks file are
+    skipped when loading, so you can hand-edit/comment the file.
+  - =bookmark go= requires a captured shell reference (set in
+    =BaconStartupShutdown.on_startup=); if that hook never ran, it fails
+    with exit code 1.
+  - See [[*Command interceptors can be shadowed by typo_correction][Troubleshooting]] --- on a stock Fedora system with a script or
+    binary named e.g. =bookmarks= on =$PATH=, typing =bookmark ...= may
+    get hijacked into a typo-correction prompt instead of running the
+    module. This was reproduced live: with a =~/bin/scripts/bookmarks=
+    on =$PATH=, =bookmark --help= produced =Did you mean 'bookmarks'?=
+    instead of the module's help text.
+
+** clipboard
+
+Pipeline clipboard integration for Wayland or X11.
+
+- *Implements:* =BaconCommandInterceptor= and =BaconCompletionProvider=.
+- *Builtin:* =clip=:
+  #+begin_src sh
+  echo hi | clip     # copy stdin to the clipboard
+  clip paste         # print clipboard contents to stdout
+  clip --help
+  #+end_src
+- *Backend detection:* reads =$WAYLAND_DISPLAY= and =$DISPLAY= via
+  =g_getenv= (=detect_backend()=). Wayland present -> shells out to
+  =wl-copy=/=wl-paste=; else X11 present -> =xclip -selection clipboard=
+  (and =-o= for paste).
+- *Requirements:* =wl-copy=/=wl-paste= (Wayland) or =xclip= (X11) must be
+  on =$PATH=. There is no fallback to =xsel=, =pbcopy=, or any other
+  clipboard tool.
+- *Degradation:* if neither =$WAYLAND_DISPLAY= nor =$DISPLAY= is set,
+  =clip= fails immediately with =clip: no display server detected
+  (neither WAYLAND_DISPLAY nor DISPLAY is set)= — no headless/SSH
+  fallback.
+- *Gotchas:* =clip= (copy) requires data on stdin; run non-interactively
+  (piped), not typed at a TTY (=read_stdin_to_string()= refuses if stdin
+  is a TTY).
+
+** command_not_found
+
+Fedora/RHEL-specific "which package provides this?" suggestion.
+
+- *Implements:* =BaconErrorHandler= only.
+- *Requirements:* the =dnf= package manager (invoked as =dnf provides
+  '*/bin/%s' -q -C 2>/dev/null=). On any other distro (Debian/Ubuntu's
+  =apt=, Arch's =pacman=, etc.) this module silently never suggests
+  anything — there is no other package-manager backend.
+- *Behavior:* caches both hits and misses per command name in memory for
+  the session, so a repeated typo doesn't re-invoke =dnf=.
+- *Builtins / keybindings / variables:* none.
+- *Gotchas:* parses =dnf provides= output with fragile string-splitting
+  (drops the =-version-release.arch= suffix heuristically) tied to
+  current =dnf= output formatting; if =dnf= is missing or the query
+  fails, it degrades to no suggestion with no error shown.
+
+** dbus
+
+Both a D-Bus CLI client and a service: it publishes the shell itself on
+the *session* bus as =com.bacon.Shell= (object path =/com/bacon/Shell=),
+exposing methods =GetCwd() -> s=, =GetHistory(u) -> as=, =ListJobs() ->
+a(usb)=, and =Execute(s) -> i=.
+
+- *Implements:* =BaconStartupShutdown= (owns the bus name),
+  =BaconCommandInterceptor= (the =dbus= builtin), and
+  =BaconCompletionProvider=.
+- *Builtin:* =dbus=, with an optional =--system= flag to target the
+  system bus instead of the (default) session bus:
+  #+begin_src sh
+  dbus call [--system] DEST OBJECT INTERFACE.METHOD [ARGS...]
+  dbus get [--system] DEST OBJECT INTERFACE.PROPERTY
+  dbus set [--system] DEST OBJECT INTERFACE.PROPERTY VALUE
+  dbus introspect [--system] DEST OBJECT
+  dbus list-names [--system]
+  dbus monitor [--system] DEST OBJECT INTERFACE.SIGNAL
+  dbus --help
+  #+end_src
+- *Requirements:* a reachable D-Bus session (and/or system) bus; no
+  external binary, all done via GIO's =GDBusConnection=.
+- *Security note:* because =Execute(s)= runs the given string with
+  =bacon_shell_execute_line()=, *any process on your session bus can run
+  arbitrary shell commands inside your running bacon session* while this
+  module is active. There is no authentication/allowlist beyond whatever
+  the session bus's own access control provides.
+- *Gotchas:*
+  - Multiple positional call arguments must be given as one GVariant
+    tuple-literal string, not bare space-separated primitives.
+  - =dbus monitor= blocks the shell and installs its own =SIGINT=
+    handler so Ctrl-C stops the monitor rather than killing bacon; the
+    previous handler is restored afterward.
+  - If bus-name ownership is lost while running, the module just logs a
+    warning — no automatic re-acquire.
+
+** direnv
+
+Auto-loads (sources in-process) a =.envrc= file when you =cd= into a
+directory that has one, and restores the pre-load environment snapshot
+when you leave that directory.
+
+- *Implements:* =BaconDirectoryHook= only.
+- *How it works:* on every directory change it first checks whether the
+  directory being *left* had a loaded =.envrc= and, if so, restores
+  environment variables to their pre-load snapshot (added vars unset,
+  changed vars restored, removed vars restored) before looking at the
+  *new* directory for its own =.envrc=.
+- *Requirements:* none — this reimplements direnv's core loading
+  behavior using =bacon_shell_source_file()=; it does *not* shell out to
+  the real =direnv= binary.
+- *Important difference from real direnv:* there is no
+  "=direnv allow="=-style trust/permission model. Any =.envrc= found is
+  sourced automatically the moment you =cd= into that directory — treat
+  this as considerably less safe than upstream direnv if you =cd= around
+  untrusted repositories.
+- *Gotchas:* a directory is marked "loaded" before the source attempt is
+  made, so if sourcing =.envrc= fails (a warning is printed), it will
+  *not* be retried on repeat visits unless you first =cd= away and back.
+  Re-entering the same directory without leaving does not re-source.
+- *Builtins / keybindings / variables:* none.
+
+** fzf
+
+Wires the external =fzf= fuzzy finder into three readline keybindings.
+
+- *Implements:* =BaconCommandInterceptor= (for its own internal
+  pseudo-commands) and =BaconStartupShutdown= (installs/removes
+  keybindings).
+- *Requirements:* the =fzf= binary on =$PATH=. If not found,
+  =activate()= returns =FALSE=, logs =fzf module: 'fzf' binary not found
+  in PATH=, and *no keybindings are installed at all* — Ctrl-R keeps
+  readline's normal reverse-history-search behavior.
+- *Keybindings* (installed only if =fzf= is present):
+  | Key    | Action                                                      |
+  |--------+---------------------------------------------------------------|
+  | Ctrl-R | Fuzzy history search via =fzf= (replaces reverse-i-search)    |
+  | Ctrl-T | Fuzzy file picker (candidates from =find . -maxdepth 5 -not -path '*/.git/*'=) |
+  | Alt-C  | Fuzzy =cd= into a subdirectory (same =find=, restricted to =-type d=) |
+  On shutdown, Ctrl-R is explicitly rebound back to readline's built-in
+  =reverse-search-history=; Ctrl-T and Alt-C are unbound.
+- *Internal pseudo-commands* (=__fzf_history=, =__fzf_file=,
+  =__fzf_cd=) are triggered by the keybindings, not meant to be typed by
+  hand.
+- *Requirements detail:* also shells out to =find= for candidates (file
+  and directory pickers), so both =fzf= and =find= need to be present.
+- *Gotchas:* fzf exit code 130 (Ctrl-C in fzf) and 1 (no match) are both
+  treated as "user cancelled, do nothing" — not errors.
+
+** git
+
+Shows the current branch (and a =*= if dirty) in the prompt, and
+completes local branch names after =git <TAB>=.
+
+- *Implements:* =BaconPromptProvider=, =BaconDirectoryHook= (invalidates
+  its cache on =cd=), =BaconCompletionProvider=.
+- *Requirements:* the =git= binary; runs =git rev-parse
+  --is-inside-work-tree=, =git rev-parse --abbrev-ref HEAD=, =git status
+  --porcelain=, and (for completion) =git branch --format=%(refname:short)=.
+- *Prompt format:* =" (branch*)"= if dirty, =" (branch)"= if clean.
+- *Interaction with =starship=:* if the shell's =prompt_format= config
+  value is empty, this module deliberately skips rendering — the comment
+  in source explains this is meant to defer entirely to an external
+  full-prompt renderer such as =starship= so git info isn't duplicated.
+- *Gotchas:* state is cached and only refreshed on the next prompt
+  render or completion request after a directory change — not on every
+  keystroke. Git's own stderr (e.g. "fatal: not a git repository") is
+  deliberately swallowed so it never leaks to your terminal on the first
+  TAB press outside a repo.
+- *Builtins / keybindings / variables:* none.
+
+** gobject_inspector
+
+A GObject/GObject-Introspection debugging tool: introspect live GTypes
+registered in the current process, and query/call into GI typelibs.
+
+- *Implements:* =BaconCommandInterceptor=, =BaconCompletionProvider=.
+- *Builtins:*
+  #+begin_src sh
+  inspect TYPE_NAME        # hierarchy, interfaces, properties, signals
+  inspect --help
+
+  gi list [NAMESPACE]
+  gi info NAMESPACE.Name
+  gi require NAMESPACE [VERSION]
+  gi call NS.func(args...)
+  gi --help
+  #+end_src
+- *Requirements:* libgirepository-2.0 (linked, always present if bacon
+  was built with it — no runtime fallback needed since it's a link-time
+  dependency, not an optional external binary).
+- *Gotchas:*
+  - =inspect= only finds types that are *already registered in the
+    current process* — a type from a module that hasn't been loaded yet
+    won't be found even if it's technically valid.
+  - GI namespaces are auto-loaded on first access; a bad/missing
+    namespace gives an explicit "could not load namespace" error.
+  - =gi call= argument support is explicitly limited to booleans,
+    integers, floats, strings, and GType names — arrays and structs are
+    "not yet supported" per the module's own =--help= text, and the
+    argument count must exactly match the function's declared "in" arg
+    count.
+- *Keybindings / variables:* none.
+
+** http_client
+
+An =http= builtin backed by libsoup3, with a reused =SoupSession= for
+keep-alive/cookies across requests in the same shell session.
+
+- *Implements:* =BaconCommandInterceptor=, =BaconCompletionProvider=.
+- *Builtin:*
+  #+begin_src sh
+  http GET|POST|PUT|DELETE URL [OPTIONS]
+  http HEAD URL
+  http download URL [--output FILE]
+  http --help
+  #+end_src
+  Options: =--header Key:Value= (repeatable), =--data BODY=, =--json=,
+  =--output FILE=, =-v=/=--verbose=.
+- *Requirements:* libsoup3 and json-glib, linked at build time — no
+  external binary (=curl=, =wget=, etc.) is spawned.
+- *Behavior:* User-Agent is hardcoded to =BaconShell/1.0=, timeout to 30
+  seconds; JSON responses (detected by =Content-Type: application/json=
+  or a =+json= suffix) are pretty-printed, otherwise raw output is shown.
+  =http download= without =--output= derives the filename from the URL's
+  last path segment, falling back to the literal name =download= if none.
+- *Exit code convention:* 0 for HTTP status 200-399, 1 otherwise.
+- *Gotchas:* =--json= without =--data= only sets an =Accept:
+  application/json= header — it does not synthesize a JSON request body.
+- *Keybindings / variables:* none.
+
+** inotify_watch
+
+A =watch= builtin that runs a command whenever files change under a
+directory, using GLib's =GFileMonitor= (which uses inotify on Linux
+under the hood, but the module never calls inotify syscalls directly).
+
+- *Implements:* =BaconCommandInterceptor=, =BaconCompletionProvider=.
+- *Builtin:*
+  #+begin_src sh
+  watch [OPTIONS] DIR COMMAND
+  watch list
+  watch stop [ID]
+  watch --help
+  #+end_src
+  Options: =--pattern GLOB=, =--recursive=/=-r=, =--event TYPE= (comma/
+  pipe/plus-separated: =created=, =deleted=, =modified=/=changed=),
+  =--exec= (passes the changed filename to the command via a =$FILE=
+  environment variable).
+- *Requirements:* none beyond GIO, which is a core dependency.
+- *Gotchas:*
+  - Changes are debounced at a fixed 100ms to coalesce rapid-fire
+    events — not configurable.
+  - =--recursive= snapshots the directory tree *at watch-setup time* and
+    creates one monitor per existing subdirectory; directories created
+    *after* the watch starts are not picked up until you recreate the
+    watch.
+  - =watch stop= with no ID stops *all* active watchers at once.
+- *Keybindings / variables:* none (aside from the =$FILE= it injects
+  into the spawned command's own environment when =--exec= is used).
+
+** notify
+
+Fires a desktop notification (via =notify-send=) for slow foreground
+commands and for background jobs finishing.
+
+- *Implements:* =BaconPipelineObserver=, =BaconJobHook=.
+- *Requirements:* =notify-send= on =$PATH=. There is no check for its
+  presence — if it's missing, the async spawn just fails with its return
+  value unchecked, so you get no notification and no error either.
+- *Behavior:* a foreground pipeline's *first stage only* (stage index 0)
+  is timed; if it runs =>= 30 seconds (hardcoded threshold, not
+  configurable), a notification fires when it completes. Background jobs
+  notify on finish (with exit status and command text, but no duration —
+  the module deliberately doesn't track background start time). Stopped
+  (not finished) jobs never notify.
+- *Gotchas:* only the first stage of a multi-stage pipeline (=cmd1 |
+  cmd2=) is timed/notified — later stages are untracked.
+- *Builtins / keybindings / variables:* none.
+
+** pipelog
+
+Logs every pipeline execution as one JSON line to
+=$XDG_DATA_HOME/bacon/pipelog.jsonl= (typically
+=~/.local/share/bacon/pipelog.jsonl=): timestamp, command, exit code,
+duration in ms, and cwd.
+
+- *Implements:* =BaconPipelineObserver= (the logging), =BaconCommandInterceptor=
+  and =BaconCompletionProvider= (the =pipelog= builtin).
+- *Builtin:*
+  #+begin_src sh
+  pipelog stats
+  pipelog --help
+  #+end_src
+  =pipelog stats= prints aggregate stats from the log file; running it
+  with no subcommand prints a usage line and exits 1.
+- *Requirements:* json-glib (linked). No external process.
+- *Gotchas:*
+  - Only the *last* stage of a pipeline is logged (earlier stages are
+    skipped).
+  - =pipelog= invocations themselves are deliberately excluded from the
+    log to avoid self-referential noise.
+  - Malformed JSON lines already in the log file are silently skipped
+    when computing stats, rather than erroring.
+  - Missing log file just prints "No pipeline log data yet." rather than
+    failing.
+
+** sandbox
+
+Runs a command in isolated Linux namespaces via a direct =clone()= call
+(not =bwrap=/=firejail= — no external sandboxing binary is used at all).
+
+- *Implements:* =BaconCommandInterceptor=, =BaconCompletionProvider=.
+- *Builtin:*
+  #+begin_src sh
+  sandbox [OPTIONS] COMMAND [args...]
+  sandbox --help
+  #+end_src
+  Options: =--net= (allow networking; by default a new network namespace
+  with no interfaces is created, i.e. no network), =--fs-ro PATH=
+  (read-only bind mount), =--fs-rw PATH= (read-write bind mount),
+  =--timeout SECS= (SIGALRM-based kill after N seconds).
+- *Requirements:* an unprivileged-user-namespaces-capable kernel. The
+  module checks =/proc/sys/kernel/unprivileged_userns_clone= (treats a
+  missing file, or contents =1=, as "available").
+- *By default* it creates new mount, PID, UTS, network, and user
+  namespaces (=CLONE_NEWNS|CLONE_NEWPID|CLONE_NEWUTS|CLONE_NEWUSER=, plus
+  =CLONE_NEWNET= unless =--net= is given), remaps your UID/GID to root
+  *inside* the namespace only, mounts a private 256MB tmpfs over =/tmp=,
+  and sets the hostname inside the namespace to =sandbox= so it's
+  visually obvious you're inside one.
+- *Degradation:* if unprivileged user namespaces are unavailable, it
+  prints =sandbox: WARNING — user namespaces unavailable, running
+  without sandboxing= and runs the command completely unsandboxed
+  (plain fork/exec) rather than refusing to run.
+- *Exit code convention:* 124 on timeout (matches =timeout(1)=), 127 on
+  exec failure, 126 on clone/fork/wait failure, =128 + signal= if the
+  child was killed by a signal.
+- *Keybindings / variables:* none.
+
+** smart_paste
+
+Detects a multi-line paste (more than one line arriving as a single
+input chunk) and offers a y/N confirmation before running it, to guard
+against accidentally pasting and immediately executing multiple
+commands.
+
+- *Implements:* =BaconInputFilter= only.
+- *Requirements:* none; reads the confirmation directly off stdin with
+  =fgetc=, not via readline.
+- *Behavior:* if you decline, newlines in the pasted text are converted
+  to =;= (with trailing =;= stripped) rather than aborting outright, so
+  the paste still runs, just as one semicolon-joined line instead of
+  line-by-line.
+- *Gotchas:* the module tracks a =last_newline_time= field and a 50ms
+  "paste window" constant, but per its own source comment this timing
+  isn't actually load-bearing — detection is driven entirely by "more
+  than one newline in the input", not timing.
+- *Builtins / keybindings / variables:* none.
+
+** starship
+
+Delegates prompt rendering entirely to the external
+[[https://starship.rs][starship]] binary.
+
+- *Implements:* =BaconPromptProvider= only.
+- *Priority:* =BACON_MODULE_PRIORITY_HIGH=, set explicitly in
+  =bacon_starship_module_init()= so starship's prompt wins over other
+  prompt providers (e.g. =git=, =timer=) that run at normal priority.
+- *Requirements:* the =starship= binary on =$PATH=
+  (=g_find_program_in_path("starship")=). If missing, activation logs
+  =starship module: 'starship' binary not found in PATH= and =activate()=
+  returns =FALSE= — the module does not load, and prompt rendering falls
+  back to whatever the shell/other modules provide.
+- *Behavior:* sets =STARSHIP_SHELL=bacon= in the environment and invokes
+  =starship prompt --status=EXIT_CODE --jobs=N_JOBS= on every prompt
+  render, wrapping the ANSI escape sequences in readline's =\001=/=\002=
+  invisible-region markers so line-length calculation stays correct.
+- *Usage:* set =prompt_format=""= in your bacon config so nothing else
+  (e.g. the =git= module) also renders a prompt segment — starship then
+  owns the whole prompt line, as documented in the module's own header
+  comment. If you leave =prompt_format= non-empty, starship's output is
+  appended as one more segment instead.
+- *Degradation:* falls back to a plain =$ = prompt if the spawn fails or
+  =starship= exits non-zero.
+- *Builtins / keybindings / variables:* none (aside from setting
+  =STARSHIP_SHELL=).
+
+** structured_pipeline
+
+Lets typed, tabular data (JSON in, or GVariant =aa{sv}= internally) flow
+through a pipeline, with SQL/PowerShell-ish filter/select/sort verbs.
+
+- *Implements:* =BaconCommandInterceptor=, =BaconCompletionProvider=.
+- *Builtins:*
+  #+begin_src sh
+  ls --structured [PATH...]      # columns: permissions, links, owner,
+                                   # group, size, date, name, type
+  where COLUMN OP VALUE           # OP: == != > < >= <= =~ (regex)
+  where { .COLUMN OP VALUE }      # brace form, see gotcha below
+  select COLUMN [COLUMN...]
+  sort-by COLUMN [--desc]         # "sort" also accepted as an alias
+  from-json
+  to-json [--pretty]
+  to-table [--no-header]
+  builtins                        # lists these commands + their I/O types
+  #+end_src
+  =where= also understands size suffixes =K=/=M=/=G=/=T= (powers of
+  1024) in the value, e.g. =where size > 1M=.
+- *Requirements:* none beyond GIO (used for =ls --structured='s
+  directory enumeration).
+- *How it chains:* for a pipeline whose *leading* stages are all
+  structured-pipeline commands, it processes the longest such prefix
+  in-memory as GVariant; if a non-structured external command follows,
+  it converts to JSON and pipes it through the remaining stages via
+  =popen()= (shell-quoted) rather than staying in-process for the whole
+  pipeline.
+- *Important gotcha — brace syntax vs. redirection:* because bacon's
+  parser consumes =>= and =<= as redirection operators *before* this
+  module ever sees the line, =where { .size > 1M }= arrives as
+  =argv=["{",".size","}"]= plus a parsed output redirection with target
+  =1M=; =>== arrives even more oddly (target literal =\"=\"= plus a
+  separate value token). The module has special-case reconstruction
+  logic for exactly this (=parse_where_args()=), but if you write your
+  own tooling around it, be aware the "clean" =where COLUMN OP VALUE=
+  form (no braces) does not have this problem.
+  =to-json=/=to-table= are terminal within a structured chain — once
+  hit, later structured commands in the same in-memory chain are not
+  applied.
+- *Keybindings / variables:* none.
+
+** sudo_bang
+
+Installs a single readline keybinding: pressing *Escape, Escape*
+toggles a =sudo = prefix on the current input line.
+
+- *Implements:* =BaconStartupShutdown= only.
+- *Keybinding:* =Esc Esc= (=rl_bind_keyseq("\\e\\e", ...)=), installed on
+  startup and explicitly unbound on shutdown.
+- *Behavior:* a naive string-prefix check — if the line already starts
+  with the literal text =sudo = it strips it, otherwise it prepends it.
+  It does not validate that =sudo= there is a standalone word; it never
+  actually invokes =sudo= itself, it only edits the readline buffer.
+- *Requirements:* readline (already a core bacon dependency).
+- *Gotchas:* if you or another module also bind Esc,Esc, there's no
+  conflict detection — whichever binds last wins.
+- *Builtins / variables:* none.
+
+** syntax_highlight
+
+Colors the first word of the current input line based on what kind of
+command it resolves to: green = valid external command, red = command
+not found, cyan = builtin, yellow = alias (colors and codes:
+=\033[32m=, =\033[31m=, =\033[36m=, =\033[33m=, reset =\033[0m=).
+
+- *Implements:* =BaconInputFilter= only.
+- *Requirements:* none — uses =g_find_program_in_path()= and the shell's
+  own alias/builtin lookups, no subprocess spawning.
+- *Known bug (verified in source):* =classify_command()= immediately
+  returns "no color" whenever its internal =self->shell= pointer is
+  =NULL= — and nothing in this file ever assigns =self->shell= (there is
+  no =BaconStartupShutdown= implementation to capture it, unlike e.g.
+  =bookmarks= or =dbus=). As shipped, this means the module always takes
+  the "no shell reference" branch and highlighting has no visible effect
+  regardless of command validity; only the reset/no-op path runs. Treat
+  this module as effectively inert until this is fixed upstream.
+- *Builtins / keybindings / variables:* none.
+
+** systemd
+
+Detects whether the system is running under systemd, and offers tab
+completion for =systemctl= subcommands and live unit names.
+
+- *Implements:* =BaconStartupShutdown= (the detection),
+  =BaconCompletionProvider= (the completion).
+- *Detection:* purely a filesystem check, =g_file_test("/run/systemd/system",
+  G_FILE_TEST_IS_DIR)= — no libsystemd or D-Bus dependency.
+- *Completion:* only triggers when the line starts with the literal
+  prefix =systemctl = (not =sudo systemctl=, not an alias). Subcommand
+  list is a fixed static set (=start=, =stop=, =restart=, =reload=,
+  =enable=, =disable=, =status=, =is-active=, =is-enabled=, =is-failed=,
+  =mask=, =unmask=, =daemon-reload=, =daemon-reexec=, =list-units=,
+  =list-unit-files=, =list-sockets=, =list-timers=, =show=, =cat=,
+  =edit=, =reset-failed=, =isolate=, =kill=, =freeze=, =thaw=,
+  =set-property=). Unit names are populated by shelling out to
+  =systemctl list-units --no-pager --no-legend --plain -q= and cached
+  for 60 seconds.
+- *Requirements:* the =systemctl= binary must exist for unit-name
+  completion to populate; if it's missing or fails, the cache just stays
+  empty and completion silently degrades to subcommands only.
+- *Gotcha:* the unit-name cache refresh is *not* gated on the systemd
+  detection — on a non-systemd machine, typing =systemctl <TAB>= will
+  still attempt to run =systemctl= (which will presumably fail/be
+  absent) rather than short-circuiting on the earlier detection result.
+- *Builtins / keybindings / variables:* none.
+
+** timer
+
+Shows elapsed wall-clock time as a prompt suffix after a slow command.
+
+- *Implements:* =BaconPipelineObserver=, =BaconPromptProvider=.
+- *Threshold:* hardcoded =2.0= seconds, not configurable — commands
+  faster than this show nothing.
+- *Format:* =" took Xm Y.Ys"= for >= 60 seconds, =" took X.Xs"=
+  otherwise (leading space included).
+- *Behavior:* timing starts at the first pipeline stage and is
+  recomputed on every stage-completed event, capturing roughly the total
+  time from first stage start to last stage completion. Once shown, the
+  duration is cleared for the next command.
+- *Requirements:* none.
+- *Builtins / keybindings / variables:* none.
+
+** typo_correction
+
+"Did you mean...?" suggestions when a command isn't found, using
+Damerau-Levenshtein distance (edit distance plus adjacent-transposition)
+against shell builtins and every executable on =$PATH=.
+
+- *Implements:* =BaconErrorHandler=, =BaconStartupShutdown= (captures the
+  shell reference), =BaconCompletionProvider=.
+- *Priority:* =BACON_MODULE_PRIORITY_LOW=, set explicitly so other error
+  handlers (e.g. =command_not_found=) get a chance to claim the error
+  first.
+- *Behavior:* on exit code 127, it scans for up to 3 candidates within
+  edit distance < 3, then prompts:
+  - one candidate: =Did you mean 'X'? [Y/n/a]=
+  - multiple candidates: numbered list, =Run 'X'? [Y/n/a/2/3]=
+  =Y=/Enter re-runs with the suggested command; =a= additionally saves a
+  permanent =alias typo=corrected= via the real =alias= builtin before
+  running; a digit picks a different candidate; =n= does nothing.
+  Results are cached per typo'd string for the session.
+- *Requirements:* readline (core dependency); reads =$PATH= to enumerate
+  candidate executables.
+
+*** Known issue: prompts interactively even in non-interactive mode
+
+*This module has no interactive-mode guard at all.* The handler calls
+=readline(prompt)= unconditionally — there is no =isatty()= check, no
+check of the shell's interactive flag, nothing. Verified directly in
+=modules/typo_correction/bacon-typo-correction-module.c=: neither
+=isatty=, nor =interactive=, nor any shell-mode accessor appears
+anywhere in the file. Reproduced live:
+
+#+begin_src sh
+$ ./build/release/bacon -c 'echo hello; for i in 1 2 3; do echo $i; done'
+hello
+bacon: command not found: for
+Did you mean one of these?
+  1) fg
+  2) ar
+  3) borg
+Run 'fg'? [Y/n/a/2/3]
+#+end_src
+
+(The =for ... do ... done= loop itself is misparsed as three separate
+simple commands by =-c= in this build — a separate, pre-existing parser
+issue unrelated to this module — but it is exactly what surfaces the
+bug: every "command not found" in *any* non-interactive context,
+including =-c=, a sourced script, or piped stdin, blocks on
+=readline()= waiting for a TTY answer. In a script or CI pipeline with
+stdin not connected to a terminal, =readline()= will typically see EOF
+immediately and return =NULL=, which the module treats as "do nothing,"
+so the practical effect ranges from a stray prompt line on stderr/stdout
+to an indefinite hang if stdin *is* a TTY but nobody is watching (e.g. a
+command substituted into a cron job's terminal, or an unattended
+=expect=-less automation harness).
+
+*Workaround:* remove or rename the module's =.so= (e.g. =rm
+build/release/modules/typo_correction.so= or the installed equivalent
+under =$MODULEDIR=) for any non-interactive/scripted use of bacon, or
+point =-M= at a module directory that excludes it. There is no
+config-level "off switch" — see [[*Enabling, disabling, and configuring modules][Enabling, disabling, and configuring
+modules]].
+
+* Command interceptors can be shadowed by typo_correction
+
+This is a second, related bug worth documenting prominently because it
+silently breaks module-provided commands: =bookmark=, =clip=, =http=,
+=dbus=, =gi=, =inspect=, =sandbox=, =watch=, =pipelog=, =where=, etc. are
+*not* real builtins — they are =BaconCommandInterceptor= pseudo-commands.
+Tracing the dispatch order in =src/core/bacon-shell.c= (around lines
+5344-5414):
+
+1. The shell first calls =bacon_shell_lookup_command()= to resolve the
+   command word against real builtins, shell functions, and =$PATH=.
+2. *Only if that lookup fails* does it dispatch the error-handler chain
+   (=bacon_module_manager_dispatch_error()=, feeding =typo_correction=
+   and =command_not_found=) with a synthetic "command not found" error.
+   If *any* error handler "claims" the error (returns =TRUE=), the
+   pipeline is considered handled and execution jumps straight to
+   =pipeline_done=.
+3. *Command interceptors run after that*, later in the same function —
+   but only if nothing claimed the not-found error in step 2.
+
+=typo_correction='s =handle_error()= returns =TRUE= unconditionally
+whenever it finds at least one candidate within edit distance 3 — *even
+if the user answers "no"*, and even in non-interactive mode where
+=readline()= returns immediately on EOF. So: any command-interceptor
+pseudo-command whose name happens to be within edit distance 3 of some
+real builtin or =$PATH= executable on your system gets permanently
+shadowed by a typo-correction prompt and never reaches its module's
+interceptor at all.
+
+Reproduced live on this system: with a script literally named
+=bookmarks= on =$PATH= and an =xclip=/=clm=/=drip=-adjacent set of
+binaries present, =bookmark --help= and =clip --help= were both hijacked
+into "Did you mean...?" prompts instead of running the =bookmarks=/
+=clipboard= modules' own =--help= output. By contrast, =watch --help=,
+=inspect --help=, =sandbox --help=, and =pipelog --help= worked as
+expected on this system simply because no sufficiently close =$PATH=/
+builtin name happened to exist — this is inherently dependent on what's
+installed on a given machine, not a property of the modules themselves.
+
+*Workaround:* same as above — disable =typo_correction= (remove its
+=.so=) if you rely on command-interceptor modules whose names might
+collide with something on your =$PATH=.
+
+* Troubleshooting
+
+** A module didn't load / has no effect
+
+- Check stderr at startup for a =g_warning= from
+  =bacon_module_manager_load_from_directory()= (=cannot open directory=
+  or =failed to load '...'=, e.g. a missing shared-library dependency
+  like libsoup3 for =http_client= or libgirepository-2.0 for
+  =gobject_inspector=).
+- Some modules' =activate()= vfunc returns =FALSE= (so they load but
+  never take effect) when a runtime binary is missing, logging a
+  targeted warning: =fzf= ("'fzf' binary not found in PATH"),
+  =starship= ("'starship' binary not found in PATH"). Others degrade
+  silently at *use* time instead of at activation: =clipboard= (no
+  display server), =command_not_found= (no =dnf=), =notify= (no
+  =notify-send=, unchecked), =sandbox= (falls back to unsandboxed
+  execution with a warning), =systemd= (unit completion just stays
+  empty).
+- Confirm the =.so= is actually in a scanned directory (see [[*Where modules live and how they load][Where
+  modules live and how they load]]) — there is no config file that can
+  silently exclude it.
+- A pseudo-command from a =BaconCommandInterceptor= module "not found"
+  may actually be the [[*Command interceptors can be shadowed by typo_correction][typo_correction shadowing bug]] above, not a load
+  failure at all — try disabling =typo_correction= to confirm.
+
+** Module conflicts
+
+- Duplicate module *names* are rejected by
+  =bacon_module_manager_register()= (returns =FALSE= without replacing
+  the existing entry) — this can happen if the same =.so= is reachable
+  from two different scanned directories that aren't recognized as
+  duplicates via =realpath()= (e.g. one via a symlink that doesn't
+  resolve the way the other path does).
+- Two modules binding the *same* readline key sequence silently
+  overwrite each other in bind order, with no conflict warning — e.g. if
+  you write your own module that also binds =Esc Esc=, whichever
+  activates last wins over =sudo_bang=.
+- =git= and =starship= can both want to render prompt content; see
+  [[*git][the git module's section]] for how it defers to =prompt_format=""=
+  when you want starship to own the whole prompt.
+
+** Ordering / priority effects you can observe
+
+- =starship= is the only module that raises its priority
+  (=BACON_MODULE_PRIORITY_HIGH=) specifically so it renders before other
+  =BaconPromptProvider=s such as =git= and =timer= — if you write a
+  competing prompt module at normal priority, expect starship's output
+  to come first in the chain.
+- =typo_correction= lowers its priority (=BACON_MODULE_PRIORITY_LOW=) so
+  other =BaconErrorHandler=s (namely =command_not_found=) get evaluated
+  first on a command-not-found error — but because *either* handler
+  claiming the error is enough to short-circuit dispatch (see above),
+  this only changes *which* suggestion you see, not whether the
+  [[*Command interceptors can be shadowed by typo_correction][shadowing bug]] happens.
+- Every other bundled module is left at =BACON_MODULE_PRIORITY_NORMAL=
+  (0), so within a given hook chain (e.g. all the =BaconCompletionProvider=s)
+  they run in whatever order the module manager happened to load and
+  register them — effectively directory-scan order, which is not
+  something to rely on.

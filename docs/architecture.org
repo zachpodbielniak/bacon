@@ -1,0 +1,1407 @@
+#+title: bacon Internals: Architecture
+#+options: toc:3 num:nil ^:nil
+
+This document is the internals reference for maintainers and contributors. It
+describes how bacon is actually built, not how it is meant to look from the
+outside — every non-trivial claim below is cited to a =file.c:LINE= so you can
+jump straight to the source. Where the implementation disagrees with
+README.org or CLAUDE.md, that is called out explicitly rather than papered
+over (see the staleness notes throughout, and the summary in the final
+section).
+
+* Design Philosophy
+
+** Why GObject
+
+bacon models a shell as a graph of long-lived, introspectable objects rather
+than a pile of global state and function pointers. Every major subsystem —
+the shell itself, the parser, a pipeline, a pipeline stage, the job table,
+the module manager, every builtin — is a =GObject=. This buys three things
+the codebase actually uses:
+
+- *Signals* for loose coupling. =BaconShell= emits ~line-received~,
+  ~pre-execute~, ~post-execute~, ~command-executed~, and ~directory-changed~
+  (=src/core/bacon-shell.c:106-114=) so that other code — including future
+  GUI front-ends or GObject-Introspection consumers — can observe shell
+  activity without bacon's core knowing they exist.
+- *Interfaces* (=G_DECLARE_INTERFACE=) as the plugin contract: a module is a
+  plain GObject that opts into any subset of thirteen hook GInterfaces
+  (see [[*The Module System][The Module System]]). This is what "plugin architecture" means
+  concretely here — there is no bespoke callback-registration API, just
+  standard =g_type_is_a()= / =G_TYPE_INSTANCE_GET_INTERFACE= dispatch.
+- *A uniform base class for builtins*. =BaconCommand= is one
+  =G_DECLARE_DERIVABLE_TYPE= with a four-method vtable
+  (=src/commands/bacon-command.h:36-52=); every one of the ~50 builtins is a
+  five-line subclass that overrides ~run()~. This is why adding a builtin is
+  boilerplate, not surgery.
+
+The cost is real too: every object goes through =GObject= construction,
+property machinery, and reference counting even where a plain struct would
+do, and =gnu89= plus manual private-struct plumbing (no C99 anonymous unions,
+no designated initializers in older code paths) makes the boilerplate more
+visible than in a modern-GLib codebase. That trade was made deliberately —
+see CLAUDE.md's Code Style section — for ABI stability and GObject
+Introspection compatibility (=make BUILD_GIR=1=).
+
+** Static + shared library with a thin binary
+
+The build produces =libbacon-1.0= (both static and shared,
+=config.mk=/=rules.mk=) and a =bacon= executable whose =main()=
+(=src/main.c=) does almost nothing but option parsing, RC-file sourcing, and
+one call to =bacon_shell_run()=. This means:
+
+- =tests/test-*.c= link directly against =libbacon-1.0= and drive
+  =BaconShell=, =BaconParser=, etc. as a library, with no subprocess spawning
+  needed for most of the 665 tests.
+- A module (=modules/*.so=) also links against the library and gets the full
+  public API through the umbrella header =src/bacon.h= (=src/main.c= and
+  every module both =#include <bacon.h>=, never individual headers directly
+  — each header enforces this with
+  =#if !defined(BACON_INSIDE) && !defined(BACON_COMPILATION)= guards, e.g.
+  =src/core/bacon-shell.h:11-13=).
+- Anything embedding bacon as =$SHELL= (a terminal emulator, a script
+  runner) is really linking/exec'ing the same library the test suite
+  exercises, which is why the SIGTTOU fix in commit 2998dd0
+  (see [[*The SIGTTOU fix (commit 2998dd0)][Job Control]]) mattered: "embedded shell" is not a hypothetical, it is
+  a first-class deployment mode the code explicitly guards for.
+
+** "Everything is a pipeline stage"
+
+A =BaconPipelineStage= wraps an argv plus a resolved =BaconExecutable=
+(=src/core/bacon-pipeline-stage.h:22=). What that =BaconExecutable= actually
+*is* — a real binary, a builtin, a crispy-compiled C function, a bash
+one-liner, or an alias expansion — is invisible to the pipeline machinery:
+=bacon_pipeline_execute()= only ever calls through the
+=BaconExecutable=/=BaconCommand= vtables (=src/core/bacon-pipeline.c=, see
+[[*BaconPipeline / BaconPipelineStage][BaconPipeline / BaconPipelineStage]]). This is what makes
+=greet Zach | !tr a-z A-Z= (a crispy-compiled C function piped into a bash
+fallback) work: both sides are just stages with different
+=BaconExecutable= implementations sharing one pipe.
+
+* GObject Type Inventory
+
+Derived directly from every =G_DECLARE_FINAL_TYPE=, =G_DECLARE_DERIVABLE_TYPE=,
+=G_DECLARE_INTERFACE=, and =G_DEFINE_BOXED_TYPE= in the tree (verified with
+=grep -rn= across =src/=, not guessed).
+
+** Core engine (=src/core/=)
+
+| Type | Kind | Header:Line | Parent | Purpose |
+|------+------+-------------+--------+---------|
+| ~BaconShell~ | final | =bacon-shell.h:22= | GObject | Top-level shell: REPL, env/history/jobs/modules/parser/config ownership |
+| ~BaconParser~ | final | =bacon-parser.h:22= | GObject | Tokenizer + all expansion passes; produces =BaconPipeline= arrays |
+| ~BaconPipeline~ | final | =bacon-pipeline.h:22= | GObject | A chain of stages joined by =;=/=&&=/=\vert\vert=, with negate/background flags |
+| ~BaconPipelineStage~ | final | =bacon-pipeline-stage.h:22= | GObject | One command: argv + redirections + resolved executable |
+| ~BaconEnvironment~ | final | =bacon-environment.h:21= | GObject | Variables, exports, readonly-adjacent namerefs, indexed/assoc arrays |
+| ~BaconHistory~ | final | =bacon-history.h:21= | GObject | Command history (load/save/search) |
+| ~BaconJobManager~ | final | =bacon-job-manager.h:21= | GObject | Background job table, process-group/terminal control, reaping |
+| ~BaconConfig~ | final | =bacon-config.h:21= | GObject | Shell configuration (see [[*Config][Config]] — not YAML, despite the docs) |
+| ~BaconIoContext~ | final | =bacon-io-context.h:21= | GObject | GIO stream wrapper for line-oriented I/O (largely unused today, see below) |
+| ~BaconGlob~ | final | =bacon-glob.h:21= | GObject | Filename glob expansion engine |
+
+** Module system (=src/module/=)
+
+| Type | Kind | Header:Line | Parent | Purpose |
+|------+------+-------------+--------+---------|
+| ~BaconModule~ | derivable | =bacon-module.h:22= | GObject | Abstract plugin base: activate/deactivate/name/description/configure |
+| ~BaconModuleManager~ | final | =bacon-module-manager.h:22= | GObject | Discovery, loading, activation, priority-ordered hook dispatch |
+| ~BaconModuleInfo~ | boxed | =bacon-module-info.h:35= (struct) | — | Plain 4-field metadata (name/description/version/author) modules report |
+
+** Interfaces (=src/interfaces/=) — the 13 hook GInterfaces
+
+| Type | Header:Line | Vtable method(s) | Purpose |
+|------+-------------+-------------------+---------|
+| ~BaconExecutable~ | =bacon-executable.h:21= | ~execute~, ~get_name~, ~get_description~, ~supports_pipe_input~ | Contract for "anything runnable" |
+| ~BaconInputFilter~ | =bacon-input-filter.h:21= | ~filter_input~ | Rewrite raw input text before parsing |
+| ~BaconOutputFilter~ | =bacon-output-filter.h:21= | ~filter_output~ | Rewrite output text before display |
+| ~BaconCommandInterceptor~ | =bacon-command-interceptor.h:21= | ~intercept_command~ | Claim/rewrite a parsed command before execution |
+| ~BaconPromptProvider~ | =bacon-prompt-provider.h:21= | ~render_prompt~ | Contribute a prompt segment |
+| ~BaconCompletionProvider~ | =bacon-completion-provider.h:21= | ~complete~ | Contribute tab-completion candidates |
+| ~BaconDirectoryHook~ | =bacon-directory-hook.h:21= | ~on_directory_changed~ | React to =cd= |
+| ~BaconVariableHook~ | =bacon-variable-hook.h:21= | ~on_variable_changed~ | React to variable set/unset |
+| ~BaconJobHook~ | =bacon-job-hook.h:21= | ~on_job_started~, ~on_job_finished~, ~on_job_stopped~ | React to job-state transitions |
+| ~BaconErrorHandler~ | =bacon-error-handler.h:21= | ~handle_error~ | Claim/handle a shell error |
+| ~BaconPipelineObserver~ | =bacon-pipeline-observer.h:21= | ~on_stage_started~, ~on_stage_completed~ | Observe pipeline execution (dispatch stubbed, see below) |
+| ~BaconSignalHandler~ | =bacon-signal-handler.h:21= | ~handle_signal~ | Claim/handle a Unix signal |
+| ~BaconStartupShutdown~ | =bacon-startup-shutdown.h:21= | ~on_startup~, ~on_shutdown~ | Shell lifecycle bookends |
+
+This matches README.org's "13 hook interfaces" count exactly.
+
+** Executables (=src/executables/=) — all final, all ~GObject~-derived, all implement ~BaconExecutable~
+
+| Type | Header:Line | Purpose |
+|------+-------------+---------|
+| ~BaconExternalCommand~ | =bacon-external-command.h:21= | Runs a real binary via ~g_spawn_sync~ (fork+execvp) |
+| ~BaconCrispyCommand~ | =bacon-crispy-command.h:21= | Compiles a crispy/C source file with ~gcc~, then runs the binary |
+| ~BaconBashEval~ | =bacon-bash-eval.h:22= | Shells out to ~bash -c COMMAND~ |
+| ~BaconAliasExec~ | =bacon-alias-exec.h:21= | Expands an alias, then shells out to ~bash -c~ (see caveat below) |
+
+** Commands (=src/commands/=)
+
+~BaconCommand~ (=bacon-command.h:22=, ~G_DECLARE_DERIVABLE_TYPE~, parent
+~GObject~) is the single abstract base. Every one of the ~50 builtins listed
+in CLAUDE.md is its own tiny ~G_DECLARE_FINAL_TYPE~ subclass of
+~BaconCommand~ — one type per builtin, e.g. ~BaconCdCommand~
+(=bacon-cd-command.h:21=), ~BaconEchoCommand~ (=bacon-echo-command.h:21=) —
+not one type with a dispatch table. This was confirmed by inspecting every
+=src/commands/*.h= file: all ~48~ concrete command headers follow the
+identical one-line pattern
+=G_DECLARE_FINAL_TYPE(BaconXxxCommand, bacon_xxx_command, BACON, XXX_COMMAND, BaconCommand)=.
+A few builtins share one instance across multiple registered names — see
+[[*Registration][Registration]].
+
+** Boxed types (=src/boxed/=) — all ~G_DEFINE_BOXED_TYPE~
+
+| Type | Header:Line (define site) | Purpose |
+|------+---------------------------+---------|
+| ~BaconToken~ | =bacon-token.c:23= | One lexer token: type, text, line/col, length, ~globbable~ flag |
+| ~BaconRedirection~ | =bacon-redirection.c:22= | One I/O redirection (mode, fd, target, append/noclobber) |
+| ~BaconCompletion~ | =bacon-completion.c:21= | One tab-completion candidate |
+| ~BaconPipelineResult~ | =bacon-pipeline-result.c:21= | Exit code(s)/=$PIPESTATUS= from a finished pipeline |
+| ~BaconBashResult~ | =bacon-bash-result.c:21= | Captured stdout/stderr/exit status from a ~bash()~ helper call |
+| ~BaconStructuredData~ | =bacon-structured-data.c:29= | Structured-data boxing. Implemented with *json-glib only* — it contains zero ~yaml_*~ calls (see [[*The unused YAML dependency][The unused YAML dependency]]) |
+
+** Enums / flags (=src/bacon-types.h=, =src/bacon-enums.h=)
+
+| Type | Header:Line | Purpose |
+|------+-------------+---------|
+| ~BaconFlags~ | =bacon-types.h:126= | 27 shell-behavior bits: ~-e -x -u -C -f -m -H -P~, ~pipefail~, ~lastpipe~, etc. |
+| ~BaconExitCode~ | =bacon-types.h:171= | Standard exit-code constants (0, 1, 2, 126, 127, 128) |
+| ~BaconError~ | =bacon-types.h:206= | 9-value ~GError~ code enum for the ~BACON_ERROR~ quark |
+| ~BaconTokenType~ | =bacon-types.h:245= | 19 lexer token kinds |
+| ~BaconRedirectionMode~ | =bacon-types.h:282= | 7 redirection modes |
+| ~BaconPipelineOperator~ | =bacon-pipeline.h:33= | ~NONE / AND / OR / SEQ~ chaining operator |
+| ~BaconHookPoint~ (~BaconHookType~) | =bacon-enums.h:52= | 20+ named hook-point indices (several are aliases of each other) |
+| ~BaconModulePriority~ | =bacon-enums.h:102= | ~-1000..1000~ named priority buckets, lower runs first |
+| ~BaconModuleState~ | =bacon-enums.h:121= | ~INACTIVE / ACTIVE / ERROR~ |
+
+* Object Ownership Graph
+
+=BaconShell='s private struct (=src/core/bacon-shell.c:58-85=) is the root of
+almost everything:
+
+#+begin_src c
+struct _BaconShellPrivate
+{
+    BaconEnvironment   *env;
+    BaconHistory       *history;
+    BaconJobManager    *job_manager;
+    BaconModuleManager *module_manager;
+    BaconParser        *parser;
+    BaconConfig        *config;
+    GMainLoop          *main_loop;      /* constructed, never run — see below */
+
+    GHashTable         *aliases;        /* gchar* -> gchar* */
+    GHashTable         *builtins;       /* gchar* -> BaconCommand* */
+    GHashTable         *shell_funcs;    /* gchar* -> gchar* (body) */
+    GPtrArray          *function_dirs;
+
+    BaconFlags          flags;
+    gint                last_exit_code;
+    gboolean            running;
+    int                 sig_pipe[2];    /* self-pipe, see Signal Handling */
+};
+#+end_src
+
+All six sub-objects (~env~, ~history~, ~job_manager~, ~module_manager~,
+~parser~, ~config~) are constructed inside ~bacon_shell_new()~
+(=src/core/bacon-shell.c:414-472=) and live exactly as long as the
+=BaconShell=; nothing else in the process holds a competing reference to
+them. Ownership diagram:
+
+#+begin_example
+BaconShell  (root; process-lifetime, one instance per bacon process)
+ ├─ owns → BaconEnvironment    (vars/exports/arrays/namerefs)
+ ├─ owns → BaconHistory        (loaded from ~/.bacon/history at construction)
+ ├─ owns → BaconJobManager     (owns → GPtrArray<BaconJob*>, plain structs)
+ ├─ owns → BaconModuleManager  (owns → loaded BaconModule instances,
+ │                               made resident via g_module_make_resident(),
+ │                               so they outlive the manager's own refcount)
+ ├─ owns → BaconParser         (holds a *weak* back-reference to BaconShell,
+ │                               per bacon_parser_new(shell) — the parser
+ │                               does not keep the shell alive)
+ ├─ owns → BaconConfig
+ ├─ owns → GMainLoop            (unused — see "Threading and Main-Loop Model")
+ ├─ owns → GHashTable aliases, builtins (BaconCommand* instances),
+ │          shell_funcs
+ └─ per execute_line() call, transiently:
+     bacon_parser_parse() → GPtrArray<BaconPipeline>
+        each BaconPipeline → GPtrArray<BaconPipelineStage>
+           each BaconPipelineStage → argv (GPtrArray<char*>),
+                                     redirections (GPtrArray<BaconRedirection>),
+                                     executable (BaconExecutable*, resolved
+                                     just before that pipeline runs)
+     These are all freed at the end of bacon_shell_execute_line() —
+     no pipeline or stage survives past the command that created it.
+#+end_example
+
+Builtin registration (=bacon_shell_register_default_builtins()=,
+=src/core/bacon-builtins.c:56-255=) instantiates one =BaconCommand= subclass
+per builtin, hands ownership to the =priv->builtins= hash table via
+~bacon_shell_register_builtin()~, and drops its own local ref
+(=bacon-builtins.c:61-63=). A handful of builtins are registered under
+multiple names sharing a *single* instance so they share state — ~pushd~/
+~popd~/~dirs~ share one ~BaconPushdCommand~ (directory stack,
+=bacon-builtins.c:145-150=), and ~declare~/~typeset~ share one
+~BaconDeclareCommand~ (=bacon-builtins.c:210-213=).
+
+* Lifecycle of One Input Line
+
+This is the full path from a keystroke to an exit code, function-by-function,
+as implemented in =src/core/bacon-shell.c= and =src/main.c=.
+
+#+begin_example
+ readline()                                   bacon_shell_run() main loop
+    │                                          (bacon-shell.c:5721, while(priv->running))
+    ▼
+ bacon_shell_execute_line(shell, text)         bacon-shell.c:4951
+    │
+    ├─ 1. g_signal_emit(LINE_RECEIVED)         bacon-shell.c:4967
+    ├─ 2. skip blank/`#` lines, set -v/-n       bacon-shell.c:4972-4985
+    ├─ 3. history expansion                     bacon_parser_expand_history()   bacon-shell.c:4993
+    ├─ 4. alias expansion                       expand_alias()                  bacon-shell.c:713,4995
+    ├─ 5. `time` keyword unwrap (recurses)       bacon-shell.c:5007-5107
+    ├─ 6. compound-command check (raw text)      try_compound_command()         bacon-shell.c:5115
+    │        → if/for/while/until/case/function: buffered & dispatched here,
+    │          BEFORE variable expansion (needs_compound_continuation(),
+    │          bacon-shell.c:4578, matches keywords/braces/parens across lines)
+    ├─ 7. variable expansion                     bacon_parser_expand_variables() bacon-shell.c:5120
+    ├─ 8. tilde expansion                        bacon_parser_expand_tilde()     bacon-shell.c:5128
+    ├─ 9. brace expansion                        bacon_parser_expand_braces()    bacon-shell.c:5137
+    ├─10. `FOO=bar` assignment check              try_variable_assignment()      bacon-shell.c:5142
+    ├─11. C-promotion operator `<-`               try_c_promotion()              bacon-shell.c:5148
+    ├─12. C/crispy detection & compile            is_c_declaration()/is_c_expression()
+    │                                             + compile_c_expression()       bacon-shell.c:5157-5192
+    ├─13. tokenize + parse → AST                  bacon_parser_parse()           bacon-shell.c:5199
+    │        (internally: bacon_parser_tokenize() then a single linear pass —
+    │         see BaconParser Internals)
+    └─14. execute each BaconPipeline in sequence   bacon-shell.c:5210-...
+             ├─ && / || short-circuit against previous exit code
+             ├─ resolve BaconExecutable per stage (builtin? shell func?
+             │   external? — bacon_shell_lookup_command())
+             ├─ command-interceptor hook (first-claim)   bacon-shell.c:5413
+             ├─ bacon_pipeline_execute(pipeline, shell)  → fork/exec or
+             │   in-process builtin call, I/O redirection, job registration
+             │   (see BaconPipeline / BaconPipelineStage)
+             ├─ error-handler hook on failure (first-claim) bacon-shell.c:5369,5468
+             └─ priv->last_exit_code updated ($?)
+    ▼
+ back in bacon_shell_run(): reap background jobs (bacon-shell.c:6190),
+ dispatch pending signals, redraw prompt (dispatch_prompt, broadcast,
+ bacon-shell.c:5932), loop
+#+end_example
+
+Output-filter and input-filter hooks are declared in this pipeline's
+vocabulary but are **not actually wired into it** — see
+[[*A hook that is not wired up: input/output filters][the dedicated note below]].
+
+** $BACON_ARGS merging
+
+=merge_bacon_args()= (=src/main.c:904-944=) reads =$BACON_ARGS=, parses it
+with =g_shell_parse_argv()= (shell-quoting rules, line 918), and — if
+non-empty — builds a new argv array that is the original CLI argv followed
+by the parsed extra args (lines 928-940), returned via an out-parameter and
+substituted for the real argv before =GOptionContext= parsing runs. This lets
+a caller that invokes bacon as =$SHELL= (which typically cannot pass custom
+flags) inject flags via the environment instead, e.g.
+=BACON_ARGS="--login --norc"=.
+
+** main.c structure
+
+=src/main.c= (1136 lines):
+
+- Option table (=option_entries[]=, from line 100) covers ~-i~/~--interactive~,
+  ~-l~/~--login~, ~--norc~, ~--generate-c=NAME~, ~--dump-tokens=TEXT~,
+  ~--dump-ast=TEXT~, ~--gdb~, and more.
+- ~is_login_shell()~ (line 245) checks whether =argv[0]= starts with =-=
+  (the traditional Unix convention). ~main()~ combines this with
+  ~--login~ (line 1007: =is_login = opt_login \vert\vert is_login_shell(argv[0])=)
+  and decides interactivity from ~-i~ OR (=isatty(STDIN_FILENO) && argc <= 1=)
+  at line 1008.
+- RC files are sourced by ~source_login_rc_files()~ (line 348),
+  ~source_interactive_rc_files()~ (line 375), and
+  ~source_noninteractive_rc_files()~ (line 388) depending on the computed
+  mode — matching the README's RC-file table (=~/.bacon_profile=,
+  =~/.baconrc=, =$BACON_ENV=).
+- ~--generate-c NAME~ is handled standalone before shell construction
+  (=run_generate_c()=, dispatched at line 1000) and calls
+  =bacon_shell_generate_c_source()= (=bacon-shell.h:329=) to print exactly
+  the C source crispy would compile, without compiling it.
+- ~--dump-tokens=/~--dump-ast=: see [[*--dump-tokens / --dump-ast][the parser section]] below.
+- Module search-path resolution (=create_shell()=, lines 255-320+) tries, in
+  order: ~BACON_DEV_MODULE_DIR~ if it exists, then ~BACON_MODULEDIR~ (deduped
+  against the dev dir via ~realpath()~), then an optional ~--module-dir~
+  flag — see [[*Discovery and search paths][Module discovery]].
+
+** Signal handling: the self-pipe
+
+A comment at =src/core/bacon-shell.c:77-84= documents the design: a real
+Unix signal handler cannot safely call into GObject/module-dispatch code, so
+it only writes the signal number into =priv->sig_pipe[1]=; the REPL later
+drains =priv->sig_pipe[0]= (non-blocking, set via ~fcntl(..., O_NONBLOCK)~
+at =bacon-shell.c:5786-5793=) and forwards each signal number to
+=bacon_module_manager_dispatch_signal()= (=bacon-shell.c:5714=) from
+=bacon_shell_dispatch_pending_signals()=, which is safe main-context code.
+The pipe and forwarding handlers for SIGUSR1/SIGUSR2/SIGWINCH are installed
+in ~bacon_shell_run()~ itself (=bacon-shell.c:5761-5794=,
+~install_module_signal_handlers()~), i.e. only once the REPL actually starts
+— =bacon_shell_execute_line()= called outside the REPL (e.g. from tests, or
+=bacon -c=) does not get this machinery armed.
+
+* BaconParser Internals
+
+** BaconToken and quoting
+
+#+begin_src c
+struct _BaconToken
+{
+    BaconTokenType type;
+    gchar        *text;
+    guint         line;
+    guint         column;
+    guint         length;
+    gboolean      globbable;
+};
+#+end_src
+(=src/boxed/bacon-token.h:39-47=, boxed via =G_DEFINE_BOXED_TYPE=,
+=bacon-token.c:23-24=.)
+
+There is **no per-token quote-character field**. The only quoting-adjacent
+state a token carries is ~globbable~ — a single boolean set when an
+*unquoted* glob metacharacter (~* ? [~) was seen while scanning the word
+(=bacon-parser.c:524-528=), later consumed by =bacon_parser_parse()= to
+decide whether to run =bacon_glob_expand()= on that word
+(=bacon-parser.c:3281=). Quote characters themselves are stripped by the
+per-quote-style reader functions (~read_single_quoted~,
+~read_double_quoted~, ~read_ansi_c_quoted~) and never survive into
+~token->text~. This means quote *tracking* only ever matters transiently,
+inside whichever expansion pass is currently scanning raw text — see below.
+
+** Tokenizer state machine
+
+=bacon_parser_tokenize()= (=src/core/bacon-parser.c:253-553=) is a single
+~while (p < end)~ scan with running ~line~/~col~ counters, dispatching on the
+lead byte:
+
+- Whitespace/newline (lines 274-289): space/tab skipped; ~\n~ emits
+  ~BACON_TOKEN_NEWLINE~.
+- Operators, each with 1-2 char lookahead: ~\vert \vert\vert \vert&~
+  (293-313), ~& && &> &>>~ (315-344), ~;~ (346-353), ~( )~ (355-371),
+  ~> >> >&N~ (373-414), ~< <<< <<~ (416-437), ~2> 2>> 2>&N~ (440-481). The
+  fd-duplication forms (~>&N~, ~2>&N~) hand-build a synthetic
+  ~BACON_TOKEN_WORD~ like ~"&1"~ (380-405, 447-472).
+- Word scanning (483-545): runs until whitespace/newline/an operator-start
+  char (~is_operator_start()~, 123-128, tests ~\vert & ; > < ( )~). Inside:
+  a backslash escapes the next char literally without ever setting
+  ~globbable~ (495-501); ~$'...'~ dispatches to ~read_ansi_c_quoted()~
+  (502-507, defined 161-218, handling ~\n \t \r \a \b \e \f \v \\ \' \" \0nnn \xHH~);
+  ~'...'~ to ~read_single_quoted()~ (508-513, defined 139-149 — a *verbatim*
+  copy, no escape processing at all inside single quotes, matching the rule
+  in CLAUDE.md's Quoting section); ~"..."~ to ~read_double_quoted()~
+  (514-519, defined 229-251, unescaping only ~\$ \` \" \\~ and eating a
+  trailing ~\<newline>~).
+- Heredoc/here-string operators are recognized lexically here (~<<<~ vs
+  ~<<~ vs ~<~, 416-436) but the tokenizer only consumes the *operator*; the
+  heredoc *body* (delimiter matching, tab-stripping for ~<<-~, the
+  quoted-delimiter literal mode CLAUDE.md documents under
+  ~quote_heredoc_body()~) is handled downstream, not in this function.
+- EOF sentinel always appended (548-550).
+
+Note: ~$(...)~, backticks, ~$((...))~, and process substitution ~<(...)~/
+~>(...)~ get *no dedicated token type* — ~$~ is an ordinary word character
+to the tokenizer (only ~$'~ is special-cased at line 502), so this
+substitution syntax rides inside a plain ~BACON_TOKEN_WORD~'s text and is
+only interpreted later, during variable expansion.
+
+** Parse output: a flat pipeline list, not a tree
+
+=bacon_parser_parse()= (=bacon-parser.c:3230-3486=) calls
+=bacon_parser_tokenize()= once (line 3246), then makes a single
+left-to-right pass over the flat token array. The result is *not* an
+AST/tree in the traditional sense — it is exactly what
+=bacon-parser.h:44-45='s doc comment says: a =GPtrArray= of =BaconPipeline=,
+each holding a =GPtrArray= of =BaconPipelineStage=, each holding an argv
+=GPtrArray<char*>= and a redirections =GPtrArray<BaconRedirection>=. There is
+no nesting for subshells, brace groups, or ~if~/~for~/etc. bodies — those are
+handled entirely outside the parser proper (see next section).
+
+Attachment points during the pass:
+- Leading bare ~!~ (only when the pipeline is still empty) → negation via
+  =bacon_pipeline_set_negate()= (3264-3272).
+- Redirection tokens consume the following word as target, honor
+  ~noclobber~, and expand ~&>~/~&>>~ into two redirections (3301-3347).
+- ~\vert~/~\vert&~ finalize the current stage and start a new one within the
+  same pipeline; ~\vert&~ additionally injects a synthesized
+  ~2>&1~ redirection on that stage (3349-3377) — this is the entire
+  implementation of ~\vert&~, there is no separate stderr-merge code path
+  in the pipeline executor.
+- ~&&~/~\vert\vert~/~;~/newline/EOF finalize the trailing stage, set the
+  pipeline's =BaconPipelineOperator= (~AND~/~OR~/~SEQ~), and push the
+  pipeline, starting a fresh one (3379-3422) — the operator is stored *on
+  the pipeline that precedes it*, which is what
+  =bacon_shell_execute_line()='s short-circuit logic (loop at
+  =bacon-shell.c:5210=) reads back.
+- ~&~ (background) finalizes the stage and sets
+  =bacon_pipeline_set_background()= (3424-3451).
+
+** Compound commands: buffered as raw text, in bacon-shell.c, not the parser
+
+Despite living conceptually in "the expansion pipeline," compound-command
+detection is implemented entirely in =src/core/bacon-shell.c=, operating on
+*unexpanded raw text* — it never touches =BaconParser='s tokenizer:
+
+- ~needs_compound_continuation()~ (=bacon-shell.c:4578-4614=) strips leading
+  whitespace and checks for ~if /for /while /until /case /{ /(~,
+  returning ~TRUE~ ("keep reading more lines") until the matching closer
+  (~fi~/~done~/~esac~/matching brace/matching paren, via
+  ~find_matching_keyword()~/~find_matching_brace()~/~find_matching_paren()~)
+  is found in the buffer accumulated so far.
+- The REPL's line-accumulation loop consults this while reading interactive
+  or scripted input (=bacon-shell.c:6076=, =6085-6095=, =6467=), keeping
+  ~repl_shell_accum~ growing until a complete compound command is present.
+- Once complete, ~try_compound_command()~ (=bacon-shell.c:4623=, called
+  from ~bacon_shell_execute_line()~ at line 5115, *before* variable
+  expansion at line 5120) dispatches by keyword to ~try_if_command~,
+  ~try_for_command~, ~try_while_command~, etc. Each of those re-invokes
+  =bacon_shell_execute_line()= (or equivalent expansion) on its own body
+  *per iteration*, which is exactly why a ~for i in 1 2 3; do echo $i; done~
+  body sees a fresh, correctly-scoped ~$i~ each time instead of one
+  frozen value expanded before the loop ever ran.
+
+** Variable expansion: quote tracking (the safety-critical path)
+
+=bacon_parser_expand_variables()= (=bacon-parser.c:1335=) tracks
+~in_single_quote~/~in_double_quote~ booleans through the scan:
+
+#+begin_src c
+if (*p == '\'' && !in_double_quote) {
+    in_single_quote = !in_single_quote;
+    g_string_append_c(result, *p);
+    p++;
+    continue;
+}
+
+if (*p == '"' && !in_single_quote) {
+    in_double_quote = !in_double_quote;
+    g_string_append_c(result, *p);
+    p++;
+    continue;
+}
+
+if (in_single_quote) {
+    g_string_append_c(result, *p);
+    p++;
+    continue;
+}
+#+end_src
+(=bacon-parser.c:1374-1392=.) A quote character only toggles its own flag
+when the *other* quote type isn't currently open, so a =\='= inside
+=\"...\"= stays ordinary text (=\"it's $HOME\"= keeps interpolating, per
+CLAUDE.md) — and once ~in_single_quote~ is true, *every* character including
+~$~ and backtick is copied through verbatim, before the ~$~-dispatch logic
+(starting line 1401) is ever reached. This is the fix from commit 9bc8e9f
+("expansion inside single quotes, which is where it must not happen") — the
+large comment directly above this block documents that the function
+previously tracked no quote state at all, meaning a caller invoking
+=bacon -c '...'= with a carefully single-quoted argument (the exact pattern
+CLAUDE.md calls out for =$SHELL= callers) was exposed to arbitrary
+expansion, i.e. injection, inside what should have been inert text.
+=bacon_parser_expand_tilde()= (=bacon-parser.c:2514-2600=) and
+=bacon_parser_expand_history()= (=bacon-parser.c:2953=) each re-derive the
+identical single/double-quote toggle independently rather than sharing one
+helper — three separate copies of the same safety-critical logic, worth
+knowing if a fourth expansion pass is ever added.
+
+** Tilde, brace, and history expansion (briefly)
+
+- ~bacon_parser_expand_tilde()~ (=bacon-parser.c:2514-2600=): no-ops if no
+  ~~~ is present; only expands ~~~ when unquoted and at a word boundary,
+  handling bare ~~~, ~~/...~, and passing ~~user~ through unexpanded
+  (=expand_tilde_word()=, 2497-2512).
+- ~bacon_parser_expand_braces()~ (=bacon-parser.c:2728=): no-ops if no ~{~;
+  finds the matching ~}~ (=find_matching_brace()=), splits on top-level
+  commas (=split_brace_items()=, 2695-2726) or generates a numeric/alpha
+  range (=expand_brace_seq()=, 2613-2635); result is a combinatorial
+  cross-product with surrounding literal text.
+- ~bacon_parser_expand_history()~ (=bacon-parser.c:2953=): no-ops without
+  ~!~; suppresses expansion inside ~'...'~ and honors ~\!~; then dispatches
+  ~!!~ (3008-3020), ~!$~ (3021-3040), ~!^~ (from 3041), and further down
+  ~!*~/~!N~/~!-N~/~!string~, all resolved against the =BaconHistory= object
+  passed in.
+
+** C/crispy detection
+
+Two parallel implementations exist. The *library* one,
+=bacon_c_detect_looks_like_c()= (=src/core/bacon-c-detect.c:329-503=), is
+used only by =src/core/bacon-tab-complete.c=. The REPL's own C-detection —
+used at =bacon-shell.c:5157-5192= for the real execute-line path — is a
+byte-for-byte-similar static ~looks_like_c()~ duplicated inside
+=bacon-shell.c= itself; the two do not call into each other. The heuristic
+chain (as implemented in =bacon-c-detect.c=, mirrored in =bacon-shell.c=):
+bare ~{~/~}~ → block boundary; ~return~ keyword; ~else~/~do~; a known C
+type keyword → declaration; ~identifier(~ → call, *unless* the identifier is
+a shell keyword (~if/then/else/elif/fi/while/do/done/for/case/esac/until/function/test~,
+explicitly excluded, lines 372-385); ~for(~/~while(~/~if(~/~switch(~ with no
+space before ~(~ (shell's versions always have a space, lines 391-414);
+an UpperCase-led type name followed by an identifier and ~= [ ; ,~ or ~{~
+(deliberately gated on uppercase to avoid ~ls~/~echo~ false positives,
+416-454); and ~ident = expr~/~ident += ...~/~ident++~ *with a space before
+the operator*, explicitly distinguished from shell's space-free
+~FOO=bar~ assignment form (456-499). ~bacon_c_detect_count_braces()~
+(511-539, string/char-literal aware) tracks brace depth to know when an
+accumulated multi-line C block is complete.
+
+** --dump-tokens / --dump-ast
+
+Both are ~GOptionEntry~ string options (=src/main.c:146-154=). ~dump_tokens()~
+(=main.c:707-731=) builds a bare =BaconParser= (no shell), tokenizes, and
+prints:
+#+begin_example
+Tokenizing: "<line>"
+  [0] type=<int> "<text>"
+  [1] type=<int> "<text>"
+  ...
+#+end_example
+where ~type=<int>~ is the raw =BaconTokenType= ordinal (=BACON_TOKEN_WORD= is
+0, per =bacon-types.h:247=) — no symbolic name is printed. ~dump_ast()~
+(=main.c:762=) builds a real parser bound to a shell (needed for the
+~noclobber~ flag lookup during redirection parsing), parses, and prints each
+pipeline/stage using ~pipeline_op_name()~ (735-745) and ~redir_mode_name()~
+(747-760) for human-readable labels. **Neither format is asserted against by
+the test suite** (no ~dump.tokens~/~dump.ast~ matches anywhere in
+=tests/*.c=) — treat the exact output shape as unstable/undocumented-by-tests,
+only the source above is authoritative.
+
+* BaconPipeline / BaconPipelineStage
+
+** Pipe setup
+
+=bacon_pipeline_execute()= (=src/core/bacon-pipeline.c:501-846=) allocates
+all ~n_stages - 1~ pipe pairs *before* forking anything
+(=bacon-pipeline.c:544-568=):
+#+begin_src c
+pipes = g_new0(int *, n_stages - 1);
+for (i = 0; i < n_stages - 1; i++) {
+    pipes[i] = g_new(int, 2);
+    if (pipe(pipes[i]) < 0) { ... }
+}
+#+end_src
+
+** In-process fast path for single-stage builtins
+
+If ~n_stages == 1~ and the resolved executable exists and is *not* a
+=BaconExternalCommand=, the stage runs without forking at all
+(=bacon-pipeline.c:586-635=). Redirections are applied by temporarily
+dup2'ing the target over the real fd (see [[*The 0702dd5 fix: in-process redirection][below]]), then:
+#+begin_src c
+if (BACON_IS_COMMAND(exec)) {
+    ret = bacon_command_run(BACON_COMMAND(exec), argc, argv_strv, shell, error);
+} else {
+    ret = bacon_executable_execute(exec, argc, argv_strv, NULL, NULL, NULL, error);
+}
+#+end_src
+(=bacon-pipeline.c:611-617=.) Builtins go through ~bacon_command_run()~
+directly so they receive the *real* =BaconShell*= — the generic
+=BaconExecutable.execute()= trampoline for a =BaconCommand= hardcodes
+~shell = NULL~ (=src/commands/bacon-command.c:43-51=), which would silently
+break any builtin that needs shell context if it were used here.
+~pids[i] = 0~ marks this stage as "nothing to wait for."
+
+Consequence: a builtin only gets true in-process execution when it is
+*alone* on the command line. A builtin placed inside a multi-stage pipeline
+does not get this fast path — for builtins in the middle of a pipe, the
+executor's fork branch below applies, which means a builtin's in-process
+semantics (direct access to the live =BaconShell=, e.g. for =cd=, =export=,
+=set=) are unavailable there. In practice most stateful builtins are
+single-word commands anyway, but this is a real, source-confirmed
+constraint, not a hypothetical.
+
+** Fork/exec path (external commands, or any non-first-stage-eligible stage)
+
+Child side (=bacon-pipeline.c:649-704=):
+1. ~setpgid(0, ...)~ joins the pipeline's process group, *gated on job
+   control being active* (=bacon-pipeline.c:661=, see [[*Job Control][Job Control]]).
+2. Job-control-relevant signals reset to ~SIG_DFL~: ~SIGINT SIGQUIT SIGTSTP
+   SIGTTIN SIGTTOU SIGCHLD SIGPIPE~ (=bacon-pipeline.c:664-670=) — this is
+   what makes ~yes \vert head -1~ terminate ~yes~ on SIGPIPE instead of
+   inheriting whatever disposition the interactive shell itself uses.
+3. Pipe wiring: ~dup2(pipes[i-1][0], STDIN_FILENO)~ if not the first stage,
+   ~dup2(pipes[i][1], STDOUT_FILENO)~ if not the last (=bacon-pipeline.c:673-682=).
+4. *Every* pipe fd, from *every* stage's pair, is closed in each child after
+   its own dup2s (=bacon-pipeline.c:684-692=):
+   #+begin_src c
+   for (j = 0; j < n_stages - 1; j++) {
+       close(pipes[j][0]);
+       close(pipes[j][1]);
+   }
+   #+end_src
+   This is the correct pattern and worth calling out because it is the
+   classic bug source: because ~dup2~ (not a bare fd reassignment) was used
+   to wire stdin/stdout, the stage's own read/write end survives on fd 0/1
+   even after the loop closes the *original* pipe fd numbers. Closing every
+   fd from every pair — not just the ones this stage "owns" — is what
+   guarantees a downstream reader sees EOF once all writers have exited; a
+   stage that forgot to close a foreign write-end would hang the next
+   stage's ~read()~ forever.
+5. Stage redirections applied via ~apply_redirections_child()~, then
+   ~execvp(argv_strv[0], argv_strv)~; on exec failure,
+   ~_exit(BACON_EXIT_NOT_FOUND)~ (=bacon-pipeline.c:698-703=).
+
+Parent side, per fork: records ~pids[i]~; under job control, ~setpgid(pid,
+pgid)~ places the stage into the job's group, and for stage 0,
+~tcsetpgrp(STDIN_FILENO, pgid)~ hands the terminal over
+(=bacon-pipeline.c:706-721=). After the whole fork loop, the *parent* closes
+every pipe fd it opened, both ends of every pair — it never reads/writes
+through them itself, it is purely an fd broker between children
+(=bacon-pipeline.c:725-733=).
+
+** The last stage's stdout
+
+There is no special-case code for the final stage: because
+~i < n_stages - 1~ is false for it, it simply never gets a ~dup2~ to a
+"next stage," so its stdout stays whatever it inherited from the parent
+(the terminal, or a capture pipe a caller — e.g. command substitution — set
+up before calling ~bacon_pipeline_execute()~), modulated only by that
+stage's own explicit redirections.
+
+** The 0702dd5 fix: in-process redirection
+
+=BaconIoContext= (=src/core/bacon-io-context.c=) is a GIO stream wrapper
+(line-read/write/printf helpers over =GInputStream=/=GOutputStream=), and
+=BaconExecutable.execute()='s signature does take
+~stdin_stream~/~stdout_stream~/~stderr_stream~ parameters — but **no
+current implementation uses them**: every concrete ~execute()~ explicitly
+discards all three (e.g. =src/executables/bacon-external-command.c:53-55=),
+and the pipeline's in-process call site passes ~NULL, NULL, NULL~
+(=bacon-pipeline.c:616=). So how does =echo hi > file.txt= actually work for
+an in-process builtin, which just calls C ~printf~ against the process's
+real fd 1?
+
+That mechanism is exactly what commit =0702dd5= ("fix(shell): in-process
+builtin redirections and fd-dup for all redirect types") added — it touched
+=src/core/bacon-pipeline.c= (+295 lines), =src/main.c=,
+=src/module/bacon-module-manager.c=, and added
+=tests/test-redirections.c= (978 lines). Before it, only forked (external)
+commands honored redirections at all; an in-process builtin's ~>~/~>>~/~2>~
+etc. were silently ignored because nothing ever dup2'd fd 1/2 before the
+builtin's ~printf~ ran.
+
+The fix added the paired functions now at =bacon-pipeline.c:299-400=:
+- ~apply_redirections_inprocess()~ (299-369): for each redirection, first
+  ~dup()~s the current fd to *save* it, then calls the same
+  ~apply_redir_fd()~ helper (231-285) that the forked/child path uses to
+  open the target and ~dup2~ it onto the source fd — one shared
+  fd-opening implementation for both paths. It then ~fflush(stdout);
+  fflush(stderr);~ (362-364) so any C-stdio-buffered output written before
+  the redirect doesn't leak to the old target.
+- ~restore_redirections_inprocess()~ (378-400): flushes again, then
+  ~dup2~s the saved fds back in reverse order and closes the saved copies.
+- The single-stage call site wraps the builtin call:
+  ~apply_redirections_inprocess()~ → ~bacon_command_run()~ →
+  ~restore_redirections_inprocess()~ (=bacon-pipeline.c:600-624=).
+- The same fix generalized ~>&N~/~2>&N~ fd-duplication (previously only the
+  special case ~2>&1~ was handled) to any output redirection mode via the
+  ~redir->target[0] == '&' && g_ascii_isdigit(...)~ branch in
+  ~apply_redir_fd()~ (238-245).
+
+So =echo hi > file.txt= works today because the pipeline temporarily
+~dup2~s fd 1 onto the file around the in-process call, then restores the
+shell's own stdout afterward — *not* because ~echo~ receives a
+~BaconIoContext~/~GOutputStream~ pointing at the file. ~BaconIoContext~
+itself remains a real, tested type, but it is not currently on the path
+that connects a builtin's output to a redirection target.
+
+** ~\vert&~, pipefail, SIGPIPE
+
+~\vert&~ is entirely a *parser*-level rewrite (see
+[[*Parse output: a flat pipeline list, not a tree][BaconParser Internals]]) — it synthesizes a ~2>&1~ redirection on the
+stage, and by the time the pipeline executor sees it, it is an ordinary
+redirection applied by the same ~apply_redir_fd()~ used for an explicit
+~2>&1~. There is no separate "merge stderr into the pipe" code path in
+=bacon-pipeline.c=.
+
+~pipefail~ is applied *after* all exit codes are collected
+(=bacon-pipeline.c:826-840=): it scans =$PIPESTATUS= (populated
+unconditionally just before this, 808-824, independent of the flag) for the
+*rightmost* non-zero code and uses that as the pipeline's overall exit
+status — matching bash's actual semantics, not a naive "any stage failed."
+
+~SIGPIPE~ is explicitly reset to ~SIG_DFL~ in every forked child
+(=bacon-pipeline.c:670=, alongside the other job-control signals) — children
+get real default kill-on-write-to-closed-pipe behavior, they do not inherit
+whatever disposition the interactive shell process itself uses.
+
+** Waiting, $PIPESTATUS, terminal reclaim
+
+Each forked stage is waited on with ~waitpid(pids[i], &status, WUNTRACED)~,
+retried across ~EINTR~ (=bacon-pipeline.c:735-793=). ~WIFSTOPPED~ (Ctrl-Z)
+registers the job with =BaconJobManager= and computes ~128 + WSTOPSIG~;
+~WIFEXITED~/~WIFSIGNALED~ produce the normal/~128+signum~ codes. In-process
+stages already recorded their exit code at line 630 and skip the wait
+entirely. After the job finishes, ~if (terminal_given) tcsetpgrp(STDIN_FILENO, getpgrp());~
+(=bacon-pipeline.c:798-799=) reclaims the terminal for the shell's own
+process group.
+
+* BaconExecutable Implementations
+
+The interface (=src/interfaces/bacon-executable.h:36-55=):
+#+begin_src c
+struct _BaconExecutableInterface
+{
+    GTypeInterface parent_iface;
+    gint          (*execute)              (BaconExecutable *self, gint argc, gchar **argv,
+                                            GInputStream *stdin_stream, GOutputStream *stdout_stream,
+                                            GOutputStream *stderr_stream, GError **error);
+    const gchar * (*get_name)             (BaconExecutable *self);
+    const gchar * (*get_description)      (BaconExecutable *self);
+    gboolean      (*supports_pipe_input)  (BaconExecutable *self);
+};
+#+end_src
+
+All four concrete implementations are process-forking, with three of the
+four sharing the identical ~g_spawn_sync()~ pattern:
+
+| Implementation | Mechanism | Cost |
+|----------------+-----------+------|
+| ~BaconExternalCommand~ | ~g_spawn_sync()~ (=bacon-external-command.c:67-76=) with ~G_SPAWN_SEARCH_PATH \vert G_SPAWN_CHILD_INHERITS_STDIN~; ~argv[0]~ is the resolved full path | One fork+execvp — as cheap as this gets for a real binary |
+| ~BaconCrispyCommand~ | Shells out to ~gcc~ to compile a temp binary (=bacon-crispy-command.c:83-100=), *no caching* — the ~self->script~ field is declared (line 36) but never populated/read — then a second ~g_spawn_sync()~ runs the result (133-137) and ~g_unlink()~s the temp binary | By far the most expensive path: a full ~gcc~ invocation on *every* execution, plus a second fork. This is explicitly a stopgap per its own comments (lines 62-71) — not the SHA256-cached crispy pipeline README.org describes |
+| ~BaconBashEval~ | ~g_spawn_sync()~ of ~bash -c COMMAND~ (=bacon-bash-eval.c:57-67=) | One extra process layer (bash itself) beyond a native external command |
+| ~BaconAliasExec~ | Builds an expanded command string, then — despite its own docstring saying "the expanded text would be fed back into the shell's parser" — dispatches to ~bash -c~ (=bacon-alias-exec.c:84-94=), *not* back into bacon's own parser/execute_line | Same cost as ~BaconBashEval~; also a documented-as-incomplete stopgap, not true in-shell alias recursion |
+
+All four implementations discard the ~stdin_stream~/~stdout_stream~/
+~stderr_stream~ parameters (`(void)stdin_stream;` etc., e.g.
+=bacon-external-command.c:53-55=) — real I/O plumbing happens at the raw fd
+level inside the pipeline executor (see above), never through this part of
+the interface contract.
+
+The only genuinely in-process execution path in the whole codebase is a
+=BaconCommand= builtin run through =bacon_pipeline_execute()='s single-stage
+fast path, which calls ~bacon_command_run()~ directly rather than going
+through ~BaconExecutable.execute()~ at all (see previous section).
+
+* BaconCommand and Builtin Registration
+
+Vtable (=src/commands/bacon-command.h:36-52=):
+#+begin_src c
+struct _BaconCommandClass {
+    GObjectClass parent_class;
+    gint          (*run)       (BaconCommand *self, gint argc, gchar **argv, gpointer shell, GError **error);
+    const gchar * (*get_name)  (BaconCommand *self);
+    const gchar * (*get_usage) (BaconCommand *self);
+    const gchar * (*get_help)  (BaconCommand *self);
+    gpointer padding[4];
+};
+#+end_src
+~BaconCommand~ also implements ~BaconExecutable~ itself
+(=bacon-command.c:73-80,85=): its ~execute()~ forwards to
+~bacon_command_run(self, argc, argv, NULL, error)~ — note ~shell~ is
+hardcoded ~NULL~ there, since the ~BaconExecutable~ interface has no shell
+parameter; only a *direct* call to ~bacon_command_run()~ (as the pipeline's
+fast path makes) supplies the real shell. The default, unoverridden ~run()~
+just returns ~1~ (=bacon-command.c:90-103=) — ~BaconCommand~ is
+abstract-in-practice via ~G_DEFINE_ABSTRACT_TYPE_WITH_CODE~ (line 84).
+
+** Registration
+
+~bacon_shell_register_default_builtins()~ (=src/core/bacon-builtins.c:56-255=)
+follows one repeated pattern per builtin:
+#+begin_src c
+cmd = BACON_COMMAND (bacon_cd_command_new ());
+bacon_shell_register_builtin (shell, "cd", cmd);
+g_object_unref (cmd);
+#+end_src
+(=bacon-builtins.c:61-63=.) ~bacon_shell_register_builtin()~ stores the
+reference in ~priv->builtins~ (a ~GHashTable~), so the ~g_object_unref()~
+above drops only the caller's local reference — ownership passes to the
+shell.
+
+** How argv and I/O reach a builtin
+
+A builtin's ~run()~ receives plain C ~argc~/~argv~ (not a ~GPtrArray~), an
+untyped ~gpointer shell~ (kept ~gpointer~ in the vtable specifically to
+avoid a header dependency cycle between =bacon-command.h= and
+=bacon-shell.h= — each concrete builtin casts it back to ~BaconShell*~
+internally), and a ~GError **~. **There is no ~BaconIoContext*~
+parameter.** Builtins do I/O via plain C stdio (~printf~, ~fputs~, etc.)
+against the process's real stdout/stderr fds — which is exactly why the
+fd-level dup2/restore dance in [[*The 0702dd5 fix: in-process redirection][the 0702dd5 fix]] is the only thing
+connecting a builtin's hardcoded stdio calls to a redirection target. The
+call chain that actually supplies these values in the common case is
+=bacon_pipeline_execute()=:
+#+begin_src c
+ret = bacon_command_run(BACON_COMMAND(exec), argc, argv_strv, shell, error);
+#+end_src
+(=bacon-pipeline.c:612-613=), where ~argv_strv~ is built from the stage's
+internal ~GPtrArray *argv~ (=bacon-pipeline-stage.c:29=) by
+~build_argv_strv()~ (=bacon-pipeline.c:483-499=), and ~shell~ is the
+~BaconShell*~ passed into ~bacon_pipeline_execute()~ itself.
+
+* Job Control
+
+** Data model
+
+=BaconJobManagerPrivate= (=src/core/bacon-job-manager.c:30-41=) is a flat
+~GPtrArray~ of heap-allocated ~BaconJob*~ (not a hash table), plus a
+~next_id~ counter starting at 1:
+#+begin_src c
+struct _BaconJobManagerPrivate
+{
+    GPtrArray *jobs;     /* (element-type BaconJob) — owned */
+    guint      next_id;
+};
+#+end_src
+~BaconJob~ itself (=bacon-job-manager.h:37-45=) is a plain struct — id, pid,
+command, running, stopped, exit_code — deliberately *not* a GObject.
+Lookup is a linear scan (~find_job_by_id()~, =bacon-job-manager.c:183-197=,
+O(n)). Both ~bacon_job_manager_get_job()~ and ~list_jobs()~ return deep
+copies (~bacon_job_copy()~), so callers cannot mutate manager state through
+the returned pointers. Three signals: ~job-started~, ~job-finished~,
+~job-stopped~ (=bacon-job-manager.c:43-49=).
+
+** Process group and terminal calls
+
+| Call | Site | Purpose |
+|------+------+---------|
+| ~tcgetpgrp(STDIN_FILENO)~ | =bacon-terminal-private.h:23= | inside ~bacon_terminal_can_handoff()~, compared against ~getpgrp()~ |
+| ~tcsetpgrp(STDIN_FILENO, job->pid)~ | =bacon-job-manager.c:294-295= | foregrounding a job, gated by ~bacon_terminal_can_handoff()~ |
+| ~tcsetpgrp(STDIN_FILENO, getpgrp())~ | =bacon-job-manager.c:311= | reclaiming the terminal after ~waitpid~ |
+| ~setpgid(0, ...)~ | =bacon-pipeline.c:661= | child joins the pipeline's process group |
+| ~setpgid(pid, pgid)~ | =bacon-pipeline.c:716= | parent places a forked stage into the job's group |
+| ~tcsetpgrp(STDIN_FILENO, pgid)~ | =bacon-pipeline.c:720= | hands the terminal to stage 0's group |
+| ~tcsetpgrp(STDIN_FILENO, getpgrp())~ | =bacon-pipeline.c:799= | reclaims the terminal after the pipeline finishes |
+| ~setpgid(0, 0)~ | =bacon-shell.c:5429= | background (~&~) fork child: new group, no terminal handoff |
+| ~setpgid(bg_pid, bg_pid)~ | =bacon-shell.c:5437= | parent mirrors the child's group in the job table |
+
+** Foreground/background transitions
+
+~bacon_job_manager_foreground()~ (=bacon-job-manager.c:270-330=): hands the
+terminal to the job's pgid if ~bacon_terminal_can_handoff()~ allows it; if
+the job was stopped, sends ~SIGCONT~ to the whole group
+(~kill(-job->pid, SIGCONT)~, line 299) and flips ~stopped=FALSE~; blocks in
+~waitpid(job->pid, &status, WUNTRACED)~ (line 306, retried across
+~EINTR~); reclaims the terminal; on ~WIFSTOPPED~ (e.g. re-suspended with
+Ctrl-Z again) re-marks the job stopped and emits ~job-stopped~
+(324-327). ~bacon_job_manager_background()~ (332-354) only ~SIGCONT~s a
+stopped job's group and clears ~stopped~ — it never touches the terminal; a
+backgrounded job never owns the tty.
+
+** The SIGTTOU fix (commit 2998dd0)
+
+Before this commit, terminal handoff was gated purely on
+~isatty(STDIN_FILENO)~. That check is true whenever stdin is *any* tty —
+including one an embedding process owns without having actually given
+bacon's process group foreground control over it. Calling
+~tcsetpgrp()~/~setpgid()~ unconditionally in that situation made *bacon
+itself* — not just a child — receive ~SIGTTOU~ and get suspended, because
+bacon's own process group wasn't yet the terminal's foreground group and
+~SIGTTOU~'s default disposition is stop-the-process. This broke bacon when
+embedded (sourced scripts sharing a host's terminal, non-interactive
+~$SHELL -c~ callers) — exactly the deployment mode called out in
+=bacon-shell.h='s doc comment for ~bacon_shell_new()~ (lines 32-36):
+"Terminal job control requires ... foreground terminal ownership, and
+SIGTTOU ignored by the caller. Setting %BACON_FLAG_INTERACTIVE alone does
+not change signal handlers or authorize taking a terminal from an embedding
+application."
+
+The fix added =src/core/bacon-terminal-private.h= with a single predicate:
+#+begin_src c
+static inline gboolean
+bacon_terminal_can_handoff(void)
+{
+    struct sigaction action;
+    return tcgetpgrp(STDIN_FILENO) == getpgrp()
+        && sigaction(SIGTTOU, NULL, &action) == 0
+        && action.sa_handler == SIG_IGN;
+}
+#+end_src
+This requires *both* that bacon's group is already the terminal's
+foreground group, *and* that the caller has installed ~SIG_IGN~ for
+~SIGTTOU~ (the disposition an interactive shell's own entry point installs)
+— so a library caller sharing its own terminal without ignoring ~SIGTTOU~
+never triggers a handoff attempt at all.
+~bacon_job_manager_foreground()~ changed from
+~if (isatty(STDIN_FILENO)) tcsetpgrp(...)~ to
+~terminal_given = bacon_terminal_can_handoff() && tcsetpgrp(...) == 0;~, and
+the end-of-job reclaim now checks ~terminal_given~ instead of re-checking
+~isatty()~. ~bacon_pipeline_execute()~ gained a ~job_control~ flag computed
+once per pipeline (shell present, interactive-or-monitor flag set, not
+already backgrounded, *and* ~bacon_terminal_can_handoff()~), and every
+~setpgid~/~tcsetpgrp~ call in the fork loop became conditional on it — a
+pipeline stage running without job control now simply stays in its
+inherited process group. New coverage: =tests/test-terminal-control.c=
+(225 lines, PTY-based subprocess cases for embedded command/source/pipeline,
+batch, interactive command/pipeline, background, and fg scenarios) exercises
+real kernel-level foreground-group/tty-owner assertions.
+
+** Reaping
+
+~bacon_job_manager_reap()~ (=bacon-job-manager.c:380-430=) iterates
+~priv->jobs~, skips already-finished entries, and calls
+~waitpid(job->pid, &status, WNOHANG | WUNTRACED)~ (line 400) — non-blocking
+by design, since this is called opportunistically. It updates
+~exit_code~/~running~/~stopped~ and emits the matching signal, but does
+*not* remove the job from the table itself — that's a separate call,
+~bacon_job_manager_remove_job()~, used by ~disown~/~wait~. Call sites:
+~jobs~ builtin before listing (=bacon-jobs-command.c:77=), after every
+pipeline execution (=bacon-pipeline.c:511=, and the analogous cleanup in
+=bacon-shell.c:5509=), and once per prompt in the interactive REPL loop
+(=bacon-shell.c:6190=, "Reap background jobs between prompts").
+
+** bacon-terminal-private.h
+
+The entire file (28 lines) declares only the ~bacon_terminal_can_handoff()~
+inline predicate shown above — no saved-terminal-state struct, no
+~tcsetpgrp~ wrapper beyond the raw syscalls used directly at each call
+site. It exists purely to centralize the "is it actually safe to take the
+terminal" check that commit 2998dd0 introduced, with an explicit comment
+documenting why a bare ~isatty()~ check was insufficient.
+
+* The Module System
+
+** BaconModule vtable
+
+=src/module/bacon-module.h:38-52= (abstract, ~G_DECLARE_DERIVABLE_TYPE~):
+#+begin_src c
+struct _BaconModuleClass
+{
+    GObjectClass parent_class;
+    gboolean     (*activate)        (BaconModule *self);
+    void         (*deactivate)      (BaconModule *self);
+    const gchar *(*get_name)        (BaconModule *self);
+    const gchar *(*get_description) (BaconModule *self);
+    void         (*configure)       (BaconModule *self, gpointer config);
+    gpointer padding[7];
+};
+#+end_src
+Defaults wired in ~bacon_module_class_init()~ (=bacon-module.c:159-164=):
+~activate~→~TRUE~, ~deactivate~→no-op, ~get_name~→~"unnamed-module"~,
+~get_description~→~""~, ~configure~→no-op. Private state
+(=bacon-module.c:34-38=) is just ~gboolean active; gint priority;~, exposed
+as GObject properties (~priority~ is construct-only, default
+~BACON_MODULE_PRIORITY_NORMAL~ = 0). ~bacon_module_activate()~/
+~deactivate()~ (215-263) are idempotent guards that also flip ~active~ and
+fire ~notify::active~.
+
+The 13 hook interfaces (see [[*GObject Type Inventory][the type table]]) are separate GInterfaces a
+concrete module opts into independently of this base-class vtable.
+
+** BaconModuleInfo
+
+A plain 4-field boxed struct — ~name~, ~description~, ~version~, ~author~,
+all ~gchar*~ (=src/module/bacon-module-info.h:35-41=). No priority field
+here; priority lives on ~BaconModule~ itself. ~bacon_module_info_new()~
+deep-copies all four strings.
+
+** Discovery and search paths
+
+~bacon_module_manager_load_from_directory()~ (=bacon-module-manager.c:468-517=)
+opens a directory, filters entries by ~.so~ suffix (line 496), and calls
+~bacon_module_manager_load_module()~ per file, logging (not aborting on)
+failures. ~load_module()~ (=bacon-module-manager.c:381-466=) opens with
+~g_module_open(path, G_MODULE_BIND_LAZY | G_MODULE_BIND_LOCAL)~ —
+~BIND_LOCAL~ deliberately keeps a module's exported ~bacon_module_register~
+symbol out of global scope (comment at 396-399) — resolves that mandatory
+symbol (a ~GType (*)(void)~), verifies ~g_type_is_a(module_type, BACON_TYPE_MODULE)~,
+instantiates, registers, and calls ~g_module_make_resident()~ so the ~.so~
+is never unloaded for the life of the process.
+
+Actual runtime search order, from ~create_shell()~ in =src/main.c:255-320=:
+1. ~BACON_DEV_MODULE_DIR~, if it exists as a directory — "load from build
+   directory during development."
+2. ~BACON_MODULEDIR~, if it exists and is not ~realpath()~-identical to the
+   dev dir.
+3. An optional ~--module-dir~ CLI flag, deduplicated against both prior
+   paths via ~realpath()~.
+
+Build-system definitions (=config.mk=):
+- =config.mk:31=: ~MODULEDIR ?= $(LIBDIR)/bacon/modules~, where ~LIBDIR~
+  auto-detects ~lib64~ vs ~lib~ (=config.mk:24-27=) under ~PREFIX ?= /usr/local~
+  (=config.mk:21=) — so the default *installed* path is typically
+  =/usr/local/lib64/bacon/modules= or =/usr/local/lib/bacon/modules=
+  depending on the host, not README.org's stated
+  =~/.local/share/bacon/modules/=.
+- =config.mk:85=: ~-DBACON_MODULEDIR=\"$(MODULEDIR)\"~
+- =config.mk:88=: ~-DBACON_DEV_MODULE_DIR=\"$(CURDIR)/$(OUTDIR)/modules\"~ —
+  an absolute path into the in-tree build output directory.
+
+=src/core/bacon-config.c:88-101= independently records both macros into a
+~module_paths~ array for the config layer to report, mirroring the same
+two values (no independent third path).
+
+** Load, activation, and priority ordering
+
+Loading/registration happen together (~load_module()~ calls
+~bacon_module_manager_register()~ internally, line 446), but *activation is
+a separate, explicit, unordered pass*: ~bacon_module_manager_activate_all()~
+(=bacon-module-manager.c:597-622=) iterates the ~modules~ hash table (a
+plain ~GHashTable~, not priority-sorted) and activates every inactive
+module — priority does *not* govern load or activation order, only
+*dispatch* order.
+
+Dispatch ordering is established per-hook-chain at registration time:
+~register_module_hooks()~ (=bacon-module-manager.c:200-228=) walks a static
+~interface_hook_map[]~, and for each interface a module implements, builds
+a ~BaconHookEntry{module, priority}~ (priority snapshotted at registration
+via ~bacon_module_get_priority()~, line 210), inserts it into
+~self->hook_lists[hook_type]~, and immediately re-sorts that list:
+#+begin_src c
+static gint
+hook_entry_compare(gconstpointer a, gconstpointer b)
+{
+    const BaconHookEntry *ea = *(const BaconHookEntry *const *)a;
+    const BaconHookEntry *eb = *(const BaconHookEntry *const *)b;
+    if (ea->priority < eb->priority) return -1;
+    if (ea->priority > eb->priority) return 1;
+    return 0;
+}
+#+end_src
+(=bacon-module-manager.c:161-177=), used via ascending
+~g_ptr_array_sort()~ — a *smaller* priority integer sorts earlier and is
+visited first by every dispatch loop. Directly confirmed by
+=tests/test-module-dispatch.c:681-710= (~test_priority_order~): a module at
+priority -100 gets ~call_order == 1~, one at priority 100 gets
+~call_order == 2~.
+
+** Hook dispatch: first-claim vs. broadcast
+
+Ground-truthed against =tests/test-module-dispatch.c= rather than assumed
+from naming:
+
+*** First-claim (short-circuits on the first module that "claims" it)
+
+| Dispatch function | Site | Proven by |
+|--------------------+------+-----------|
+| ~dispatch_input_filter~ | =bacon-module-manager.c:761-795= | returns on first non-NULL result (line 790) |
+| ~dispatch_command_interceptor~ | =bacon-module-manager.c:797-826= | returns ~TRUE~ on first module returning ~TRUE~ (line 821) |
+| ~dispatch_output_filter~ | =bacon-module-manager.c:828-862= | same non-NULL short-circuit pattern |
+| ~dispatch_error~ | =bacon-module-manager.c:864-899= | explicit comment (886-889): "first-claim... short-circuits the chain"; =test-module-dispatch.c:523-549= (~test_error_handler_first_claim~): priority -100 module claims (~call_order==1~), priority 100 module never runs |
+| ~dispatch_signal~ | =bacon-module-manager.c:901-936= | comment at 921-923 confirms first-claim; =test-module-dispatch.c:587-610= (~test_signal_handler_first_claim~), identical pattern |
+
+*** Broadcast (every active module runs, no short-circuit)
+
+| Dispatch function | Site | Proven by |
+|--------------------+------+-----------|
+| ~dispatch_prompt~ | =bacon-module-manager.c:940-970= | =test-module-dispatch.c:633-657= (~test_prompt_provider_accumulates~): two prompt modules both run, ~segments->len == 2~, test's own comment: "Broadcast: both providers contribute a segment" |
+| ~dispatch_completion~ | =bacon-module-manager.c:972-1017= | merges every module's non-NULL candidate array, no early return |
+| ~dispatch_directory_changed~ | =bacon-module-manager.c:1022-1044= | unconditional full-list loop |
+| ~dispatch_variable_changed~ | =bacon-module-manager.c:1046-1070= | unconditional; functionally exercised by ~test_variable_hook_fires~ (line 660) |
+| ~dispatch_job_started/finished/stopped~ | =bacon-module-manager.c:1072-1143= | unconditional full-list loops |
+| ~dispatch_pipeline_stage_started/completed~ | =bacon-module-manager.c:1145-1203= | unconditional loops, but *currently stubbed* — inline comments (1165-1168, 1195-1198) note the interface contract itself is "not yet defined" |
+| ~dispatch_startup~/~dispatch_shutdown~ | =bacon-module-manager.c:1205-1251= | unconditional full-list loops |
+
+=tests/test-module-dispatch.c:713-726= (~test_no_handlers_no_crash~) confirms
+empty hook chains degrade cleanly: ~dispatch_error~→~FALSE~,
+~dispatch_signal~→~FALSE~, ~dispatch_input_filter~→~NULL~, no crash.
+
+** A hook that is not wired up: input/output filters
+
+~bacon_module_manager_dispatch_input_filter()~ and
+~dispatch_output_filter()~ are fully implemented, first-claim,
+priority-ordered dispatch functions
+(=src/module/bacon-module-manager.c:762,829=) — and they have **zero call
+sites anywhere in =src/=**. The only caller in the entire tree is
+=tests/test-module-dispatch.c:623,723=, which invokes them directly against
+a =BaconModuleManager= to unit-test the dispatch logic in isolation.
+=bacon_shell_execute_line()= never calls either function at any point in the
+expansion pipeline described above — confirmed by grepping
+~bacon_module_manager_dispatch_(input\vert output)_filter~ across =src/=
+and finding no hit outside =bacon-module-manager.c= itself.
+
+This means =BaconInputFilter= and =BaconOutputFilter= are, as of this
+writing, *declared-but-unwired* hook points: a module can implement either
+interface, register it, and it will simply never be invoked by anything
+bacon's core does — only a direct API caller (like the test) can trigger
+it. This directly contradicts README.org's Module System section, which
+lists =BaconInputFilter= ("transform input before parsing") and
+=BaconOutputFilter= ("transform output before display") alongside the
+other, genuinely-wired interfaces with no indication that they behave
+differently. A module relying on either hook today should not expect it to
+fire during normal shell use.
+
+By contrast, =dispatch_command_interceptor= (which README.org also
+describes and which sounds similar) *is* wired, at
+=bacon-shell.c:5413=, and does run during every command's execution.
+
+* Environment and Variables
+
+=BaconEnvironmentPrivate= (=src/core/bacon-environment.c:30-48=) is five
+independent ~GHashTable~s:
+
+| Field | Type | Purpose |
+|-------+------+---------|
+| ~vars~ | ~GHashTable<gchar*,gchar*>~ | all variable values (line 33) |
+| ~exports~ | ~GHashTable<gchar*,GINT_TO_POINTER(1)>~ | export-flag set (line 36) |
+| ~arrays~ | ~GHashTable<gchar*,GPtrArray*>~ | indexed arrays, confirming CLAUDE.md (line 39) |
+| ~assoc_arrays~ | ~GHashTable<gchar*,GHashTable*>~ | associative arrays, ~gchar*->gchar*~ (line 42) |
+| ~namerefs~ | ~GHashTable<gchar*,gchar*>~ | name → target-name (line 47) |
+
+** No function-local scoping (a real gap, not a doc error)
+
+There is *no scope stack*. ~BaconEnvironment~ is one flat table for the
+whole process. =src/commands/bacon-local-command.c:6-14= says so directly:
+"Currently sets variables in the global scope. Proper function-local
+scoping will be added when the shell has call-frame management." ~local~
+just writes into the same global environment after a readonly check
+(=bacon-local-command.c:96=) — it does not create or restore a frame. This
+is worth flagging for anyone relying on ~local~ for real isolation between
+recursive shell-function calls: it currently provides none.
+
+** Readonly
+
+Enforcement lives *outside* ~BaconEnvironment~ entirely — a
+module-static ~GHashTable *readonly_vars~ inside
+=src/commands/bacon-declare-command.c:29=, set by
+~bacon_declare_set_readonly()~ (51-55) and checked by
+~bacon_declare_is_readonly()~ (44-48). Both ~declare~ (line 243) and
+~local~ (=bacon-local-command.c:96=) consult this before writing, and on a
+violation just ~g_printerr()~ a message and skip the assignment rather than
+populating the ~GError**~ they were handed (see the error-handling
+inconsistency noted below).
+
+** Namerefs
+
+~bacon_environment_get()~ (167-199) and ~bacon_environment_set()~
+(201-237) both walk the ~namerefs~ table in a loop capped at 64 hops before
+touching ~vars~, guarding against reference cycles.
+~bacon_environment_get_nameref_target()~ (254-265) exposes the raw target
+string for callers such as ~${!ref}~-style expansion.
+
+** Arrays
+
+Indexed arrays: ~GPtrArray*~ of ~gchar*~
+(~bacon_environment_set_array~/~get_array_element~, 408-513). Associative
+arrays: ~GHashTable*~ of ~gchar*->gchar*~
+(~bacon_environment_set_assoc~/~get_assoc_element~, 517-601). Both confirm
+CLAUDE.md's stated representation exactly.
+
+* Config
+
+=BaconConfig= (=src/core/bacon-config.c=, 318 lines) loads from a single
+fixed path built in =bacon_shell_new()=:
+~g_build_filename(g_get_user_config_dir(), "bacon", "config", NULL)~
+(=bacon-shell.c:432-433=) → =~/.config/bacon/config= (honoring
+~$XDG_CONFIG_HOME~ transitively through ~g_get_user_config_dir()~). If the
+file is absent, ~bacon_config_load()~ silently keeps built-in defaults
+(=bacon-config.c:198-200=) and returns ~TRUE~. No ~/etc~-wide fallback path
+exists in this file.
+
+** Not YAML — a confirmed README.org/CLAUDE.md staleness
+
+Despite CLAUDE.md and README.org both listing =yaml-glib=/=libyaml= as the
+mechanism for "YAML config via yaml-glib," =bacon-config.c= contains *zero*
+~yaml_*~ calls. It is a hand-rolled ~KEY=VALUE~ line parser:
+~parse_key_value_file()~ (=bacon-config.c:123-185=) splits on newlines,
+skips blank/~#~ lines, splits each line on the first ~=~, and strips
+whitespace and optional surrounding double quotes.
+
+** The unused YAML dependency
+
+The staleness runs deeper than config loading. YAML is not used *anywhere*
+in the shell:
+
+#+begin_src sh
+grep -rn "yaml_\|yaml-glib.h\|yaml.h" src/ modules/ lsp/ tests/
+# (no output)
+#+end_src
+
+=BaconStructuredData=, which CLAUDE.md describes as "structured data
+(YAML/JSON) boxing," is implemented with json-glib alone. Yet =yaml-0.1= is
+declared a hard requirement in =config.mk:111= (=DEPS_REQUIRED=), the
+=deps/yaml-glib= submodule's include path is wired into =CFLAGS_INC=
+(=config.mk:132-136=), and =make install-deps= makes users install
+=libyaml-devel= / =libyaml-dev= (=config.mk:195,200=).
+
+So libyaml and the yaml-glib submodule are, as of this writing, a build
+requirement that nothing compiles against. Removing them from
+=DEPS_REQUIRED= would be safe; keeping them is only justified if the
+YAML side of =BaconStructuredData= is intended to be implemented later.
+
+** The linked-but-uncalled crispy library
+
+crispy has the same shape of problem, and it matters more because C
+compilation is bacon's headline feature.
+
+The crispy sources under =deps/crispy/src/{core,interfaces}= *are* compiled
+and linked into =libbacon= and the =bacon= binary (=rules.mk:57-76=;
+confirmed with ~nm build/release/bacon | grep crispy_~, which lists
+~crispy_compiler_compile_executable~, ~crispy_cache_provider_compute_hash~
+and friends). But bacon never calls any of them:
+
+#+begin_src sh
+grep -rn "crispy_" src/ --include='*.c' | grep -v bacon-crispy-command.c
+# (no output --- and the hits inside bacon-crispy-command.c are its own
+#  bacon_crispy_command_* function names, not crispy API calls)
+#+end_src
+
+Every reference to "crispy" in =src/= is a comment or a docstring. Both C
+paths shell out to ~gcc~ directly:
+
+- ~compile_c_expression()~ (=bacon-shell.c:1297+=) for inline C --- this
+  one reimplements the SHA256 content-hash cache itself, in
+  =~/.cache/bacon/c-eval/= (lines 1317-1330).
+- ~BaconCrispyCommand~ (=bacon-crispy-command.c:84=) for functions-directory
+  files --- no cache at all.
+
+So the caching README.org advertises is real for inline C, absent for
+function files, and in neither case provided by crispy. The crispy
+=CacheProvider=/=Compiler= interfaces that would supply it are linked in and
+sitting unused. Anyone wiring crispy up properly should start there rather
+than extending the ~gcc~ shell-outs.
+
+** Precedence
+
+Defaults are set in ~bacon_config_init()~ (history size 10000, prompt
+format =\u@\h:\w\$ =, module paths from ~BACON_MODULEDIR~/~~/.bacon/modules~/
+~BACON_DEV_MODULE_DIR~, lines 81-102); the config file then overwrites
+matching keys in place (166-181). There is no separate env-var or CLI-flag
+layer inside ~BaconConfig~ itself — CLI flags are parsed independently in
+=main.c= and applied straight to the =BaconShell= object, bypassing
+~BaconConfig~.
+
+* Threading and Main-Loop Model
+
+Grepping =src/= and =modules/= for ~g_main_loop_new\vert g_main_loop_run\vert
+g_thread_new\vert g_idle_add\vert g_timeout_add\vert pthread\vert GTask\vert g_task~ turns up:
+
+- =src/core/bacon-shell.c:466= — ~priv->main_loop = g_main_loop_new(NULL, FALSE)~,
+  constructed inside ~bacon_shell_new()~.
+- =src/core/bacon-shell.c:6757-6758= — ~g_main_loop_is_running()~ /
+  ~g_main_loop_quit()~, part of shutdown teardown.
+- =modules/inotify_watch/bacon-inotify-watch-module.c:230= — a single
+  ~g_timeout_add(DEBOUNCE_MS, debounce_fire_cb, entry)~, debouncing
+  filesystem-change callbacks for that one module.
+- =src/core/bacon-tab-complete.c:78-79,572= — these hits are *not* real
+  calls; they are string literals in a tab-completion candidate table
+  (offering GLib API names like ~"g_main_loop_new"~, ~"GTask"~ as
+  completions for someone typing crispy/C code), confirmed by reading the
+  surrounding array literal.
+
+**Confirmed: ~g_main_loop_run()~ is never called anywhere in the codebase.**
+~priv->main_loop~ is constructed and later ~g_main_loop_quit()~/
+~g_main_loop_is_running()~ are called on it defensively during shutdown, but
+nothing ever hands control to it. The actual REPL, as shown in
+[[*Lifecycle of One Input Line][the walkthrough above]], is a plain blocking loop:
+#+begin_src c
+while (priv->running) {
+    /* ... build prompt ... */
+    line = readline(prompt);   /* blocks here */
+    /* ... bacon_shell_execute_line(self, line) ... */
+}
+#+end_src
+(=src/core/bacon-shell.c:5806= onward). ~readline()~'s own event hook
+(~rl_event_hook~, wired up elsewhere in the same function) is what drains
+the signal self-pipe between keystrokes while readline itself is blocked —
+GMainLoop plays no role in that either.
+
+**Practical conclusion**: bacon is single-threaded, with no worker threads
+(~g_thread_new~, ~pthread_create~ — zero hits), no ~GTask~ async pattern
+in use anywhere, and exactly one dormant ~GMainLoop~ that is allocated but
+never driven. The only asynchronous GLib primitive actually exercised
+anywhere in the tree is the one ~g_timeout_add~ debounce inside the
+~inotify_watch~ module, and that module doesn't run its own loop either —
+it presumably relies on GLib's default main context being serviced by
+something (in practice, nothing services it today, since the shell never
+calls ~g_main_loop_run()~ or ~g_main_context_iteration()~ — worth flagging
+as a likely-dead code path for that module specifically, not just an
+unused convenience). README.org's Architecture section states BaconShell
+"owns the GLib main loop" as if it were the REPL's driving mechanism; based
+on the source, that is not accurate — the field exists but the REPL does
+not run through it.
+
+* Error Handling Conventions
+
+~BACON_ERROR~ (=src/bacon-types.h:188=) with nine codes
+(=bacon-types.h:206-217=: ~PARSE, EXEC, IO, NOT_FOUND, COMPILE, PERMISSION,
+PIPE, GLOB, CONFIG~) is the shared ~GError~ domain. Representative,
+correctly-propagated examples:
+
+- =src/commands/bacon-cd-command.c:83,94,151= — ~cd~ sets
+  ~BACON_ERROR_EXEC~ on failed directory changes.
+- =src/executables/bacon-crispy-command.c:105,115= — ~BACON_ERROR_COMPILE~
+  on failed crispy/gcc compilation.
+- =src/module/bacon-module-manager.c:403,417,432,448= — four sites setting
+  errors during module load/dispatch.
+- =src/core/bacon-config.c:187-209= — ~bacon_config_load()~ propagates
+  ~g_file_get_contents()~'s own ~GError~ faithfully.
+
+**A real inconsistency worth knowing about**: many builtins accept a
+~GError **error~ parameter in their ~run()~ signature but, for
+user-input-mistake cases specifically, bypass it entirely in favor of
+~g_printerr()~/~fprintf(stderr, ...)~ followed by silently continuing or
+returning a plain integer — e.g. the readonly-violation paths in
+=src/commands/bacon-declare-command.c:244= and
+=src/commands/bacon-local-command.c:97= both print "readonly variable"
+directly to stderr and ~continue~/skip rather than calling
+~g_set_error()~. So: lower-level subsystems (module manager, config loader,
+crispy compiler) follow proper ~GError~ propagation consistently; many
+builtins do not, for at least the class of errors that are really "bad user
+input" rather than "I/O failed." A caller driving bacon as a library and
+inspecting only the ~GError**~ from ~bacon_shell_execute_line()~ chain
+should not assume every failure surfaces there — some only ever reach
+stderr.
+
+* Staleness Notes Against README.org / CLAUDE.md
+
+These are the concrete, source-verified mismatches found while writing this
+document (see the Verification Log at the end of the original research pass
+for exactly how each was checked):
+
+1. **README.org's Architecture section says BaconShell "owns the GLib main
+   loop."** In fact a ~GMainLoop~ is constructed
+   (=bacon-shell.c:466=) but ~g_main_loop_run()~ is never called anywhere in
+   the tree — the REPL is a plain ~readline()~-driven ~while~ loop. See
+   [[*Threading and Main-Loop Model][Threading and Main-Loop Model]].
+2. **README.org's Module System section lists =BaconInputFilter= and
+   =BaconOutputFilter= as working hooks** ("transform input before
+   parsing" / "transform output before display") with no caveat. Their
+   dispatch functions exist and are fully implemented
+   (=bacon-module-manager.c:762,829=), but have no call site anywhere in
+   =src/= outside the module manager itself — only
+   =tests/test-module-dispatch.c= invokes them directly. See
+   [[*A hook that is not wired up: input/output filters][the dedicated section above]].
+3. **CLAUDE.md and README.org both describe config as "YAML config via
+   yaml-glib."** =bacon-config.c= parses a hand-rolled ~KEY=VALUE~ format
+   with zero ~yaml_*~ calls; yaml-glib is used for =BaconStructuredData=
+   (pipeline data boxing), not shell configuration. See [[*Config][Config]].
+4. CLAUDE.md's builtin list (in Built-in Commands) matches
+   ~bacon_shell_register_default_builtins()~
+   (=src/core/bacon-builtins.c:57-253=) name-for-name, and this is actively
+   enforced by =tests/test-docs-consistency.c='s
+   ~test_builtins_registered()~ (hardcodes the same list and asserts each
+   resolves via ~bacon_shell_lookup_command()~) — *no* drift found here.
+5. README.org's default module install path
+   (=~/.local/share/bacon/modules/=) does not match the build system's
+   actual ~MODULEDIR~ default (=$(PREFIX)/lib[64]/bacon/modules=, i.e.
+   typically =/usr/local/lib64/bacon/modules= — =config.mk:21,24-27,31=).
+   =~/.local/share/bacon/modules/= appears nowhere in the module-discovery
+   code; the actual user-writable fallback used by =bacon-config.c= is
+   =~/.bacon/modules= (=bacon-config.c:81-102=), a different path than
+   README.org states.
+
+* Map of the Source Tree
+
+| Directory | Contents | Naming convention |
+|-----------+----------+--------------------|
+| =src/core/= | Shell engine: ~BaconShell~ (REPL owner), ~BaconParser~, ~BaconPipeline~/~BaconPipelineStage~, ~BaconEnvironment~, ~BaconConfig~, ~BaconHistory~, ~BaconJobManager~, ~BaconGlob~, ~BaconIoContext~, C-detection, plus ~bacon-builtins.c~ (registers all builtins) | =bacon-<subsystem>.{c,h}= |
+| =src/module/= | Plugin infrastructure: ~BaconModule~ base, ~BaconModuleInfo~, ~BaconModuleManager~ | =bacon-module*.{c,h}= |
+| =src/interfaces/= | The 13 hook GInterfaces | =bacon-<hook-name>.{c,h}=, one interface per file |
+| =src/executables/= | Concrete ~BaconExecutable~ implementations: external, crispy, bash-eval, alias | =bacon-<kind>-command.{c,h}= or =bacon-<kind>.{c,h}= |
+| =src/commands/= | One ~BaconCommand~ subclass per builtin | =bacon-<name>-command.{c,h}= |
+| =src/boxed/= | ~GBoxed~ value types: tokens, redirections, completions, pipeline-result, bash-result, structured-data | =bacon-<type>.{c,h}= |
+| =modules/= | First-party =.so= plugins (autosuggestions, bookmarks, clipboard, command_not_found, dbus, direnv, fzf, git, gobject_inspector, http_client, inotify_watch, notify, pipelog, sandbox, smart_paste, starship, structured_pipeline, sudo_bang, syntax_highlight, systemd, timer, typo_correction) | one subdirectory per module, =bacon-<name>-module.{c,h}= inside |
+| =tests/= | GLib GTest suite, one =test-*.c= per subsystem/feature area, auto-discovered by the Makefile | =test-<area>.c= |
+
+* Source File Index (quick reference)
+
+| File | Role |
+|------+------|
+| =src/bacon.h= | Umbrella header — the only header external code/modules should include |
+| =src/bacon-types.h= | Forward type declarations, ~BaconFlags~, ~BaconExitCode~, ~BACON_ERROR~/~BaconError~, ~BaconTokenType~, ~BaconRedirectionMode~ |
+| =src/bacon-enums.h= | ~BaconHookPoint~/~BaconHookType~, ~BaconModulePriority~, ~BaconModuleState~ |
+| =src/main.c= | Entry point: CLI parsing, RC-file sourcing, module search-path setup, ~$BACON_ARGS~ merge, ~--dump-tokens~/~--dump-ast~/~--generate-c~ |
+| =src/core/bacon-shell.c= | The REPL, the expansion→parse→execute driver, compound commands, signal self-pipe, prompt rendering |
+| =src/core/bacon-parser.c= | Tokenizer and all five text-expansion passes (variables, tilde, braces, history) plus token→pipeline parsing |
+| =src/core/bacon-pipeline.c= | Fork/exec and in-process execution, redirection application, job-control integration, pipefail/PIPESTATUS |
+| =src/core/bacon-job-manager.c= | Job table, fg/bg, reaping |
+| =src/core/bacon-terminal-private.h= | The SIGTTOU-safe terminal-handoff predicate |
+| =src/module/bacon-module-manager.c= | Module discovery/load/activation and all hook dispatch functions |

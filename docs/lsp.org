@@ -1,0 +1,513 @@
+#+title: bacon Language Server
+#+options: toc:3 num:nil ^:nil
+
+* What it is
+
+A =.strip= file mixes two languages in one document: shell text and
+literal C (either bare C statements auto-detected between shell lines, or
+explicit ={ ... }= blocks). A generic language server can only speak one
+language at a time, so =bacon-language-server= (built from =lsp/=, binary
+at =./build/release/bacon-language-server=) does not try to understand
+bacon itself as a language. Instead it:
+
+1. Splits every open document into *regions* — contiguous spans that
+   are either C, shell, comment, or preprocessor.
+2. Routes each region to a real backend: C regions to =clangd=, shell
+   regions to =bash-language-server=.
+3. Translates positions into a synthetic "virtual" file for whichever
+   backend is asked (a =.c= file assembled from the C regions for
+   clangd, a =.sh= file assembled from the shell regions for
+   bash-language-server), and translates results back to original
+   document coordinates.
+4. Adds a small amount of bacon-specific analysis of its own (keyword
+   completion, structural hover text, document symbols, semantic tokens)
+   that doesn't depend on either backend, and merges/falls back between
+   backend and bacon-native results per request type.
+
+This is the interesting part of the whole implementation, so the region
+model is worth reading in the source, not just trusting a table — the
+next section walks through it.
+
+* The region model, precisely
+
+** BaconLspRegion (=lsp/bacon-lsp-region.h=)
+
+A region is a plain struct, not a GObject — cheap to allocate in bulk:
+
+#+begin_src c
+typedef enum
+{
+    BACON_LSP_LANG_C,
+    BACON_LSP_LANG_SHELL,
+    BACON_LSP_LANG_COMMENT,
+    BACON_LSP_LANG_PREPROCESSOR
+} BaconLspLanguage;
+
+typedef struct _BaconLspRegion
+{
+    BaconLspLanguage  language;
+    guint             start_line;   /* 0-based */
+    guint             start_col;
+    guint             end_line;
+    guint             end_col;
+    gchar            *text;
+    guint             group_index;  /* which C accumulation group */
+} BaconLspRegion;
+#+end_src
+
+=group_index= matters because a document typically has *several separate*
+C spans (a bare C line here, a ={ }= block there, another bare C line
+further down) — each contiguous accumulation of C gets its own group
+number, in source order, so multiple non-adjacent C regions can later be
+concatenated into one virtual C file in the right order without being
+confused for one contiguous span.
+
+** bacon_lsp_analyze_regions() (=lsp/bacon-lsp-region-analyzer.c=)
+
+The analyzer is a single forward scan over the document's lines
+(=g_strsplit= on =\n=), tracking two accumulator buffers (=c_accum=,
+=sh_accum=) and one integer, =brace_depth=:
+
+- *=brace_depth > 0=* (inside an explicit ={ ... }= block): every line
+  is unconditionally C, appended to =c_accum=. Any pending shell
+  accumulation is flushed first. Braces are counted line-by-line to find
+  the matching close.
+- *=brace_depth == 0=*, i.e. deciding whether a *new* line starts a
+  bare C statement or continues shell: the analyzer defers to
+  =core/bacon-c-detect.h= — the same C-detection heuristic the shell
+  interpreter itself uses to decide "is this line C or shell?" — so the
+  editor's view of what's C and the shell's own runtime view stay in
+  sync by construction; there is no separate, potentially-drifting
+  heuristic in the LSP server.
+- *Continuation lines*: a helper, =is_continuation()=, looks at the
+  last non-whitespace character of the accumulated C text so far — if it
+  is =,=, =(=, or =\=, the next line is treated as still-C even if it
+  wouldn't independently look like a C statement (this is what lets a
+  multi-line function call or a backslash-continued statement stay one
+  region instead of being split mid-expression).
+- *Preprocessor lines*: a line starting with =#= followed by
+  =include=/=define=/=ifdef=/=ifndef=/=if=/=else=/=elif=/=endif=/=pragma=/=undef=
+  (checked by =is_preprocessor()=) is recognized distinctly, so a =#=
+  comment (bacon's shell-comment syntax) is not confused with a C
+  preprocessor directive that happens to also start with =#=.
+- Every time the current line's language differs from the accumulator in
+  progress, the accumulator is flushed into a =BaconLspRegion= (via
+  =flush_c_region()=/=flush_shell_region()=) with its true start/end line
+  numbers, and a new accumulator starts.
+
+The result is a =GSList= of regions covering the whole document in
+order, each tagged with the language a backend should be asked about.
+
+** Backend request routing
+
+Every position-based LSP handler in =lsp/bacon-lsp-server.c=
+(=textDocument/completion=, =hover=, =definition=) does the same three
+steps: look up the document, call =bacon_lsp_document_region_at(doc,
+line, col)= to find which region contains the cursor, and route:
+
+- Region is C *and* the clangd backend started successfully →
+  ask clangd.
+- Region is shell, *or there is no document/region info at all* → ask
+  bash-language-server.
+- (=definition= additionally falls through to bash-language-server if
+  clangd is unavailable or returned nothing, even for a C region — a
+  small "something is better than nothing" fallback.)
+
+For =hover= and =completion=, the backend result and bacon's own
+=bacon_lsp_analysis.c= result are combined, but not symmetrically:
+
+- =hover=: *backend result wins outright* when present; bacon's own
+  hover text is only used when the backend has nothing.
+- =completion=: read literally, the code computes both, but when *both*
+  exist it throws the backend's list away and sends only bacon's own
+  completion list, with a comment in the source calling the backend
+  results "complementary" — in the current implementation they are
+  computed and then discarded, not merged into the response. This is
+  worth knowing if you're wondering why C-identifier completions from
+  clangd don't show up next to bacon's keyword completions in the same
+  request.
+- =definition=: clangd tried first for a C region, bash-language-server
+  as a fallback; no bacon-native definition support.
+- =documentSymbol= and =semanticTokens/full= are bacon-native only (no
+  backend delegation at all — see the method table below).
+
+* LSP methods implemented
+
+Established by grepping the method-dispatch =strcmp(method, "...")=
+chain in =lsp/bacon-lsp-server.c= (search =lsp/bacon-lsp-server.c= for
+=g_strcmp0(method,=) — this is the complete, exhaustive list; nothing
+else is handled:
+
+| Method                            | Kind         | Status |
+|------------------------------------+--------------+--------|
+| =initialize=                      | request      | Implemented — starts both backends, returns capabilities (see handshake below) |
+| =initialized=                     | notification | Implemented — accepted, no-op |
+| =shutdown=                        | request      | Implemented |
+| =exit=                            | notification | Implemented — stops backends, exits process |
+| =$/cancelRequest=                 | notification | Implemented — accepted, no-op (requests are handled synchronously; nothing to actually cancel) |
+| =textDocument/didOpen=            | notification | Implemented — creates document, analyzes regions, syncs to backends, pushes diagnostics |
+| =textDocument/didChange=          | notification | Implemented — full-document sync only (=textDocumentSync = 1=, not incremental) |
+| =textDocument/didClose=           | notification | Implemented — clears diagnostics, closes in both backends |
+| =textDocument/completion=         | request      | Implemented — see merge behavior above |
+| =textDocument/hover=              | request      | Implemented — backend-preferred, bacon fallback |
+| =textDocument/definition=         | request      | Implemented — clangd → bash-language-server fallback chain |
+| =textDocument/documentSymbol=     | request      | Implemented — bacon-native only |
+| =textDocument/semanticTokens/full=| request      | Implemented — bacon-native only |
+| =textDocument/publishDiagnostics= | notification (server→client) | Sent on every didOpen/didChange and cleared on didClose, but see [[*Diagnostics][Diagnostics]] below — the payload is currently always an empty array |
+
+Everything else (=textDocument/references=, =rename=, =codeAction=,
+=formatting=, =signatureHelp=, =workspace/*=, incremental sync, etc.) is
+simply not in the dispatch chain. Any *request* (has an =id=) for an
+unhandled method, once the server is initialized, correctly gets a
+spec-compliant JSON-RPC =-32601 Method not found= error response (the
+final =else if (id >= 0)= branch in the dispatch chain); an unhandled
+*notification* (no =id=, e.g. a hypothetical =textDocument/willSave=) is
+silently dropped with no response, which is spec-legal for notifications.
+Also worth knowing: any request received before =initialize= completes
+(other than =initialize=/=initialized=/=shutdown=/=exit=/=$/cancelRequest=)
+correctly gets =-32002 Server not yet initialized= rather than being
+routed to a handler that would dereference an unready server.
+
+* Backend architecture
+
+** The interface (=lsp/bacon-lsp-backend.h=)
+
+=BaconLspBackend= is a =G_DECLARE_INTERFACE=, seven methods:
+=start=, =stop=, =sync= (didOpen/didChange equivalent), =close=,
+=completion=, =hover=, =definition=. Two concrete implementations exist.
+
+** clangd backend (=lsp/bacon-lsp-clangd-backend.c=)
+
+- Requires the =clangd= binary on =$PATH= — checked with
+  =g_find_program_in_path("clangd")= at =start()=.
+- *Degradation*: if not found, =start()= logs
+  =g_debug("clangd not found, C language features disabled")= and
+  returns =TRUE= — this is explicitly treated as success, not failure
+  (comment in the source: "Not an error — graceful degradation"). The
+  server keeps a live (but internally inert) clangd-backend object; every
+  C-region request downstream just gets no result from it and falls back
+  to bacon's own analysis.
+- When present, it spawns =clangd= as a real subprocess, creates a temp
+  directory (=bacon-lsp-XXXXXX=), queries =pkg-config --cflags glib-2.0
+  gobject-2.0 gio-2.0= to build a compile-flags context so clangd
+  understands GLib/GObject types in the C regions, and assembles the
+  document's C regions into a synthetic =.c= file that clangd is told
+  about, translating positions in both directions.
+- On this machine, =clangd= is installed at
+  =/var/home/linuxbrew/.linuxbrew/bin/clangd=, so this path was
+  exercised live (see the diagnostics/verification sections).
+
+** bash-language-server backend (=lsp/bacon-lsp-bash-backend.c=)
+
+- Requires the =bash-language-server= binary (an npm package,
+  =npm i -g bash-language-server=) on =$PATH= — same
+  =g_find_program_in_path("bash-language-server")= check, same graceful
+  "log and continue" degradation on absence
+  (=g_debug("bash-language-server not found, shell features disabled")=).
+- Spawned as =bash-language-server start= over stdio, driven with its own
+  JSON-RPC initialize handshake internally, and shell regions are
+  assembled into a synthetic =.sh= virtual file the same way clangd gets
+  a synthetic =.c= file.
+- On this machine, =bash-language-server= is installed at
+  =/var/home/linuxbrew/.linuxbrew/bin/bash-language-server=, also
+  exercised live.
+
+** Practical takeaway
+
+Neither backend is a hard dependency: with both binaries missing, the
+server still starts, still answers =initialize=, still parses regions,
+still offers bacon-native completion/hover/documentSymbol/semanticTokens
+— you lose only clangd-quality C completions/hover/go-to-definition and
+bash-language-server's shell-side equivalents. This was read from source
+(the =TRUE=-on-absence return paths above), not independently verified
+by uninstalling either binary — both are present on this machine, so the
+live verification below necessarily exercises the "backends found" path,
+not the degraded path.
+
+* Diagnostics
+
+=BaconLspDiagnostic= (=lsp/bacon-lsp-diagnostic.h=) is a well-formed
+boxed type (line/col range, severity 1–4, message, code, source string
+tagged =\"bacon\"=, =\"clangd\"=, or =\"bash-language-server\"= per its
+own doc comment) with new/copy/free and a GType, exercised by
+=tests/test-lsp-region.c=. =push_diagnostics()= in
+=lsp/bacon-lsp-server.c= correctly builds and sends a
+=textDocument/publishDiagnostics= notification from whatever is in
+=doc->diagnostics= (a =GSList=) on every =didOpen= and =didChange=, and
+sends an empty array on =didClose=.
+
+*However*: grepping the entire =lsp/= tree for anywhere
+=doc->diagnostics= is *appended to* turns up nothing — it is only ever
+initialized to =NULL= and cleared, in =lsp/bacon-lsp-document.c=. Neither
+=lsp/bacon-lsp-analysis.c= nor either backend file ever constructs a
+=BaconLspDiagnostic= or pushes one onto that list. Concretely:
+
+- The clangd and bash-language-server subprocesses are only ever driven
+  with synchronous request/response calls (completion, hover,
+  definition) — their own asynchronous =textDocument/publishDiagnostics=
+  notifications, which both tools do send unprompted once documents are
+  open, are never read back out of their stdout streams.
+- There is no bacon-native diagnostic pass (e.g. flagging bacon-specific
+  syntax errors) either.
+
+*So: every =publishDiagnostics= notification the server currently sends
+carries an empty =diagnostics= array.* The wiring (the type, the
+push/clear logic, the notification plumbing) is all correctly in place
+for diagnostics to work the moment something starts populating
+=doc->diagnostics= — merging clangd's and bash-language-server's own
+diagnostic notifications into that list, tagged by their =source=, is
+the obvious next step — but as shipped, no diagnostics are ever shown to
+an editor, regardless of how broken the open file is. This was confirmed
+by exhaustive grep (see verification log) rather than inferred from
+behavior alone.
+
+* Running it
+
+** Transport
+
+Confirmed from =lsp/bacon-lsp-io.c= and =lsp/main.c=: plain stdio, LSP
+standard framing (=Content-Length: N\r\n\r\n= followed by the JSON body,
+=bacon_lsp_read_message()= parses headers looking for a case-insensitive
+=Content-Length:= prefix and reads exactly that many bytes of body).
+There is no socket/TCP mode.
+
+** Command-line flags
+
+From =lsp/main.c= (only two, both simple):
+
+#+begin_src sh
+$ ./build/release/bacon-language-server --help
+Usage: bacon-language-server [OPTIONS]
+
+bacon Language Server Protocol implementation.
+Communicates via JSON-RPC 2.0 over stdin/stdout.
+
+Options:
+  -v, --version    Show version and exit
+  -h, --help       Show help and exit
+
+Delegates C code regions to clangd and shell
+regions to bash-language-server.
+#+end_src
+
+(Real output, run directly.) =-v=/=--version= prints
+=bacon-language-server 0.1.0=. No config file, no flags to disable a
+backend, force a workspace root, or change the transport — everything
+else about behavior is negotiated inside the LSP =initialize= request
+(=rootUri= is used to derive a workspace root passed to the backends'
+=start()=).
+
+** Live verification: a real initialize handshake
+
+Sent directly over stdio with correct LSP framing (this is real,
+unedited, run against =./build/release/bacon-language-server= on this
+machine):
+
+#+begin_src sh
+$ BODY='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":"file:///var/home/zach/source/projects/bacon","capabilities":{}}}'
+$ LEN=$(printf '%s' "$BODY" | wc -c)
+$ { printf 'Content-Length: %s\r\n\r\n%s' "$LEN" "$BODY"; sleep 1; } \
+    | ./build/release/bacon-language-server
+#+end_src
+
+Response (real, byte-for-byte, only re-wrapped for line length):
+
+#+begin_src js
+Content-Length: 466
+
+{"jsonrpc":"2.0","id":1,"result":{"capabilities":{
+  "textDocumentSync":1,
+  "completionProvider":{"triggerCharacters":[".",">","("," ","_"]},
+  "hoverProvider":true,
+  "definitionProvider":true,
+  "documentSymbolProvider":true,
+  "semanticTokensProvider":{
+    "legend":{
+      "tokenTypes":["keyword","type","function","variable","string","number","comment","operator"],
+      "tokenModifiers":["declaration","readonly"]
+    },
+    "full":true
+  }
+},"serverInfo":{"name":"bacon-language-server","version":"0.1.0"}}}
+#+end_src
+
+This matches the method table above exactly (=textDocumentSync=,
+=completionProvider=, =hoverProvider=, =definitionProvider=,
+=documentSymbolProvider=, =semanticTokensProvider= — no
+=diagnosticProvider=, no =referencesProvider=, no =renameProvider=,
+consistent with the diagnostics gap and the method-dispatch table
+above). Stderr from the same run (also real, unedited):
+
+#+begin_example
+bacon-language-server: starting
+
+(bacon-language-server:165118): Json-CRITICAL *: 10:05:05.174: json_node_unref: assertion 'JSON_NODE_IS_VALID (node)' failed
+bacon-language-server: exiting
+#+end_example
+
+The =Json-CRITICAL= comes from process teardown (stdin closed →
+=exit=-like shutdown path), not from handling the =initialize= request
+itself — the response above was received correctly and completely before
+this warning appears. It's a minor cleanup-path bug (double-unref or
+unref of an already-freed/invalid =JsonNode= somewhere in shutdown), not
+something that affects a real editor session where the client sends a
+proper =shutdown=/=exit= sequence instead of just closing the pipe.
+
+* Editor configuration
+
+These are configuration examples, not independently verified by actually
+opening an editor and confirming completions/hover appear end-to-end —
+that would require a running Emacs/Neovim/VS Code session with this
+binary on =$PATH=, which wasn't available in this pass. They are correct
+LSP client configuration for a custom server bound to the =.strip=
+extension, based on the confirmed stdio transport and no special
+handshake requirements beyond standard =initialize=.
+
+** Emacs — eglot
+
+#+begin_src emacs-lisp
+(add-to-list 'auto-mode-alist '("\\.strip\\'" . sh-mode))
+
+(with-eval-after-load 'eglot
+  (add-to-list 'eglot-server-programs
+               '(sh-mode . ("/path/to/build/release/bacon-language-server"))))
+
+;; enable per-buffer, or hook it:
+(add-hook 'sh-mode-hook
+          (lambda ()
+            (when (string-suffix-p ".strip" (or (buffer-file-name) ""))
+              (eglot-ensure))))
+#+end_src
+
+** Emacs — lsp-mode
+
+#+begin_src emacs-lisp
+(add-to-list 'auto-mode-alist '("\\.strip\\'" . sh-mode))
+
+(with-eval-after-load 'lsp-mode
+  (lsp-register-client
+   (make-lsp-client
+    :new-connection (lsp-stdio-connection "/path/to/build/release/bacon-language-server")
+    :major-modes '(sh-mode)
+    :server-id 'bacon-lsp
+    :priority 1
+    :activation-fn (lambda (filename &optional _)
+                     (string-suffix-p ".strip" filename)))))
+
+(add-hook 'sh-mode-hook #'lsp)
+#+end_src
+
+** Neovim — vim.lsp.config (0.11+)
+
+#+begin_src lua
+vim.filetype.add({ extension = { strip = "sh" } })
+
+vim.lsp.config['bacon_lsp'] = {
+  cmd = { '/path/to/build/release/bacon-language-server' },
+  filetypes = { 'sh' },
+  root_markers = { '.git' },
+}
+vim.lsp.enable('bacon_lsp')
+#+end_src
+
+** Neovim — nvim-lspconfig (older API)
+
+#+begin_src lua
+vim.filetype.add({ extension = { strip = "sh" } })
+
+local lspconfig = require('lspconfig')
+local configs = require('lspconfig.configs')
+
+if not configs.bacon_lsp then
+  configs.bacon_lsp = {
+    default_config = {
+      cmd = { '/path/to/build/release/bacon-language-server' },
+      filetypes = { 'sh' },
+      root_dir = lspconfig.util.root_pattern('.git'),
+    },
+  }
+end
+lspconfig.bacon_lsp.setup({})
+#+end_src
+
+** VS Code
+
+VS Code needs a small extension shim to register a custom language client
+(there is no generic "point stdio LSP at a file extension" setting in
+stock VS Code the way Emacs/Neovim have). Minimal =client/src/extension.ts=
+for a bundled extension:
+
+#+begin_src typescript
+import * as path from 'path';
+import { ExtensionContext } from 'vscode';
+import {
+  LanguageClient,
+  LanguageClientOptions,
+  ServerOptions,
+  TransportKind,
+} from 'vscode-languageclient/node';
+
+let client: LanguageClient;
+
+export function activate(context: ExtensionContext) {
+  const serverPath = '/path/to/build/release/bacon-language-server';
+
+  const serverOptions: ServerOptions = {
+    run:   { command: serverPath, transport: TransportKind.stdio },
+    debug: { command: serverPath, transport: TransportKind.stdio },
+  };
+
+  const clientOptions: LanguageClientOptions = {
+    documentSelector: [{ scheme: 'file', pattern: '*/*.strip' }],
+  };
+
+  client = new LanguageClient(
+    'baconLsp',
+    'bacon Language Server',
+    serverOptions,
+    clientOptions
+  );
+  client.start();
+}
+
+export function deactivate(): Thenable<void> | undefined {
+  return client ? client.stop() : undefined;
+}
+#+end_src
+
+with a matching =package.json= contributing a =.strip= language and
+activation event (=onLanguage:bacon= or =workspaceContains:**/*.strip=).
+
+* Troubleshooting and current limitations
+
+- *No diagnostics ever appear*, regardless of how broken the file is —
+  this is not a configuration problem, it is the gap described above
+  (=doc->diagnostics= is never populated). Don't spend time debugging
+  your editor's diagnostic display; there is nothing being sent.
+- *C-region completions look thinner than expected*: the completion
+  handler currently drops the backend (clangd) result whenever bacon's
+  own analysis also has something to say — see [[*Backend request routing][Backend request routing]].
+  This is a known asymmetry versus =hover=, which does prefer the
+  backend result.
+- *If clangd or bash-language-server produce no effect at all*, check
+  they're actually on =$PATH= for the process that launches the
+  language server (editors sometimes use a login-shell-free =$PATH= that
+  differs from an interactive terminal's) — the server degrades silently
+  (only a =g_debug= line, which most editors won't surface) rather than
+  erroring, so a missing backend looks identical to "backend present but
+  found nothing to say" from the client's point of view.
+- *=textDocument/didChange= is always full-document sync*
+  (=textDocumentSync = 1=), not incremental — every keystroke round-trip
+  resends and re-analyzes the whole buffer. Fine for typical script
+  sizes; would not scale to a very large =.strip= file.
+- *No workspace-wide features*: no =workspace/symbol=, no
+  multi-file =references=, no rename. Each document's regions are
+  analyzed independently; there is no cross-file index.
+- *A =Json-CRITICAL= appears on shutdown* when stdin simply closes
+  (rather than a client sending a proper =shutdown=/=exit= sequence) —
+  cosmetic, appears after any real response has already been sent, not
+  something to chase if you see it once at the end of a session.
+- *=$/cancelRequest= is a no-op*: requests are handled synchronously to
+  completion, so there's nothing to actually cancel; a client that
+  fires-and-forgets cancellations will get no error, but nothing is
+  interrupted either.

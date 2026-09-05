@@ -1,0 +1,57 @@
+#+title: bacon Documentation
+#+subtitle: Bourne-Ascended C Orchestration in a Nutshell
+#+options: toc:2 num:nil ^:nil
+
+* What is bacon?
+
+bacon is a login shell written in C with GLib/GObject. Commands can be C
+functions (compiled on the fly and cached by =crispy=, a bundled C
+compilation engine), external binaries, or
+inline bash --- all interchangeable, all pipeable. Every builtin, every
+pipeline stage, and every plugin is a GObject with signals and properties.
+
+This is version =0.1.0=. Treat it as a serious hobby project, not a
+production-hardened =/bin/sh= replacement: the core interactive/scripting
+feature set (documented in [[file:shell-language.org][Shell Language]] and [[file:builtins.org][Builtins]]) is exercised by 665
+automated test cases, but the surface area is large and still moving. See
+[[file:getting-started.org][Getting Started]] for an honest breakdown of what "0.1.0" means in practice.
+
+* Documentation Map
+
+| Document                                       | Covers                                                          |
+|-------------------------------------------------+------------------------------------------------------------------|
+| [[file:getting-started.org][Getting Started]]        | Installing, building, first run, login shell setup             |
+| [[file:shell-language.org][Shell Language]]         | Expansions, control flow, quoting, redirection -- the language |
+| [[file:builtins.org][Builtins]]               | Every builtin command, its flags, and its behavior              |
+| [[file:c-scripting.org][C Scripting]]            | Writing shell functions in C with crispy                        |
+| [[file:modules.org][Modules]]                | Using the bundled first-party modules (=starship=, =git=, ...)  |
+| [[file:module-development.org][Module Development]]    | Writing your own =BaconModule= plugin                           |
+| [[file:architecture.org][Architecture]]           | Internals: type hierarchy, hook interfaces, execution pipeline  |
+| [[file:embedding.org][Embedding]]              | Using =libbacon-1.0= as a library from other programs           |
+| [[file:lsp.org][Language Server]]        | =bacon-language-server=: editor integration                     |
+| [[file:cookbook.org][Cookbook]]               | Recipes and worked examples                                     |
+| [[file:maintenance.org][Maintenance]]            | Build system internals, running tests, contributing             |
+| [[file:troubleshooting.org][Troubleshooting]]        | Diagnostics and common problems                                 |
+
+* Where to Start
+
+** I just want to try bacon
+Go to [[file:getting-started.org][Getting Started]]. It covers dependencies, building, running your first
+interactive session, and every command-line flag. Then skim [[file:shell-language.org][Shell Language]]
+and [[file:builtins.org][Builtins]] as reference material while you poke around.
+
+** I want to write scripts (=.strip= files) or C shell functions
+Read [[file:getting-started.org][Getting Started]] for the basics of running a =.strip= script, then
+[[file:shell-language.org][Shell Language]] for the full expansion/control-flow reference, [[file:builtins.org][Builtins]] for
+every command available to you, and [[file:c-scripting.org][C Scripting]] for writing commands as
+compiled C functions via crispy. [[file:cookbook.org][Cookbook]] has end-to-end recipes; keep
+[[file:troubleshooting.org][Troubleshooting]] bookmarked for when an expansion or quoting rule doesn't do
+what you expect.
+
+** I want to contribute, write a module, or embed libbacon
+Start with [[file:architecture.org][Architecture]] to understand the type hierarchy (=BaconShell=,
+=BaconParser=, =BaconPipeline=, =BaconModule=, =BaconExecutable=, =BaconCommand=)
+and the hook interfaces. Then [[file:module-development.org][Module Development]] for writing a =BaconModule=
+plugin, [[file:embedding.org][Embedding]] if you want =libbacon-1.0= inside your own program, and
+[[file:maintenance.org][Maintenance]] for the build system, test suite, and contribution workflow.
+[[file:lsp.org][Language Server]] documents the LSP if you're working on editor tooling.

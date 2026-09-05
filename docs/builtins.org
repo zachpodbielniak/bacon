@@ -1,0 +1,1557 @@
+#+title: bacon Builtin Command Reference
+#+options: toc:3 num:nil ^:nil
+
+This document is the complete reference for bacon's built-in commands
+(builtins). It complements [[file:../README.org][README.org]] and
+[[file:../CLAUDE.md][CLAUDE.md]]; where those give a one-line summary,
+this gives synopsis, options, exit status, and verified examples for
+every builtin.
+
+* What a builtin is
+
+Every builtin is a GObject subclass of =BaconCommand=
+(=src/commands/bacon-*-command.c=), implementing four virtual methods:
+=get_name()=, =get_usage()=, =get_help()=, and =run()=. Builtins are
+registered by name into a hash table on the =BaconShell= instance by
+=bacon_shell_register_default_builtins()= in
+=src/core/bacon-builtins.c=; that function is also the source of truth
+checked against CLAUDE.md by =tests/test-docs-consistency.c=
+(=/docs/builtins-registered=). A handful of names share one
+=BaconCommand= instance: =source= and =.= are the same
+=BaconSourceCommand=; =true= and =:= are the same =BaconTrueCommand=;
+=declare= and =typeset= are the same =BaconDeclareCommand=; =mapfile=
+and =readarray= are the same =BaconMapfileCommand=; and =pushd=,
+=popd=, =dirs= share one =BaconPushdCommand= instance specifically so
+they share the same directory stack.
+
+** Lookup and precedence
+
+Each input line goes through =bacon_shell_execute_line()=
+(=src/core/bacon-shell.c:4951=) in this order, before a single word is
+tokenized as a command:
+
+1. History expansion (=!!=, =!$=, ...)
+2. *Alias* expansion (=expand_alias()=, line 704) --- a pure textual
+   substitution of the first word, done before anything else even
+   looks at builtins, functions, or =$PATH=. This means an alias
+   shadows a same-named shell function *and* a same-named builtin;
+   there is no way for a function or builtin definition alone to win
+   back control once an alias with that name exists.
+3. Variable-assignment detection (=NAME=value=, no lookup involved)
+4. Parse into pipelines, then for each pipeline stage's command word:
+   - *Shell functions* are checked first (line 5254,
+     =g_hash_table_lookup(priv->shell_funcs, cmd_name)=), but **only**
+     when the pipeline has a single stage (=stages->len == 1=) --- a
+     function name used inside a pipe (=myfunc | grep x=) is not
+     looked up as a function at all and falls through to builtin/PATH
+     resolution (almost always "command not found", since function
+     bodies aren't registered as executables).
+   - *Builtins*, then *=$PATH=* are checked by
+     =bacon_shell_lookup_command()= (line 649): builtins first (hash
+     lookup), then a function-directory scan that is a dead stub today
+     (the =TODO= at line 668 --- it detects a matching file and
+     =break=s without ever returning it, so external "function
+     directories" are currently inert), then a linear =$PATH= search
+     for an executable file.
+   - If nothing resolves, the *module error-hook chain* gets a last
+     chance (line 5369) to claim a "command not found" (exit 127) ---
+     this is how the bundled =typo_correction= and
+     =command_not_found= modules offer suggestions instead of a bare
+     127.
+5. After resolution, *module command interceptors* run (line 5413,
+   =bacon_module_manager_dispatch_command_interceptor()=) and can still
+   substitute their own behavior for the already-resolved command
+   before it actually executes.
+
+Net precedence, most to least authoritative:
+
+#+begin_example
+alias  >  shell function (single-stage pipelines only)  >  builtin  >  $PATH executable
+#+end_example
+
+with module command interceptors able to override the outcome of that
+chain afterward, and the module error-hook chain given a chance only
+when nothing resolved at all. Verified directly:
+
+#+begin_src sh
+$ printf 'alias pwd="echo aliased_pwd"\npwd\n' | bacon --norc
+aliased_pwd
+
+$ bacon --norc -c 'pwd(){ echo funcpwd; }; pwd'
+funcpwd                          # function beats the real pwd builtin
+
+$ cat t.strip
+alias pwd="echo aliaspwd"
+pwd(){ echo funcpwd; }
+pwd
+$ bacon --norc t.strip
+aliaspwd                         # alias beats both function and builtin
+#+end_src
+
+** Bypassing or querying dispatch
+
+Three builtins exist specifically to step around (or report on) the
+precedence chain above:
+
+- =builtin NAME [args...]= (=src/commands/bacon-builtin-command.c=)
+  looks =NAME= up directly in the registered-builtins table
+  (=bacon_shell_foreach_builtin()=) and calls its =run()= --- it
+  bypasses aliases *and* functions, but only ever reaches an actual
+  builtin; it cannot run an external command.
+- =command [-v|-V] NAME [args...]=
+  (=src/commands/bacon-command-command.c=) bypasses aliases and
+  functions the other way: it resolves =NAME= with
+  =g_find_program_in_path()= and forks/execs it directly. Unlike
+  bash's =command=, **it never consults the builtins table at all** ---
+  =command cd /tmp= or =command export FOO=bar= does not run the =cd=
+  or =export= builtin; it tries (and normally fails) to find an
+  external program named =cd= or =export= on =$PATH=. This is a real
+  behavioral divergence from POSIX/bash =command=, which still runs
+  builtins and only skips functions/aliases. =-v= prints the resolved
+  path (or nothing + exit 1 if unresolved); =-V= prints
+  =NAME is PATH= / =NAME: not found=.
+- =type NAME [NAME...]= (=src/commands/bacon-type-command.c=) reports
+  whether a name is an alias, a builtin, or found on =$PATH= --- see
+  the bug noted below: its builtin check does **not** use the real
+  builtins table.
+
+*Bug:* =type='s =is_builtin()= (line 26) checks a hand-maintained,
+stale array of only ten names --- =cd=, =export=, =alias=, =source=,
+=.=, =history=, =jobs=, =type=, =set=, =exit= --- instead of querying
+=bacon_shell_foreach_builtin()= like =builtin= does. Every other
+builtin (=echo=, =printf=, =declare=, =read=, =test=, ...) is
+misreported:
+
+#+begin_src sh
+$ bacon --norc -c 'type echo; type declare; type cd'
+echo is /usr/sbin/echo          # wrong: echo is a builtin, not this external
+type: declare: not found        # wrong: declare is a builtin
+cd is a shell builtin           # correct (cd is in the stale list)
+#+end_src
+
+* Quick reference
+
+| Builtin | Category | One-line description |
+|---------+----------+-----------------------|
+| =cd= | Navigation | Change working directory, CDPATH-aware |
+| =pwd= | Navigation | Print working directory |
+| =pushd= / =popd= / =dirs= | Navigation | Directory stack |
+| =export= | Variables | Mark a variable for export to child processes |
+| =declare= / =typeset= | Variables | Declare/inspect variables (arrays, ints, readonly, export, namerefs) |
+| =readonly= | Variables | Mark a variable read-only |
+| =local= | Variables | Declare a function-local variable |
+| =unset= | Variables | Remove a variable or function |
+| =let= | Variables | Evaluate arithmetic expressions |
+| =read= | Variables/I-O | Read a line into variables |
+| =mapfile= / =readarray= | Variables/I-O | Read lines into an array |
+| =if=/=for=/=while= etc. | Control | (language keywords, not builtins --- not covered here) |
+| =test= / =[= | Control | Evaluate a conditional expression |
+| =eval= | Control | Re-parse and execute constructed arguments |
+| =return= | Control | Return from a shell function |
+| =break= | Control | Break out of a loop |
+| =continue= | Control | Continue a loop |
+| =shift= | Control | Shift positional parameters |
+| =getopts= | Control | Parse options in a loop |
+| =trap= | Control | Register signal/pseudo-signal handlers |
+| =exit= | Control | Exit the shell |
+| =exec= | Control | Replace the shell process with a command |
+| =jobs= | Job control | List background/stopped jobs |
+| =bg= | Job control | Resume a stopped job in the background |
+| =fg= | Job control | Bring a job to the foreground |
+| =kill= | Job control | Send a signal to a job or PID |
+| =disown= | Job control | Remove a job from the job table without killing it |
+| =wait= | Job control | Wait for background jobs |
+| =echo= | I/O | Print arguments |
+| =printf= | I/O | Formatted output |
+| =umask= | I/O | Get/set the file-creation mask |
+| =alias= / =unalias= | Introspection | Define/remove command aliases |
+| =type= | Introspection | Identify what a name resolves to |
+| =hash= | Introspection | Remember/report resolved command paths |
+| =history= | Introspection | List/manipulate shell history |
+| =help= | Introspection | Print builtin usage/help |
+| =command= | Misc | Run a command bypassing aliases/functions (external only) |
+| =builtin= | Misc | Run a builtin bypassing aliases/functions |
+| =source= / =.= | Misc | Execute a script in the current shell |
+| =set= | Misc | Set/unset shell options and modes |
+| =bind= | Misc | Query/set readline key bindings |
+| =true= / =:= | Misc | No-op, exit 0 |
+| =false= | Misc | No-op, exit 1 |
+
+* Builtins
+
+** cd
+
+*Synopsis:* =cd [dir | -]= (=src/commands/bacon-cd-command.c:47=)
+
+*Description:* Change the shell's working directory. With no argument,
+changes to =$HOME= (error if unset). =cd -= changes to =$OLDPWD=
+(error if unset) and echoes the resolved target, like bash. Otherwise
+=chdir()=s directly to the argument; if that fails *and* the argument
+doesn't start with =/=, =.=, or =..=, =$CDPATH= (colon-separated) is
+searched for a directory containing it, trying each candidate with
+=chdir()= in order and printing the resolved absolute path on the
+first hit (=bacon-cd-command.c:104-142=). On success, both
+=$OLDPWD= and =$PWD= are updated in the shell environment and in the
+process environment.
+
+*Options:* none — takes only the positional =dir= or literal =-=.
+
+*Exit status:* 0 success; 1 on any failure (=$HOME=/=$OLDPWD= unset,
+or the target/CDPATH search not resolving).
+
+*Examples:*
+#+begin_src sh
+$ export CDPATH=/tmp/cdpt
+$ cd sub            # sub is under /tmp/cdpt, not under .
+/tmp/cdpt/sub        # bacon prints the resolved path, like bash
+$ cd /tmp; cd /var; cd -
+/tmp                 # `cd -` echoes the OLDPWD it's going to
+#+end_src
+
+*Notes:* CDPATH is skipped whenever the target already starts with
+=/=, =.=, or =..= — matches bash. Verified against
+=tests/test-cdpath.c= (=test_cd_cdpath_basic=,
+=_multiple_dirs=, =_not_found=, =_absolute_ignores_cdpath=,
+=_dot_prefix_ignores_cdpath=, =_updates_pwd_oldpwd=).
+
+** pwd
+
+*Synopsis:* =pwd [-LP]= (=src/commands/bacon-pwd-command.c:40=)
+
+*Description:* Print the working directory. =-L= (the default) prints
+=$PWD= from the shell environment, falling back to the physical
+directory if =$PWD= is unset; =-P= always prints the physical
+directory via =getcwd()=. Flags combine (=-LP=, =-PL=) and the last
+one parsed wins; =--= ends option parsing.
+
+*Options table:*
+| Flag | Effect |
+|------+--------|
+| =-L= | Print =$PWD= (logical), the default |
+| =-P= | Print the physical =getcwd()= path |
+
+*Exit status:* 0 normal; 1 on an unrecognized flag.
+
+*Examples:*
+#+begin_src sh
+$ cd /tmp && pwd && pwd -P && pwd -L
+/tmp
+/tmp
+/tmp
+#+end_src
+
+** pushd / popd / dirs
+
+*Synopsis:* =pushd [dir | +N]=, =popd=, =dirs=
+(=src/commands/bacon-pushd-command.c:46=)
+
+*Description:* All three names resolve to the *same*
+=BaconPushdCommand= instance (registered three times against one
+object in =bacon-builtins.c:145-150=, specifically so they share one
+directory stack), and the code dispatches on =argv[0]= to decide
+whether it's acting as pushd, popd, or dirs. Because they're one
+object, =get_name()= always reports =pushd= regardless of which alias
+was invoked — a documentation generator that trusts =get_name()=
+would mislabel =popd=/=dirs=.
+- =pushd= with no argument swaps the current directory with the top
+  of the stack.
+- =pushd +N= rotates the Nth stack entry (1-indexed; the stack's
+  head, not the current directory) to the front and =cd=s there;
+  =+0= just reprints the stack.
+- =pushd DIR= pushes the current directory onto the stack and =cd=s
+  to =DIR=.
+- =popd= pops the top of the stack and =cd=s there; errors if the
+  stack is empty.
+- =dirs= just prints the stack. bash's =-c=/=-l=/=-p=/=-v= filtering
+  flags are *not* implemented — =dirs= takes no arguments at all.
+- Every successful directory change prints the stack: current
+  directory first, then the remaining stack entries, space-separated.
+
+*Exit status:* 0 on success; 1 on a =chdir()= failure, an empty
+=popd=, or an out-of-range =pushd +N=.
+
+*Examples (verified live):*
+#+begin_src sh
+$ pushd /tmp; pushd /var; dirs; popd; popd
+/tmp /var/home/zach/source/projects/bacon
+/var /tmp /var/home/zach/source/projects/bacon
+/var /tmp /var/home/zach/source/projects/bacon
+/tmp /var/home/zach/source/projects/bacon
+/var/home/zach/source/projects/bacon
+#+end_src
+
+* Variables and I/O
+
+** export
+
+*Synopsis:* =export [NAME[=value] ...]= (=src/commands/bacon-export-command.c:46=)
+
+*Description:* With no arguments, lists every variable in the
+environment as =declare -x NAME=VALUE= (one line per var — this
+prints the *entire* environment, not just explicitly-exported names,
+since bacon's environment object doesn't currently distinguish
+"exported" from "not" at listing time). =NAME=value= sets and marks
+for export, in both the shell's =BaconEnvironment= and the real
+process environment (=g_setenv=). Bare =NAME= (no =`=`=) marks an
+existing variable for export without creating it if unset, and
+doesn't error either way. No flags (=-p=, =-n=, =-f=) are parsed at
+all.
+
+*Exit status:* always 0 — =run()= has no error return path.
+
+*Examples (verified live, script file):*
+#+begin_src sh
+$ cat script.strip
+export FOO=bar
+export
+$ bacon --norc script.strip | grep FOO
+declare -x FOO=bar
+#+end_src
+
+** declare / typeset
+
+*Synopsis:* =declare [-aAirx] [-p] [name[=value] ...]=
+(=src/commands/bacon-declare-command.c:93=)
+
+*Description:* =typeset= is registered as a second name pointing at
+the same =BaconDeclareCommand= instance
+(=src/core/bacon-builtins.c:210-212=); =get_name()= always reports
+=declare=.
+
+*Options table (from run(), not just the usage string):*
+| Flag | Effect | Enforced? |
+|------+--------|-----------|
+| =-p= | Print declarations instead of setting | — |
+| =-r= | Mark readonly (shared table with the =readonly= builtin) | yes |
+| =-x= | Mark for export | yes |
+| =-i= | "Integer" attribute | *stored but never consulted anywhere else* — no arithmetic coercion happens |
+| =-a= | Indexed array (mutually exclusive with =-A=) | yes |
+| =-A= | Associative array | yes |
+| =-n= | Nameref — undeclared in =get_usage()=/the file's own header comment, but fully implemented at lines 172-174 and 251-262 | yes |
+
+*Doc discrepancy:* the usage string and header comment list only
+=-a -A -i -r -x -p=; =-n= (nameref) works but is undocumented in the
+code's own strings (=bacon-declare-command.c:93= vs =:172-174,251-262=).
+
+*Array-literal gotcha:* =NAME=(v1 v2 ...)= array-literal parsing only
+fires when =declare= itself sees a value starting with =(=
+(=bacon-declare-command.c:281=) — but that value has already been
+through the shell's normal word-splitting by the time it reaches
+=argv=. A bare, unquoted array assignment as its own statement
+(=arr=(1 2 3)=) is caught earlier by the shell's dedicated
+assignment-detection path and works; the *same* literal given inline
+to =declare -a= (=declare -a arr=(1 2 3)=) does **not**, because the
+parenthesized list gets split into separate argv words before
+=declare= ever sees a single =arr=(1 2 3)= token. Verified live:
+
+#+begin_src sh
+$ cat a.strip
+arr=(1 2 3)
+echo "n=${#arr[@]}"
+$ bacon --norc a.strip
+n=3
+
+$ cat b.strip
+declare -a arr=(1 2 3)
+echo "n=${#arr[@]}"
+$ bacon --norc b.strip
+n=0                       # inline declare -a NAME=(...) silently fails
+#+end_src
+
+The working pattern is to declare the array separately, then assign:
+#+begin_src sh
+declare -a arr2
+arr2=(a b c)
+echo "n2=${#arr2[@]}"     # n2=3
+#+end_src
+
+*Nameref verified working, including write-through:*
+#+begin_src sh
+$ cat n.strip
+v=hello
+declare -n r=v
+echo "r=$r"
+r=world
+echo "v=$v"
+$ bacon --norc n.strip
+r=hello
+v=world
+#+end_src
+
+*Listing:* =declare -p NAME= prints =declare -- NAME="VALUE"= for a
+plain scalar (=declare -- n="5"= for an =-i= var — no special integer
+formatting) or =declare: NAME: not found= if it doesn't resolve
+(which is exactly the failure mode of the array-literal gotcha
+above — =declare -p arr= after the failed inline form above prints
+=declare: arr: not found=). No operands (or =-p= alone) lists every
+environment variable this way.
+
+*Exit status:* 0 normally; 1 if any operand was already readonly and
+a new value/attribute change was requested.
+
+** readonly
+
+*Synopsis:* =readonly [-p] [name[=value] ...]=
+(=src/commands/bacon-readonly-command.c:40=)
+
+*Description:* =-p= prints; with explicit names, format is
+=readonly NAME="VALUE"= (or bare =readonly NAME= with no value).
+Setting =readonly NAME=VALUE= stores the value (unless already
+readonly, in which case it errors and leaves the old value in place)
+then marks the name readonly in a hash table shared with =declare -r=
+and =local= (defined in =bacon-declare-command.c:29-56=).
+
+*Critical gotcha, verified live:* the readonly guard is only consulted
+by the =readonly=/=declare=/=local= builtins themselves — ordinary
+=NAME=value= assignment syntax never calls the readonly check at all,
+so it silently bypasses protection entirely:
+
+#+begin_src sh
+$ cat ro.strip
+readonly RO=1
+RO=2
+echo "RO=$RO"
+readonly RO=3
+echo "after=$?"
+$ bacon --norc ro.strip
+RO=2                                 # plain assignment succeeded, unguarded
+readonly: RO: readonly variable      # only the readonly builtin itself enforces it
+after=1
+#+end_src
+
+*Exit status:* 0 normally; 1 if any operand was already readonly and a
+new value was supplied.
+
+** local
+
+*Synopsis:* =local [name[=value] ...]=
+(=src/commands/bacon-local-command.c:43=)
+
+*Description:* The file's own header comment
+(=bacon-local-command.c:8-14=, and again at =:102-106=) states
+plainly that =local= currently writes into the *global* environment,
+not a per-call-frame scope — "proper function-local scoping will be
+added when the shell has call-frame management." It is not
+implemented as scoping today; it is effectively another way to set a
+global variable, plus a readonly check. =local -= is accepted as a
+no-op placeholder (also a =TODO=). Readonly names are skipped with a
+stderr message but, unlike =readonly=/=declare=, the overall exit
+status stays 0 even when a name was skipped
+(=bacon-local-command.c:96-100= vs =bacon-readonly-command.c:156-161=).
+
+*Exit status:* always 0.
+
+*Notes:* Document this as "sets a variable, currently always in
+global scope" rather than as real lexical scoping — a script that
+relies on =local= to shadow an outer variable and have it revert on
+function return will observe the outer value permanently changed
+instead.
+
+** unset
+
+*Synopsis:* =unset [-fv] name [name ...]=
+(=src/commands/bacon-unset-command.c:40=)
+
+*Description:* =-v= is the explicit (and default) variable-unset
+mode. =-f= is meant to unset a shell *function*, but is a documented
+no-op placeholder — the source comment
+(=bacon-unset-command.c:100-107=) says function removal will be wired
+up "once the function table API is available"; =unset -f myfunc=
+does not actually remove the function. =--= ends option parsing.
+
+*Exit status:* 0 on success (unsetting a nonexistent variable is not
+an error); 1 if no name operands were given; 2 on an unrecognized
+flag character.
+
+** read
+
+*Synopsis:* =read [-r] [-p prompt] [-n nchars] [-t timeout] [name ...]=
+(=src/commands/bacon-read-command.c:50=)
+
+*Options table (only flags actually parsed, lines 84-103):*
+| Flag | Effect |
+|------+--------|
+| =-r= | Raw mode: backslash is not an escape character and does not continue a line |
+| =-p prompt= | Write =prompt= to stderr (no trailing newline) before reading |
+| =-n nchars= | Read exactly N characters instead of a line |
+| =-t timeout= | Integer-second timeout via =poll()=; times out to exit status 1 |
+| =--= | End option parsing |
+
+bash's =-a -N -s -d -u -e= are *not* implemented — do not document
+them.
+
+*Description:* With no =name= operands, the line goes into =$REPLY=.
+With multiple names, the line is split on literal =' '= only
+(=g_strsplit(line, " ", ...)= — tabs are *not* IFS here), and the last
+name absorbs the remainder rejoined with spaces; extra names get
+=""=. Without =-r=, a trailing backslash before a newline is a line
+continuation; a backslash before any other character just consumes
+the backslash (there's no escape-table beyond that).
+
+*Exit status:* 1 on EOF with nothing read, or on a =-t= timeout; 0
+otherwise.
+
+*Known limitation, verified live:* =read= only reliably receives input
+from real file redirection (=<file=). Piped input and here-strings
+produced empty results in every test in this session:
+
+#+begin_src sh
+$ printf 'hello\n' | bacon --norc -c 'read x; echo "GOT[$x]"'
+GOT[]                     # expected GOT[hello]
+
+$ cat r.strip
+read x <<< "hello"
+echo "GOT[$x]"
+$ bacon --norc r.strip
+GOT[]                     # also empty
+#+end_src
+
+versus real file redirection, which works correctly:
+#+begin_src sh
+$ printf 'one two three four\n' > f.txt
+$ bacon --norc -c 'read a b c < f.txt; echo "a=[$a] b=[$b] c=[$c]"'
+a=[one] b=[two] c=[three four]
+#+end_src
+
+Do not document =read= as working through a pipe or =<<<=/=<<= in
+this build — only genuine =<file= redirection was confirmed.
+
+** printf
+
+*Synopsis:* =printf FORMAT [ARGUMENT ...]=
+(=src/commands/bacon-printf-command.c:43=)
+
+*Description:* Conversions are built into a real C =printf()= format
+string and executed with libc, so flags/width/precision pass through
+verbatim. Supported conversions (the file's own header comment at
+lines 13-14 matches the code): =%s %d %i %o %u %x %X %f %e %g %c %%=,
+plus format-string escapes =\\ \a \b \e \f \n \r \t \v \' \" \0nnn
+\xHH=. The format string is replayed while arguments remain, like
+bash. *=%b= and =%q= are not implemented* — an unrecognized
+conversion character is printed back literally, including its =%=
+and any flags/width already collected.
+
+*Verified live:*
+#+begin_src sh
+$ printf "%s %d %x %o %f %c\n" hello 42 255 8 3.14 A
+hello 42 ff 10 3.140000 A
+
+$ printf "%b\n" "a\tb\nc"
+%b                          # %b is NOT implemented -- no escape interpretation
+
+$ printf "%q\n" "hello world"
+%q                          # %q is NOT implemented -- no shell-quoting
+
+$ printf "[%5d][%-5d][%05d][%.2f][%10s]\n" 3 3 3 3.14159 hi
+[    3][3    ][00003][3.14][        hi]
+#+end_src
+
+*Exit status:* 0, except =argc < 2= (no format string), which
+returns 1.
+
+** echo
+
+*Synopsis:* =echo [-neE] [string ...]=
+(=src/commands/bacon-echo-command.c:53=)
+
+*Options table:*
+| Flag | Effect |
+|------+--------|
+| =-n= | Suppress the trailing newline |
+| =-e= | Interpret backslash escapes |
+| =-E= | Disable escape interpretation (default) |
+
+Combinable (=-ne=, =-en=); option scanning stops at the first token
+that isn't a valid flag (no =--= terminator) — an invalid-looking
+flag like =-xyz= is treated as ordinary data, not an error.
+
+*Escapes under -e:* =\\ \a \b \c= (suppresses the rest of the output)
+=\e \f \n \r \t \v \0nnn= (octal, up to 3 digits) =\xHH= (hex, up to
+2 digits); anything else is left as a literal backslash-sequence.
+
+*Exit status:* always 0.
+
+*Examples (verified live):*
+#+begin_src sh
+$ echo -e "a\tb\nc"
+a	b
+c
+$ echo -n "no newline"; echo "|after"
+no newline|after
+$ echo -e "x\0101y"
+xAy
+#+end_src
+
+** umask
+
+*Synopsis:* =umask [-S] [mode]= (=src/commands/bacon-umask-command.c:42=)
+
+*Description:* No operand prints the mask, octal (=%04o=) by default
+or symbolic with =-S= (=u=RWX,g=RWX,o=RWX=, letters shown for bits
+that are *not* masked, matching bash). With an operand, parses it as
+octal (=strtoul(...,8)=), masks to =& 0777=, and calls =umask()=.
+
+*Exit status:* 0 normally; 1 on invalid octal input.
+
+*Examples (verified live):*
+#+begin_src sh
+$ umask
+0022
+$ umask -S
+u=rwx,g=rx,o=rx
+$ umask 027; umask
+0027
+#+end_src
+
+** let
+
+*Synopsis:* =let expression [expression ...]=
+(=src/commands/bacon-let-command.c:52=)
+
+*Description:* A recursive-descent arithmetic parser (precedence
+lowest to highest: =\|\| -> && -> == != < > <= >= -> + - -> * / % ->
+exponent (right-assoc) -> unary ! - -> ( ) -> number=). *The only
+terminal is a numeric literal* — there is no identifier lookup anywhere in the
+grammar, so =let= cannot reference shell variables and has no
+assignment form. =let x=5= is not "assignment" here; a bareword like
+=x= simply isn't a number and is a syntax error.
+
+*Exit status (bash-compatible, but easy to misremember):* 0 if the
+*last* expression's numeric result is non-zero ("truthy"), 1 if it is
+zero — the opposite sense of a typical program's return code. Syntax
+errors (including division/modulo by zero) also return 1.
+
+*Verified live:*
+#+begin_src sh
+$ x=5
+$ let "x+1"
+bacon: Execution error: let: syntax error in expression: x+1
+$ echo $?
+1
+#+end_src
+
+This is a real functional gap versus bash's =let=, which does support
+variable references and assignment; the usage string gives no hint of
+the restriction.
+
+** eval
+
+*Synopsis:* =eval [arg ...]= (=src/commands/bacon-eval-command.c:39=)
+
+*Description:* Joins all arguments with a single space
+(=g_strjoinv=) and re-executes the result through
+=bacon_shell_execute_line()= — a genuine re-parse through the normal
+command path, so it sees the current aliases, functions and
+variables. No arguments is a no-op (returns 0).
+
+*Exit status:* whatever the re-executed line returns.
+
+*Example:*
+#+begin_src sh
+$ eval echo hello world
+hello world
+#+end_src
+
+** test / [
+
+*Synopsis:* =test EXPRESSION= or =[ EXPRESSION ]=
+(=src/commands/bacon-test-command.c:76=)
+
+*Description:* One =BaconTestCommand= instance is registered under
+both names (=bacon-builtins.c:113-119=).
+
+*Operators (all verified against the code and, for the common ones,
+live):*
+| Category | Operators |
+|----------+-----------|
+| File tests | =-e -f -d -r -w -x -s -L -h= (=-h= is an alias of =-L=) =-p -S -b -c= |
+| String | =-z -n=, bare =STRING= (true if non-empty), =`=`=/=`==`= (both accepted), =!==, =<=, =>= (raw =strcmp= ordering, not locale-aware) |
+| Integer | =-eq -ne -lt -gt -le -ge= (via base-10 =strtol=) |
+| Logical | =!= (negation, binds to a single primary), =-a=/=-o= (correct bash precedence: =-a= binds tighter), =( ... )= grouping |
+
+*Exit status:* 0 = true, 1 = false, 2 = usage/syntax error — in
+particular, the =[= form requires a literal trailing =]= and returns
+2 with =[: missing closing ]= if it's absent; an empty expression is
+false (1), not an error.
+
+*Examples (verified live):*
+#+begin_src sh
+$ [ -f README.org ] && echo FILE_OK
+FILE_OK
+$ [ 3 -lt 5 ] && echo LT_OK
+LT_OK
+$ [ "a" != "b" ] && echo NE_OK
+NE_OK
+$ [ 1 -eq 1 -a 2 -eq 2 ] && echo AND_OK
+AND_OK
+$ [ -z "" ] && echo Z_OK
+Z_OK
+#+end_src
+
+** mapfile / readarray
+
+*Synopsis:* =mapfile [-d delim] [-n count] [-O origin] [-s count] [-t]
+[-u fd] [array]= (=src/commands/bacon-mapfile-command.c:51-52=)
+
+*Description:* One instance registered under both names
+(=bacon-builtins.c:251-253=); =get_name()= always reports =mapfile=.
+Reads all bytes from the source fd, splits on the delimiter, and
+loads an indexed array (default name =MAPFILE=).
+
+*Options table:*
+| Flag | Effect | Default |
+|------+--------|---------|
+| =-t= | Strip the trailing delimiter from each stored line | off |
+| =-d delim= | Use the first byte of =delim= as line terminator | =\n= |
+| =-n count= | Cap the number of lines copied | unlimited |
+| =-O origin= | Starting array index (negative clamps to 0) | 0 |
+| =-s count= | Skip this many lines from the front (negative clamps to 0) | 0 |
+| =-u fd= | Read from this fd instead of stdin | stdin |
+| =--= | End option parsing | — |
+
+*Not implemented despite the source's own header comment listing them
+as a "deferred" subset:* =-C callback= and =-c quantum= are not
+recognized by the option loop at all. Passing =-C=/=-c= hits the
+loop's fallback and is silently treated as the *array name* argument
+instead of erroring — a real misparse risk, not just a missing
+feature.
+
+*Array semantics:* elements below =origin= in a pre-existing array
+are preserved; a gap between the old length and =origin= is padded
+with empty strings; everything at or after =origin= is overwritten.
+
+*Exit status:* 0 on success (including empty input); 1 if there's no
+shell environment or the fd read fails.
+
+*Verified live (file redirection):*
+#+begin_src sh
+$ printf 'a\nb\nc\n' > mf.txt
+$ bacon --norc -c 'mapfile -t arr < mf.txt; echo "n=${#arr[@]}"; echo "${arr[0]} ${arr[1]} ${arr[2]}"'
+n=3
+a b c
+#+end_src
+
+Also confirmed by =tests/test-mapfile.c=: =-t=, the =readarray= alias,
+heredoc-style no-trailing-newline input, empty input, =-n=, =-s=,
+=-O= append/pad behavior, default array name, and =-d= custom
+delimiter.
+
+* Control flow builtins
+
+** getopts
+
+*Synopsis:* =getopts optstring name [args]=
+(=src/commands/bacon-getopts-command.c:42=)
+
+*Description:* Uses/sets =$OPTIND= (1-based next-argument index),
+=$OPTARG=, reads (but never sets) =$OPTERR=, plus an internal
+bacon-specific =$OPTCHARIND= for bundled short options. A leading
+=:= in =optstring= enables "silent" error mode.
+
+*Documentation-critical gap, verified live:* the usage string implies
+=[args]= is optional and, if omitted, positional parameters
+(=$1 $2 ...=) are parsed — matching bash. The code does not do this:
+
+#+begin_src c
+/* bacon-getopts-command.c:128-142 */
+if (argc > 3) {
+    opt_argc = argc - 3;
+    opt_argv = argv + 3;
+} else {
+    /* ... we don't have direct access to those here, treat it as if
+     * no arguments remain (end of options). */
+    opt_argc = 0;
+    opt_argv = NULL;
+}
+#+end_src
+
+=getopts optstring name= with no explicit trailing args *always*
+immediately reports end-of-options (sets =name= to =?=, returns 1).
+Callers must always pass =args= explicitly.
+
+*Verified live (explicit args):*
+#+begin_src sh
+$ bacon --norc -c 'while getopts "ab:" opt -a -b val extra; do
+    echo "opt=$opt OPTARG=$OPTARG OPTIND=$OPTIND"
+  done'
+opt=a OPTARG= OPTIND=2
+opt=b OPTARG=val OPTIND=4
+#+end_src
+
+*Exit status:* 1 once options/args are exhausted (or on the
+=argc < 3= usage error / no shell context); 0 while there are more
+options to process — including on an invalid option or a missing
+argument, which are signaled through =name= being =?=/=:=, matching
+bash's actual contract.
+
+** trap
+
+*Synopsis:* =trap [-lp] [[action] signal ...]=
+(=src/commands/bacon-trap-command.c:45=)
+
+*Description:* Recognizes 29 real POSIX signal names (=HUP INT QUIT
+ILL TRAP ABRT BUS FPE KILL USR1 SEGV USR2 PIPE ALRM TERM CHLD CONT
+STOP TSTP TTIN TTOU URG XCPU XFSZ VTALRM PROF WINCH IO SYS=), plus a
+special-cased pseudo-signal =EXIT= mapped to signal number 0
+(=bacon-trap-command.c:114-118=). *=ERR=, =DEBUG=, and =RETURN= are
+not recognized at all* and are rejected as invalid signal
+specifications.
+
+*Forms:*
+| Form | Effect |
+|------+--------|
+| =trap= | Print every currently-set trap as =trap -- 'ACTION' SIGNUM= |
+| =trap -l= | List all 29 signal names |
+| =trap -p [sig ...]= | Print traps for all signals, or just the named ones |
+| =trap - SIG...= | Reset to =SIG_DFL=, clear the stored action |
+| =trap '' SIG...= | Ignore the signal (=SIG_IGN=) |
+| =trap 'cmd' SIG...= | Install =cmd= as the handler via =sigaction()= with =SA_RESTART= |
+
+Trap state (=trap_actions[]=/=trap_shell=) is *process-global static
+storage*, not per-shell-instance — relevant only if bacon is embedded
+multiple times in one process.
+
+*Bug, verified live: the =EXIT= pseudo-signal is inert.* It is
+accepted, stored, and shown by =trap=/=trap -p=, but signal number 0
+never gets a =sigaction()= call (guarded by =if (sig > 0)=), and no
+code anywhere in =src/core/bacon-shell.c= fires it on shell exit:
+
+#+begin_src sh
+$ cat t.strip
+trap 'echo bye' EXIT
+echo hello
+$ bacon --norc t.strip
+hello
+                          # "bye" is never printed
+#+end_src
+
+#+begin_src sh
+$ bacon --norc -c "trap 'echo x' ERR"
+trap: ERR: invalid signal specification
+$ bacon --norc -c "trap 'echo x' DEBUG"
+trap: DEBUG: invalid signal specification
+#+end_src
+
+*Exit status:* 0 in essentially every path — only the
+"action + signal required" usage error (=argc < 3=) returns 1; an
+individual bad signal name in a multi-signal call is reported to
+stderr and the loop continues, without changing the final return
+value.
+
+** return
+
+*Synopsis:* =return [n]= (=src/commands/bacon-return-command.c:59=)
+
+*Description:* Only meaningful inside a shell function body — it
+records a request (module-level static =return_requested=/
+=return_value=) that the function-execution loop polls after each
+statement. With no argument, the return code defaults to the
+shell's current =$?= (bash-compatible), not 0. An explicit =n= is
+masked with =& 0xFF=.
+
+*Exit status:* the resolved code (0-255); 2 if the argument isn't
+numeric.
+
+** break / continue
+
+*Synopsis:* =break [n]= / =continue [n]=
+(=src/commands/bacon-break-command.c:58=,
+=src/commands/bacon-continue-command.c:58=)
+
+*Description:* Structurally identical: each records a module-level
+static level counter (=break_level=/=continue_level=) that the
+enclosing loop's execution decrements as it unwinds. No argument
+defaults to level 1.
+
+*Exit status:* 0 on success; 1 if =n <= 0= (bash instead silently
+clamps =break 0=/=continue 0= rather than erroring — a documented
+divergence); 2 if the argument isn't numeric.
+
+** shift
+
+*Synopsis:* =shift [n]= (=src/commands/bacon-shift-command.c:41=)
+
+*Description:* Defaults to =n=1=. Reads the current positional-param
+count from env var =$#=, renumbers =$(n+1)..$#= down to =$1..=,
+unsets the leftover trailing indices, and rewrites =$#=. =n=0= is a
+no-op. =n= greater than the current count is an out-of-range error.
+
+*Exit status:* 0 success/no-op; 1 on any error (no shell/env, a
+non-numeric or negative =n=, or =n= out of range).
+
+*Notes:* Correctness of the core renumbering logic is exercised
+directly by =tests/test-new-builtins-2.c= (=test_shift_basic=,
+=_by_n=, =_zero=, =_too_many=, =_null_shell=), which set up =$1=,
+=$2=, ... and =$#= via the environment API directly. End-to-end
+scripting could not exercise this meaningfully in this build because
+top-level positional parameters (=$1=, =$#=) are not populated from
+CLI/script arguments in this build (=bacon script.strip a b c= leaves
+=$#= at 0) — a limitation upstream of =shift= itself, not a bug in
+=shift='s own logic.
+
+** exit
+
+*Synopsis:* =exit [n]= (=src/commands/bacon-exit-command.c:43=)
+
+*Description:* No argument exits 0. An explicit =n= is parsed with
+=strtol= and masked =& 0xFF= (so =exit 300= exits 44, like bash's
+8-bit truncation). The builtin never calls =exit()=/=_exit()= itself
+— it sets =BACON_EXIT_REQUESTED=1= in the process environment, which
+the shell's main loop polls to actually terminate the REPL.
+
+*Exit status:* =n & 0xFF= (0 default); a non-numeric argument sets a
+=GError= (coded as return 2 in =run()=, but see the clamp note below —
+the value actually observed at the shell prompt was 1).
+
+*Verified live:*
+#+begin_src sh
+$ bacon --norc -c 'exit 3'; echo $?
+3
+$ bacon --norc -c 'exit abc'; echo $?
+1
+#+end_src
+
+*Notes — the "GError clamps to $?=1" pattern:* several builtins in
+this reference (=exit=, =source=, =history=, =shift= via a different
+path) report a specific numeric code (often 2) from their own
+=g_set_error()=-based failure path in the C source, but the exit
+status actually observed at the bacon prompt for that same failure is
+1. This was confirmed directly for =exit abc= (coded 2, observed 1)
+and =source= with no arguments (coded 2, observed 1) — document the
+*observed* value as authoritative for scripting purposes, and treat
+the coded value as an internal implementation detail unless a test
+calls =bacon_command_run()= directly (as =tests/test-builtins.c:test_exit_bad_arg=
+does, where it does see the coded 2).
+
+** exec
+
+*Synopsis:* =exec [command [arguments ...]]=
+(=src/commands/bacon-exec-command.c:38=)
+
+*Description:* No arguments returns 0 immediately — redirection-only
+=exec= (bash's =exec 3<file=-style fd manipulation with no command)
+is a stub that does nothing rather than applying redirections to the
+shell itself. With arguments, calls =execvp()= directly, replacing
+the bacon process image on success. On failure, returns 127 if
+=errno == ENOENT=, else 126 — both real, bash-compatible codes. No
+flags (=-a=, =-c=, =-l=) are implemented.
+
+*Exit status:* never returns on success; 127 command-not-found; 126
+other exec failure.
+
+*Verified live:*
+#+begin_src sh
+$ bacon --norc -c 'exec echo hello from exec'
+hello from exec
+#+end_src
+
+*Gotcha:* =exec= with a *typo'd/nonexistent* command name does not
+fail cleanly — it can trigger the bundled =typo_correction= module's
+interactive "Did you mean...?" confirmation prompt, which blocks on
+stdin even in non-interactive =-c=/script invocations. Avoid feeding
+=exec= (or any command position) an unverified/user-controlled name
+in a non-interactive context.
+
+* Job control
+
+** jobs
+
+*Synopsis:* =jobs= (=src/commands/bacon-jobs-command.c:43=)
+
+*Description:* Takes no options — =argc=/=argv= are ignored entirely,
+so e.g. =jobs -l= behaves identically to plain =jobs=. Reaps finished
+children first (=bacon_job_manager_reap()=), then lists every tracked
+job as =[%u]  %s\t\t%s\n= (id, status, command), where status is one
+of =Running=, =Stopped=, =Done=. The command string stored per job is
+the *entire original line* the user typed before =&=, not just the
+backgrounded segment.
+
+*Exit status:* always 0, even with no shell/job-manager context.
+
+*Verified live:*
+#+begin_src sh
+$ bacon --norc -c 'sleep 2 & jobs; wait; echo done rc=$?'
+[1] 69080
+[1]  Running		sleep 2 & jobs; wait; echo done rc=0
+done rc=0
+#+end_src
+
+** bg / fg
+
+*Synopsis:* =bg [%jobid]= / =fg [%jobid]=
+(=src/commands/bacon-bg-command.c:36=,
+=src/commands/bacon-fg-command.c:36=)
+
+*Description:* Both take a single optional =%N= job-spec operand — a
+bare number without =%= is rejected as an invalid job spec (not
+treated as a raw PID). With no operand, =bg= picks the most recently
+started *stopped* job; =fg= considers both running and stopped jobs.
+On success, =bg= prints =[%u] %s &\n= and calls
+=bacon_job_manager_background()=; =fg= calls
+=bacon_job_manager_foreground()=. Both return 0 from the builtin
+itself regardless of what the foregrounded/backgrounded job later
+does.
+
+*Exit status:* 0 on success; 1 on "no stopped jobs" / "no current
+job", an invalid (non-=%=) spec, an unknown job, or no shell context.
+
+*Verified live (no jobs to act on):*
+#+begin_src sh
+$ bacon --norc -c 'bg'; echo $?
+bg: no stopped jobs
+1
+$ bacon --norc -c 'fg'; echo $?
+fg: no current job
+1
+#+end_src
+
+** kill
+
+*Synopsis:* =kill [-SIGNAL] pid|%jobid ...= / =kill -l=
+(=src/commands/bacon-kill-command.c:102=)
+
+*Description:* Its own signal-name table
+(=bacon-kill-command.c:35-46=) recognizes only 9 names — =HUP INT
+QUIT KILL TERM STOP CONT USR1 USR2= — noticeably smaller than
+=trap='s 29-entry table, and with no =EXIT= pseudo-signal (=kill=
+only ever sends real signals). =-SIGNAME=, =-SIGSIGNAME=, and
+=-N= (numeric) are all accepted. Default signal (no =-SIGNAL=/=-N=)
+is =SIGTERM=. Targets are =%N= job specs (resolved to the job's PID)
+or plain numeric PIDs; each target gets its own =kill()= call, and a
+failure on one target sets the overall result to 1 but does *not*
+stop the remaining targets from being processed.
+
+*Exit status:* 0 if =-l= or every =kill()= call succeeds; 1 if any
+signal/target is invalid or any =kill()= fails.
+
+*Verified live:*
+#+begin_src sh
+$ bacon --norc -c 'kill -l'
+ 1) SIGHUP   2) SIGINT   3) SIGQUIT  9) SIGKILL 15) SIGTERM 19) SIGSTOP 18) SIGCONT 10) SIGUSR1 12) SIGUSR2
+$ bacon --norc -c 'kill 999999'; echo $?
+kill: (999999): No such process
+1
+$ bacon --norc -c 'sleep 3 & kill -INT %1; wait'; echo $?
+[1] 69123
+130                        # 128 + SIGINT(2) -- confirms delivery and wait's 128+signum reporting
+#+end_src
+
+** disown
+
+*Synopsis:* =disown [-h] [%jobid ...]=
+(=src/commands/bacon-disown-command.c:38=)
+
+*Description:* Removes a job from the job table without killing it —
+the process keeps running, now untracked. =-h= is meant to mark a job
+to not receive =SIGHUP= instead of removing it, but is a documented
+no-op placeholder (=bacon-disown-command.c:116-120=, =:150-153=:
+"TODO: bacon_job_manager needs a set_nohup API... For now we just
+succeed silently"). With no job-spec operand, acts on the most
+recent running-or-stopped job.
+
+*Exit status:* 0 on success; 1 if there's no current job, an invalid
+(non-=%=) spec, an unknown job, or no shell context.
+
+** wait
+
+*Synopsis:* =wait [pid|%jobid ...]= (=src/commands/bacon-wait-command.c:46=)
+
+*Description:* With no arguments, waits on and reaps every job in the
+job table (or falls back to =waitpid(-1, ...)= in a loop with no job
+manager), returning the *last* waited job's status. With arguments,
+each token is either a =%N= job spec (resolved via the job manager)
+or a nonzero-integer PID (=g_ascii_strtoll= with full consumption —
+=wait 0= is explicitly rejected as "not a pid"). Multiple targets are
+processed even after one fails (non-fail-fast), and the final status
+is whichever target was waited on last.
+
+*Exit status semantics (matches CLAUDE.md exactly, re-verified):*
+- Normal exit: =WEXITSTATUS()=.
+- Signal termination: =128 + signum=.
+- Unknown =%N= job or a non-child PID: 127.
+- Malformed pid token, or =%N= given with no job control available: 1.
+- Nothing to wait on: 0.
+
+*Verified live:*
+#+begin_src sh
+$ bacon --norc -c 'wait'; echo $?
+0
+$ bacon --norc -c 'wait %9'; echo $?
+wait: %9: no such job
+127
+$ bacon --norc -c 'wait 1'; echo $?
+wait: pid 1 is not a child
+127
+$ bacon --norc -c 'wait abc'; echo $?
+wait: abc: not a pid
+1
+#+end_src
+
+Finished jobs (from =%N= specs) are removed from the job table as
+they're reaped, matching CLAUDE.md's documented behavior.
+
+* Introspection and misc
+
+** alias / unalias
+
+*Synopsis:* =alias [name[=value] ...]= / =unalias [-a] name [name ...]=
+(=src/commands/bacon-alias-command.c:47=,
+=src/commands/bacon-unalias-command.c:39=)
+
+*Description:* =alias= with no args lists every alias as
+=alias name='value'=. =name=value= sets one; bare =name= prints its
+definition or errors with =alias: NAME: not found= (and, notably,
+*returns immediately* on the first miss in a multi-name call — later
+names in the same invocation are never attempted). =unalias -a= (only
+recognized as the *sole* first argument) clears every alias.
+=unalias= without =-a= keeps processing every name in its list even
+after a miss, printing =unalias: NAME: not found= per miss and
+returning 1 overall, but removing every name that *was* found.
+
+*Exit status:* 0 success; 1 if a queried/removed alias wasn't found,
+or if no shell context is available.
+
+*Verified live:*
+#+begin_src sh
+$ cat a.strip
+alias ll="ls -la"
+alias ll
+$ bacon --norc a.strip
+alias ll='ls -la'
+#+end_src
+
+** type
+
+*Synopsis:* =type name [name ...]=
+(=src/commands/bacon-type-command.c:49=)
+
+*Description:* Checks, in order: alias, then "builtin" (see the bug
+below), then =$PATH= via =g_find_program_in_path()=.
+
+*Bug, verified live:* =is_builtin()= (=bacon-type-command.c:26-29,
+59-69=) checks a hand-maintained, stale array of only ten names —
+=cd=, =export=, =alias=, =source=, =.=, =history=, =jobs=, =type=,
+=set=, =exit= — instead of querying the real builtins table the way
+the =builtin= command does. Every other registered builtin is
+misreported, usually falling through to a =$PATH= lookup:
+
+#+begin_src sh
+$ bacon --norc -c 'type echo; type declare; type cd'
+echo is /usr/sbin/echo          # wrong: echo IS a builtin
+type: declare: not found        # wrong: declare IS a builtin
+cd is a shell builtin           # correct -- cd happens to be in the stale list
+#+end_src
+
+Only =cd=, =export=, =alias=, =source=, =.=, =history=, =jobs=,
+=type=, =set=, and =exit= are ever reported correctly as "a shell
+builtin" by this command; every other builtin listed in this
+document will be reported as an alias, an external =$PATH= entry, or
+"not found" instead.
+
+*Exit status:* 0 if every name resolved; 1 if any didn't.
+
+** command
+
+*Synopsis:* =command [-v|-V] command [arguments ...]=
+(=src/commands/bacon-command-command.c:42=)
+
+*Description:* =-v= prints the resolved =$PATH= entry (nothing +
+exit 1 if unresolved); =-V= prints =NAME is PATH= or
+=NAME: not found=. Without =-v=/=-V=, resolves the command with
+=g_find_program_in_path()= and forks/execs it directly.
+
+*Divergence from bash, verified live:* bacon's =command= *never
+consults the builtins table at all* — unlike POSIX/bash =command=,
+which bypasses only aliases and functions and still runs a real
+builtin when there's no external program of that name. See "Bypassing
+or querying dispatch" above and the Differences section below.
+
+*Exit status:* the invoked command's own exit status (128+signum on
+signal termination); 127 if nothing on =$PATH= matched; 1 for
+=-v=/=-V= misses (verbose mode instead prints per-target and returns
+1 only if *any* target missed).
+
+** builtin
+
+*Synopsis:* =builtin name [args ...]=
+(=src/commands/bacon-builtin-command.c:38=)
+
+*Description:* Looks =name= up directly against the real builtins
+table (=bacon_shell_foreach_builtin()=) and invokes its =run()= —
+correctly bypassing both aliases and functions, unlike =type=.
+
+*Exit status:* whatever the invoked builtin returns; 1 if =name=
+isn't a registered builtin, or no shell context is available.
+
+** hash
+
+*Synopsis:* =hash [-r] [name ...]=
+(=src/commands/bacon-hash-command.c:38=)
+
+*Description:* Maintains its own name→resolved-path cache for the
+life of the command object. =-r= clears it. With names given, resolves
+each via =g_find_program_in_path()= and caches it (stopping at the
+first unresolved name). With no names, lists the cache as
+=name=path=; an empty cache with no operands just prints nothing and
+returns 0 (bash instead prints "hash table empty").
+
+*Exit status:* 0 success/list/clear; 1 on a bad flag or an unresolved
+name.
+
+*Verified live:*
+#+begin_src sh
+$ bacon --norc -c 'hash ls; hash'
+ls=/usr/sbin/ls
+#+end_src
+
+** help
+
+*Synopsis:* =help [command]= (=src/commands/bacon-help-command.c:37=)
+
+*Description:* No argument lists every registered builtin as
+=  NAME             help-text= (name padded to 16 columns), in the
+registered builtins hash table's internal iteration order (not
+alphabetical). With an argument, does an *exact* linear-scan match
+(no globbing/prefix matching, despite the error message's "topics
+match" phrasing) and prints =Usage: ...= then the help text.
+
+*Exit status:* 0 listing or found; 1 no shell context or no match.
+
+*Verified live:*
+#+begin_src sh
+$ bacon --norc -c 'help pwd'
+Usage: pwd [-LP]
+  Print the current working directory.
+#+end_src
+
+** history
+
+*Synopsis:* =history [-c | -w | -r]=
+(=src/commands/bacon-history-command.c:49=)
+
+*Description:* Maintains its own private in-memory entry array,
+distinct from the shell's real interactive history mechanism, plus an
+optional history-file path that is never actually set by anything in
+this codebase — so =-w=/=-r= always target =$HOME/.bacon_history=.
+=-c= clears the in-memory array; =-w= writes it (newline-joined) to
+the history file; =-r= reads and appends non-empty lines from the
+file. Any other first argument is an invalid-option error. Exactly
+one of =-c=/=-w=/-r= is recognized per call — no combining, and no
+"show last N entries" numeric argument like bash's =history N=.
+
+*Bug, verified live: this builtin's in-memory list is never populated
+by the real shell.* Running ordinary commands and then =history= in a
+script or =-c= invocation prints nothing — the command's own entry
+array is only ever exercised through direct unit-test construction
+(=bacon_command_run()= calls), not through actually running commands
+in the shell. The comment in the source ("In a full shell, it would
+delegate to =BaconHistory=... This implementation maintains its own
+in-memory history list") describes exactly this gap.
+
+*Exit status:* 0 normal/clear/read/write success; 1 on file I/O
+failure; observed 1 (coded 2, see the =exit= section's clamp note)
+for an unrecognized option.
+
+** source / .
+
+*Synopsis:* =source file [args]= (=src/commands/bacon-source-command.c:47=)
+
+*Description:* =.= is a second registration of the same
+=BaconSourceCommand= instance (=bacon-builtins.c:73-79=); its
+=get_name()= still reports =source=. Delegates to
+=bacon_shell_source_file()=, which executes the file's contents in
+the current shell environment (variables, functions, aliases all
+persist afterward). The usage string advertises =[args]=, but
+=run()= never reads =argv[2..]= at all — positional-parameter
+passing to a sourced file is not implemented; extra arguments are
+silently ignored.
+
+*Exit status:* 0 success; 1 file-open/exec failure or no filename
+given (observed; coded 2 internally for the no-filename/no-shell
+cases — see the clamp note under =exit=).
+
+*Verified live:*
+#+begin_src sh
+$ cat inc.strip
+echo sourced
+export SOURCED_VAR=hello
+$ cat main.strip
+source inc.strip
+echo "got: $SOURCED_VAR"
+$ bacon --norc main.strip
+sourced
+got: hello
+$ bacon --norc -c 'source /nonexistent_xyz'; echo $?
+source: /nonexistent_xyz: Failed to open file "...": No such file or directory
+1
+#+end_src
+
+** set
+
+*Synopsis:* =set [-abCefhHmnoPuvx | -o option | +abCefhHmnoPuvx]=
+(=src/commands/bacon-set-command.c:44=) — this usage string is more
+complete than CLAUDE.md's summary, which lists only =-e -x -u -v -n=.
+
+*Short flags actually implemented (=flag_from_short()=,
+=bacon-set-command.c:131-150=), 13 total:*
+| Flag | Sets |
+|------+------|
+| =-a= | =allexport= |
+| =-b= | =notify= |
+| =-C= | =noclobber= |
+| =-e= | =errexit= |
+| =-f= | =noglob= |
+| =-h= | =hashall= |
+| =-H= | =histexpand= |
+| =-m= | =monitor= |
+| =-n= | =noexec= |
+| =-P= | =physical= |
+| =-u= | =nounset= |
+| =-v= | =verbose= |
+| =-x= | =xtrace= |
+
+Any other short character is an error, exit 2.
+
+*Long =-o=/=+o= options (=flag_from_long_name()=,
+=bacon-set-command.c:90-128=) — a strictly larger set than the short
+flags, and larger than CLAUDE.md's documented list:* =allexport
+checkjobs dotglob errexit extglob failglob globstar hashall
+histexpand ignoreeof lastpipe monitor nocaseglob noclobber noexec
+noglob notify nounset nullglob physical pipefail verbose xtrace=.
+=-o BOGUS= errors, exit 2. =-o=/=+o= with no following name falls
+back to listing all options (exit 0).
+
+*vi/emacs* are special-cased inside the =-o=/=+o= branch (not the
+flags bitmask): =-o vi= binds vi mode, =+o vi= binds *emacs* mode
+(i.e. =+o vi= means "turn off vi", which in a two-mode toggle means
+"turn on emacs"); =-o emacs=/=+o emacs= are the mirror image. Both
+directly call =rl_variable_bind("editing-mode", ...)=, and the
+no-argument listing reads the live mode back via =rl_editing_mode=
+(1=emacs, 0=vi) — this part of CLAUDE.md's description is accurate.
+
+*No positional-parameter support at all, verified live and by
+reading the code:* bash's =set -- arg1 arg2 ...= (reassigning
+=$1 $2 ...=) has no implementation here whatsoever — there is no
+=--=-terminator handling anywhere in =run()=. =set --= is parsed as
+an ordinary short-option string: =arg[0]=='-'=, then the character
+after it (=-=) is checked against =flag_from_short()=, which has no
+case for it, so it fails exactly like any other bad flag:
+
+#+begin_src sh
+$ bacon --norc -c 'set -- a b c'; echo $?
+set: --: invalid option
+2
+#+end_src
+
+This affects every script that relies on the common
+=set -- "$@"=-style idiom to load positional parameters — it simply
+does not work in bacon.
+
+*=set -u=/=nounset= is tracked but never enforced, confirmed by
+code and live test.* The only place =BACON_FLAG_NOUNSET= is consulted
+anywhere in the codebase is =src/core/bacon-parser.c:2273=, inside the
+handler for the =$-= special-parameter expansion (building the string
+of active option letters) — nowhere in the actual variable-expansion
+path does it raise an "unbound variable" error:
+
+#+begin_src sh
+$ cat u.strip
+set -u
+echo "[$UNSET_VAR_XYZ]"
+$ bacon --norc u.strip
+[]                              # no error -- expands to empty exactly as without -u
+#+end_src
+
+*=set -e= (errexit) and =set -o pipefail= are both real and verified
+working end to end* (=bacon-shell.c:5494= checks =BACON_FLAG_ERREXIT=
+after each pipeline; =bacon-pipeline.c:827= checks
+=BACON_FLAG_PIPEFAIL= when computing a pipeline's exit status):
+
+#+begin_src sh
+$ cat e.strip
+set -e
+false
+echo "should not print"
+$ bacon --norc e.strip; echo $?
+1                                # errexit stopped the script after `false`
+
+$ cat pf.strip
+set -o pipefail
+false | true
+echo pf=$?
+$ bacon --norc pf.strip
+pf=1                             # pipefail correctly propagates the left-hand failure
+#+end_src
+
+*Combined-flag atomicity:* within one call like =set -exz=, hitting
+the invalid =z= returns 2 *before* =bacon_shell_set_flags()= is ever
+called at the end of =run()= — so none of =-e=/=-x= from that same
+invocation take effect either, even though they were already applied
+to the function's local copy of the flags. A combined short-flag
+string is all-or-nothing.
+
+*No args:* lists all ~24 boolean options plus =emacs=/=vi= as
+=name           on|off=, one per line.
+
+*Exit status:* 0 success/listing; 2 on any invalid short flag or
+=-o= name.
+
+** bind
+
+*Synopsis:* =bind [-m keymap] [-x '"keyseq":command'] [-lpP]
+['keyseq:function-name']= (=src/commands/bacon-bind-command.c:277=)
+
+*Description:* A thin wrapper over GNU readline's own binding API.
+No args, or =-p=, dumps all bindings via =rl_function_dumper(1)=.
+=-P= prints =\"keyseq\": function-name= per bound function (or
+=# name (not bound)=) via =rl_funmap_names()=. =-l= lists every
+readline function name. =-m keymap= switches the active keymap for
+the duration of the call (restored afterward); unknown keymap name is
+an error, exit 2. =-x '"keyseq":cmd'= binds a keyseq to a shell
+command via a shared dispatcher (process-global static table, not
+per-instance). A bare positional argument is passed straight to
+=rl_parse_and_bind()= as a =keyseq:function-name= binding string.
+
+*Critical bug, verified live and reproducible: bare =bind= and
+=bind -p= segfault when run non-interactively.*
+
+#+begin_src sh
+$ bacon --norc -c 'bind -p'
+Segmentation fault (core dumped)
+$ bacon --norc -c 'bind'
+Segmentation fault (core dumped)
+#+end_src
+
+Root cause is almost certainly =rl_function_dumper(1)= being called
+before readline has been initialized — readline setup normally only
+happens for the interactive REPL, not the =-c=/script execution
+paths. =-l=, =-P=, and =-m vi= were all tested and do *not* crash:
+
+#+begin_src sh
+$ bacon --norc -c 'bind -l' | head -2; echo $?
+abort
+accept-line
+0
+$ bacon --norc -c 'bind -P' | head -2; echo $?
+"\C-g": abort
+"\C-x\C-g": abort
+0
+$ bacon --norc -c 'bind -m vi'; echo $?
+0
+#+end_src
+
+**Do not run bare =bind= or =bind -p= from a script or =-c=
+invocation** until this is fixed — it crashes the whole process.
+
+*Exit status:* 0 on success; 2 on any parse/bind/unknown-flag/unknown-
+keymap error (note this builtin uses 2 for essentially all its error
+paths, not just "malformed argument" as elsewhere).
+
+** true / :
+
+*Synopsis:* =true= (=src/commands/bacon-true-command.c:33=)
+
+*Description:* =:= is a second, independent registration of the same
+=BaconTrueCommand= class (two separate instances, not a shared
+object — each registration in =bacon-builtins.c:160-166= calls
+=_new()= again). Both report =get_name()==="true"=. Ignores all
+arguments; always returns 0.
+
+*Exit status:* always 0.
+
+** false
+
+*Synopsis:* =false= (=src/commands/bacon-false-command.c:30=)
+
+*Description:* Ignores all arguments; always returns 1.
+
+*Exit status:* always 1.
+
+* Differences from bash builtins
+
+This list covers only concrete, source-verified or live-verified
+divergences — not every bash feature bacon happens not to implement.
+
+- *=type= misidentifies almost every builtin as external/not-found.*
+  Its =is_builtin()= check uses a stale, hand-maintained 10-name array
+  (=cd export alias source . history jobs type set exit=) instead of
+  the real builtins table
+  (=src/commands/bacon-type-command.c:26-29,59-69=). =builtin=, by
+  contrast, correctly queries the real table
+  (=src/commands/bacon-builtin-command.c:105=).
+- *=command= never runs a builtin, only external programs.* Unlike
+  POSIX/bash =command=, which skips only aliases and functions and
+  still executes a real builtin when there is no external program of
+  that name, bacon's =command= resolves purely via
+  =g_find_program_in_path()=
+  (=src/commands/bacon-command-command.c:124=) and forks/execs — so
+  =command cd /tmp= or =command export FOO=bar= never invokes the
+  builtin.
+- *=set -- args= (positional-parameter assignment) is not
+  implemented at all.* =set --= errors as an invalid option rather
+  than loading =$1 $2 ...= (=src/commands/bacon-set-command.c=, no
+  =--=-terminator handling anywhere in =run()=). This breaks the very
+  common =set -- "$@"= idiom.
+- *=set -u=/=nounset= has no enforcement.* The flag is tracked and
+  correctly reported via =$-=, but nothing in the variable-expansion
+  path raises an "unbound variable" error — unset variables always
+  expand to empty regardless (only consulted at
+  =src/core/bacon-parser.c:2273=, for =$-= only).
+- *=trap ... EXIT= is accepted but never fires.* Signal 0 (EXIT) is
+  stored and shown by =trap=/=trap -p= but never gets a =sigaction()=
+  call, and nothing in the shutdown path executes it
+  (=src/commands/bacon-trap-command.c:237=, guarded by =if (sig > 0)=).
+  =ERR=, =DEBUG=, and =RETURN= pseudo-signals are not recognized at
+  all (bash supports all four).
+- *=getopts= cannot read positional parameters implicitly.* Bash's
+  =getopts optstring name= (no explicit =args=) parses =$1 $2 ...=;
+  bacon's always reports end-of-options unless =args= are given
+  explicitly (=src/commands/bacon-getopts-command.c:128-142=).
+- *=let= has no variable/assignment support.* Only numeric literals
+  are valid terminals in its grammar; referencing a shell variable is
+  a syntax error (=src/commands/bacon-let-command.c=).
+- *=printf= has no =%b= or =%q=.* An unrecognized conversion
+  character is echoed back literally instead of erroring or
+  interpreting escapes/quoting.
+- *=read= does not reliably work through a pipe or a here-string/heredoc*
+  in this build — only genuine file redirection (=<file=) was
+  observed to deliver data to =read= (=src/commands/bacon-read-command.c=).
+  bash supports all of these equally.
+- *=read= supports only =-r -p -n -t --=* — no =-a -N -s -d -u -e=.
+- *Readonly enforcement is partial.* =readonly=/=declare -r=/=local=
+  all consult one shared table, but ordinary =NAME=value= assignment
+  syntax bypasses it completely — only assignment *through those three
+  builtins* is guarded.
+- *=local= does not scope to the function.* Per the source's own
+  comment, it currently writes into the global environment; real
+  call-frame-based scoping is a documented TODO
+  (=src/commands/bacon-local-command.c:8-14=).
+- *=declare -i= is stored but never enforced* — no arithmetic
+  coercion happens on assignment to an =-i= variable anywhere in the
+  codebase.
+- *=declare -a NAME=(...)= (array literal inline to declare) silently
+  fails* when the parenthesized list contains spaces, because normal
+  shell word-splitting has already broken it into multiple =argv=
+  words before =declare= sees it. A bare =NAME=(...)= assignment
+  statement (no =declare=) works correctly, as does =declare -a NAME=
+  followed by a separate =NAME=(...)= assignment.
+- *=unset -f= is a documented no-op* — it does not remove shell
+  functions (=src/commands/bacon-unset-command.c:100-107=).
+- *=disown -h= is a documented no-op* — it neither removes the job
+  nor protects it from SIGHUP (=src/commands/bacon-disown-command.c:116-120=).
+- *=bind= and =bind -p= with no interactive readline session
+  (i.e. any =-c=/script invocation) segfault* rather than printing
+  bindings or failing gracefully.
+- *=mapfile=/=readarray= silently misparses =-C=/=-c=* (documented in
+  its own source comment as "deferred", but not actually recognized
+  by the option loop at all) as the array-name operand instead of
+  erroring.
+- *=jobs=, =dirs=, and =true=/=false= take no options whatsoever* —
+  arguments are silently ignored rather than rejected (bash's =jobs=
+  supports =-l=/=-p=/=-r=/=-s=; =dirs= supports =-c -l -p -v=).
+- *Failures reported through a builtin's own =GError= often surface
+  as =$?=1= at the prompt even when the C code's =run()= literally
+  =return=s a different value* (commonly 2) — confirmed for =exit=
+  with a non-numeric argument and =source= with no filename. Treat
+  the *observed* shell-level exit status, not the coded =return=
+  value, as authoritative when documenting a builtin's exit codes.

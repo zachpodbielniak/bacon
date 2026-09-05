@@ -1,0 +1,564 @@
+#+title: bacon Troubleshooting Guide
+#+options: toc:3 num:nil ^:nil
+
+Diagnostics, symptom/cause/fix reference, and bug-report checklist for bacon.
+Companion to [[file:maintenance.org][maintenance.org]] (build/test/release process) and the root
+[[file:../CLAUDE.md][CLAUDE.md]] ("Known Issues / Gotchas").
+
+* Diagnostic toolbox
+
+| Tool                              | What it shows                                                              |
+|------------------------------------+-------------------------------------------------------------------------------|
+| =bacon --version=                 | Version string (=bacon 0.1.0=, from =BACON_VERSION_STRING=)               |
+| =bacon --license=                 | Full AGPL-3.0-or-later notice                                             |
+| =bacon --dump-tokens=LINE=        | Tokenizes =LINE= and prints each token with its type, without executing   |
+| =bacon --dump-ast=LINE=           | Parses =LINE= into pipelines/stages and prints the resulting AST, without executing |
+| =bacon --generate-c=NAME=         | Finds the C-function script named =NAME= and prints the intermediate generated C (crispy) instead of running it |
+| =bacon --gdb=SCRIPT=              | Compiles =SCRIPT= with debug symbols and launches it under =gdb=          |
+| =set -x= (or =bacon -x=)          | Prints each command (after expansion) to stderr before running it, prefixed =+= |
+| =set -v= (or =bacon -v=... careful, see below) | Prints each raw input line to stderr *before* any expansion             |
+| =set -n= (or =bacon --noexec=)    | Parses every command but executes none of them — useful for a pure syntax check |
+| =G_MESSAGES_DEBUG=Bacon=          | Unmasks =g_debug()=-level messages under bacon's =G_LOG_DOMAIN= (=\"Bacon\"=, baked in at compile time via =config.mk=) |
+| =G_DEBUG=fatal-warnings=          | Standard GLib knob: turns any =g_warning()=/=g_critical()= into an abort, useful under gdb to get a stack trace at the point a warning fires instead of just seeing the message |
+| =make DEBUG=1=, =DEBUG=1 ASAN=1=  | Symbol-ful and/or sanitizer-instrumented build — see [[file:maintenance.org::*Debug and sanitizer builds][maintenance.org]] |
+| =gdb ./build/release/bacon=       | Standard gdb attach/run; combine with =make DEBUG=1= for a build with =-g -O0= |
+| =strace -f -o trace.log bacon ...=| Full syscall trace — the =-f= is important since bacon forks for external commands and pipeline stages |
+| Module loading messages           | Passing a bad =-M PATH= produces a =Bacon-WARNING= from =bacon-module-manager= (e.g. =cannot open directory '...'=); check what actually loaded with =G_MESSAGES_DEBUG=Bacon= or by inspecting the module directories bacon searches (see [[*Module .so not loading]]) |
+
+Note on =-v=: bacon's short option =-v= is =--version= (see =bacon --help=),
+*not* verbose mode — verbose mode is only reachable via =set -v= at
+runtime or =set -o verbose=. Don't confuse the two; passing =bacon -v -c
+'...'= just prints the version and exits without running the command.
+
+** =--dump-tokens= / =--dump-ast= example
+
+#+begin_src sh
+$ bacon --norc --dump-tokens='FOO=bar echo hi; echo done'
+Tokenizing: "FOO=bar echo hi; echo done"
+  [0] type=0 "FOO=bar"
+  [1] type=0 "echo"
+  [2] type=0 "hi"
+  [3] type=4 ";"
+  [4] type=0 "echo"
+  [5] type=0 "done"
+  [6] type=18 ""
+
+$ bacon --norc --dump-ast='FOO=bar echo hi; echo done'
+AST for: "FOO=bar echo hi; echo done"
+  Pipeline[0] -> SEQ (;)
+    Stage[0]
+      argv: "FOO=bar" "echo" "hi"
+  Pipeline[1]
+    Stage[0]
+      argv: "echo" "done"
+#+end_src
+
+Both flags parse and print without executing, and are the first thing to
+reach for when a script's behavior doesn't match its apparent structure —
+they answer "did the parser see what I think it saw" independent of
+execution-time bugs (see [[*Prefix-assignment / for-loop `-c` execution bug]]
+for a case where the AST is correct but execution still misbehaves).
+
+* How to report a bug
+
+Include, in order of usefulness:
+
+1. *Version and build type*: =bacon --version= output, plus whether it's
+   a release or =DEBUG=1= build, and whether =ASAN=/=UBSAN= were enabled.
+2. *A minimal reproducer*, ideally as a single =bacon --norc -c '...'=
+   invocation or a small =.strip= script — strip out anything not
+   necessary to trigger the bug.
+3. *Whether it reproduces with =--norc=*. Modules and RC files can both
+   change behavior (see [[*Modules load even with =--norc=]]); =--norc=
+   at minimum stops your personal =~/.baconrc=/=~/.bacon_profile= from
+   being sourced, narrowing whether the bug is in bacon itself or in
+   local configuration. Note that =--norc= does *not* stop modules from
+   auto-loading — if you need a module-free repro, also point =-M= at an
+   empty directory and check whether the compiled-in dev/system module
+   directories exist (see [[*Modules load even with =--norc=]]).
+4. =--dump-ast= (and =--dump-tokens= if the AST itself looks wrong) output
+   for the reproducer, so a maintainer can see immediately whether the
+   parser or the executor is at fault.
+5. Whether the same input behaves differently under =set -x= — several
+   real bugs in this shell (see below) only manifest *without* =set -x=,
+   because tracing forces different code to run each statement, which
+   itself is a useful clue about where the bug lives.
+6. Full command output including stderr (=2>&1=), and the exit code
+   (=echo $?= immediately after).
+
+* Symptom → cause → fix
+
+| Symptom                                                              | Cause                                                       | Fix / workaround                                                    |
+|------------------------------------------------------------------------+----------------------------------------------------------------+--------------------------------------------------------------------------|
+| =PATH=/foo make= or =DEBUG=1 ./run.sh= silently does nothing, exit 0  | Prefix variable assignment (=VAR=val cmd=) as the *first* statement of a =-c= string swallows the rest of the input as the assignment's literal value | Put the assignment on its own line/statement *after* a no-op leading statement (e.g. =true; VAR=val cmd=), or use =export VAR=val= followed by a *separate* =bacon -c= invocation, or run it from a script file instead of =-c= (see below) |
+| A =for=/=while=/=case= block works alone but fails as ="command not found: for"= when another statement precedes it on the same =-c= line | Not the for-loop itself — a leading assignment or command-shaped first statement can suppress compound-command detection for everything after it on that line; see full writeup below | Put the loop as (or move it to) its own statement/line, or as the very first statement of the =-c= string |
+| Interactive =Y/n/a= prompt appears during a non-interactive =-c= or scripted run, for a mistyped command | The =typo_correction= module calls =readline()= unconditionally on any "command not found", with no interactive/tty check | Don't have =typo_correction.so= in the loaded module path for scripted/CI use (point =-M= elsewhere, or remove/rename the =.so= in the module directory being loaded) |
+| =make -j= fails with =file format not recognized= or undefined =bacon_c_detect_*=, but a plain re-run of =make -j= succeeds | =$(LSP_BIN)='s link rule in =rules.mk= lists only =$(OUTDIR)/$(LIB_STATIC)= as a prerequisite, but actually links against the *shared* library via =-l$(LIB_NAME)=; under =-j= the LSP link can start before =$(OUTDIR)/$(LIB_SHARED_FULL)= (built by the sibling =lib= target) has finished writing | Run =make= without =-j= for this project, or build =make lib= first and only then =make -j <other targets>=; the real fix is adding =$(OUTDIR)/$(LIB_SHARED_FULL)= as a prerequisite of =$(LSP_BIN)= in =rules.mk= (line 94) |
+| =${VAR: -N}=-style bash negative-substring syntax doesn't work        | bacon only implements =${VAR:-default}= (the *default-value* operator); a leading space before a negative number, bash's substring-from-the-end idiom, isn't a supported form | Use =${VAR: -N}='s effect explicitly, e.g. via =${VAR:offset:length}= with a computed non-negative offset, or a separate =${#VAR}=-based calculation |
+| =${VAR/a*/rep}= replaces more than expected                          | =${VAR/pat/rep}= uses glob (=fnmatch=)-style patterns, like bash; =*= is greedy | Escape glob metacharacters to match literally, or narrow the pattern (e.g. =${VAR/a[^b]*b/rep}=-style bracket restriction) |
+| =$10= inside a function/script doesn't expand to the tenth positional parameter | Bare =$10= parses as =$1= followed by the literal character =0=, matching bash | Use =${10}= (braced form) for the tenth-and-beyond positional parameters |
+| Ctrl+C in an interactive session discards the whole current line instead of just interrupting a running command | Intended behavior, not a bug — see CLAUDE.md's "Known Issues" | None needed; this matches the documented design |
+| A module's out-of-tree build fails with weird path/quoting errors when its Makefile references =$(CFLAGS)= | Module =Makefile=s must treat the inherited =CFLAGS= (built from absolute =$(CURDIR)=-based include paths) as an opaque, already-quoted blob; unquoting or re-splitting it in the module Makefile can break on unusual paths | Follow the existing module Makefiles' pattern exactly (see [[file:maintenance.org::*Module CFLAGS quoting][maintenance.org]]) — don't hand-edit the =CFLAGS= value inside a module Makefile |
+
+Each of the entries above that has more nuance gets its own subsection
+below.
+
+* Prefix-assignment / for-loop `-c` execution bug
+
+This is really one root cause manifesting as two apparently-different
+symptoms, both confirmed by direct reproduction in this session.
+
+** Root cause
+
+=bacon_shell_execute_line()= (=src/core/bacon-shell.c=) receives the
+*entire* =-c= argument (or line) as one string, and — after alias/history
+expansion but *before* splitting the text into =;=/newline-separated
+pipelines — calls =try_variable_assignment()= on the whole thing:
+
+#+begin_src c
+/* Check for simple variable assignment (FOO=bar) */
+if (try_variable_assignment(priv, var_expanded)) {
+    g_free(var_expanded);
+    return 0;
+}
+#+end_src
+
+=try_variable_assignment()= itself, when it recognizes a leading
+=NAME=value= shape, reads the value with =strip_shell_value(&p, end)=
+where =end = text + strlen(text)= — i.e. *to the literal end of the whole
+string*, with no awareness that a =;= or a newline further along is
+supposed to terminate the assignment and start a new statement. If the
+match succeeds, the function returns =TRUE= and =bacon_shell_execute_line=
+returns =0= immediately, having consumed and discarded everything after
+the ='='= as an unused string value — none of it is ever parsed into
+pipelines or executed.
+
+This only happens when the *entire* input passed to
+=bacon_shell_execute_line= starts with the assignment pattern (ignoring
+leading whitespace). When an assignment-shaped statement occurs *after*
+some other leading statement on the same line (e.g. =true; FOO=bar echo
+hi; echo done=), the =;=-splitting into separate pipelines has already
+happened by the time each stage is dispatched, so only that one segment is
+affected (and it behaves as a normal, correctly-scoped assignment or an
+unrecognized command, depending on what follows the =NAME=value=).
+
+** Confirmed reproduction
+
+#+begin_src sh
+$ bacon --norc -c 'FOO=bar echo hi; echo "[$FOO]"'
+$ echo $?
+0
+#+end_src
+
+No output at all — not =hi=, not =[bar]= or =[]=, not even an error.
+Exit code 0. Compare to bash, which runs =echo hi= with =FOO=bar= in its
+environment and leaves the outer shell's =$FOO= unset:
+
+#+begin_src sh
+$ bash -c 'FOO=bar echo hi; echo "[$FOO]"'
+hi
+[]
+#+end_src
+
+Further isolation, all reproduced directly:
+
+- =bacon --norc -c 'FOO=bar; echo done'= → no output (bare assignment,
+  no trailing command, still swallows the rest).
+- =bacon --norc -c 'X=hello; echo "${X:-N}"'= → no output (any leading
+  assignment triggers it, not just the =VAR=val cmd= prefix form).
+- =bacon --norc -c 'X=5\necho "[$X]"'= (newline instead of =;=) → *also*
+  no output — the bug is not specific to the =;= separator; it swallows
+  to end-of-string regardless of what separator character appears in the
+  middle.
+- =bacon --norc -c 'true; FOO=bar echo hi; echo done'= → prints =done=
+  correctly. Confirms the bug requires the assignment-shaped text to be
+  the *very first* thing in the string handed to
+  =bacon_shell_execute_line=.
+- A script *file* (not =-c=) is unaffected: =FOO=bar\necho "[$FOO]"= in a
+  =.strip= file correctly prints =[bar]=. Script-file execution reads and
+  dispatches each line separately before this function ever sees a
+  multi-statement string, so the bug's precondition (a single call
+  carrying multiple statements) doesn't arise.
+- =set -x= changes the observed behavior: =bacon --norc -c 'set -x;
+  FOO=bar echo hi; echo "[$FOO]"'= prints =+ FOO=bar echo hi=, =+ echo
+  []=, =[]= — because by the time =set -x= has already run as the first
+  statement, the remaining text is no longer the *first* thing in the
+  original input, so it goes through the same per-statement path as the
+  =true;=-prefixed case above and behaves "correctly" (if you call
+  clobbering =FOO=bar= as an unrecognized-command argv "correct" — it
+  isn't set as an environment variable there either, since that segment
+  no longer matches the leading-assignment special case; it becomes plain
+  argv =\"FOO=bar\" \"echo\" \"hi\"=, which fails to find a command named
+  literally =FOO=bar= and (silently, per the AST/exec split) does not
+  print anything for that stage — but critically, the *next* statement
+  does still execute).
+
+*Workarounds*: never make an assignment (bare or =VAR=val cmd=-prefixed)
+the first statement of a =-c= string that also needs to run later
+statements. Prefix with a harmless leading statement (=true; VAR=val
+cmd=), or use =export= as a genuinely separate =-c= invocation, or — most
+robust — put assignment-then-use logic in a script *file* and invoke that
+file instead of =-c=. This is also exactly why =PATH=/usr/foo make= and
+=DEBUG=1 ./run.sh=, used as the entire command line for something that
+invokes bacon as =$SHELL= or via =bacon -c=, are silent no-ops: the
+prefix-assignment form is precisely the shape that triggers the bug, and
+=make=/=./run.sh= (the "rest of the line") never runs.
+
+** The apparently-separate for-loop symptom, explained
+
+#+begin_src sh
+$ bacon -c 'echo hello; for i in 1 2 3; do echo $i; done'
+hello
+bacon: command not found: for
+...
+bacon: command not found: do
+...
+bacon: command not found: done
+...
+$ echo $?
+127
+#+end_src
+
+versus, alone on its own =-c= line:
+
+#+begin_src sh
+$ bacon -c 'for i in 1 2 3; do echo $i; done'
+1
+2
+3
+$ echo $?
+0
+#+end_src
+
+This looked at first like two candidate causes: compound-command detection
+breaking when preceded by another statement, or semicolon-splitting
+breaking compound-command recognition. *Neither is actually the deeper
+bug here* — confirmed by testing with module loading disabled
+(=-M /nonexistent=, which doesn't remove the compiled-in dev module
+directory but rules out a third-party module's involvement) and observing
+the same "command not found: for/do/done" sequence.
+
+The actual mechanism: =for=/=while=/=case=/etc. compound-command detection
+in bacon (per CLAUDE.md, "Compound command detection BEFORE variable
+expansion") works on statement boundaries the same way ordinary pipeline
+splitting does — it needs to see the =for ... done= text as a *self
+contained* unit at the point it's checked. When =echo hello;= precedes it
+on the same =-c= line, and *that* leading text doesn't happen to be
+assignment-shaped (so the swallow-the-whole-line bug above doesn't apply
+here), the multi-statement string is otherwise handled correctly by
+=;=-splitting for plain commands (=echo hi; echo bye= alone works fine,
+independently verified) — but the for-loop keyword sequence specifically
+is not being recognized as a compound command once it's not the leading
+text of the whole =-c= argument, and instead each of its keywords (=for=,
+=do=, =done=) is dispatched as an ordinary external command lookup, which
+fails as "command not found". This is a distinct defect from the
+assignment-swallow bug (different code path — compound-command detection,
+not =try_variable_assignment=), but shares the same shape: *something
+that should apply to a single statement is instead conditioned on being
+first in the whole input string*.
+
+The interactive =Y/n/a= "Did you mean" prompting seen alongside this (from
+=typo_correction=, see next section) is a *third*, independent problem
+layered on top: because =for=/=do=/=done= fail command lookup, and modules
+auto-load even under plain =-c= invocation, =typo_correction= gets a
+"command not found" callback for each keyword and tries to prompt
+interactively, hanging a non-interactive run on stdin until it hits EOF.
+
+*Workarounds*: put a compound command (=for=/=while=/=until=/=case=) as
+the *first* statement of a =-c= string, or as the first statement of a
+script file executed via =bacon script.strip= rather than combined with a
+preceding statement on one =-c= line. Splitting the preceding statement
+into its own =bacon -c= invocation, or moving both into a script file,
+avoids the bug entirely (script-file execution processes one line per
+=bacon_shell_execute_line= call, which sidesteps this whole class of "must
+be first in the whole string" bugs the same way it sidesteps the
+assignment-swallow bug above).
+
+* Modules load even with =--norc=
+
+=--norc= only suppresses sourcing =~/.baconrc=/=~/.bacon_profile=/
+=~/.profile=/=$BACON_ENV= (see =source_login_rc_files=/
+=source_interactive_rc_files=/=source_noninteractive_rc_files= in
+=src/main.c=). It does *not* disable module auto-loading — =create_shell()=
+in =src/main.c= unconditionally loads from:
+
+1. =BACON_DEV_MODULE_DIR= (compiled in as
+   =$(CURDIR)/$(OUTDIR)/modules= at build time — see =config.mk=), if that
+   directory exists,
+2. =BACON_MODULEDIR= (the installed system module path, e.g.
+   =$(LIBDIR)/bacon/modules=), if it exists and differs from the dev dir,
+3. whatever =-M PATH= supplies, if given,
+
+and then activates every module found. There is no flag or environment
+variable to disable module loading outright. This is why
+=typo_correction= (and any other loaded module implementing a
+command-interceptor or error-handler hook) affects even a bare =--norc -c
+'...'= run — see [[*Interactive prompt from `typo_correction` under
+`-c`][the next section]].
+
+*If you need a module-free repro or a module-free automation
+environment*: build without =BUILD_MODULES=1= disabled at the top-level
+(=make BUILD_MODULES=0=) so nothing gets built into the dev module
+directory to begin with, or point =-M= at an empty directory *and* make
+sure the compiled-in dev/system directories don't exist or don't contain
+the offending module for that invocation (e.g. temporarily move
+=typo_correction.so= out of the module directory).
+
+* Interactive prompt from =typo_correction= under =-c=
+
+=modules/typo_correction/bacon-typo-correction-module.c= calls =readline()=
+directly, unconditionally, whenever a command-not-found callback fires —
+there is no check against =bacon_shell_get_flags()= for
+=BACON_FLAG_INTERACTIVE=, and no =isatty(STDIN_FILENO)= guard, anywhere in
+the module:
+
+#+begin_src c
+g_printerr("bacon: command not found: %s\n", cmd);
+prompt = g_strdup_printf("Did you mean '%s'? [Y/n/a] ", suggestion);
+answer = readline(prompt);
+#+end_src
+
+Confirmed: =bacon -c 'echo hello; for i in 1 2 3; do echo $i; done'=
+(which, per [[*Prefix-assignment / for-loop `-c` execution bug][above]],
+ends up doing three failed command lookups for =for=/=do=/=done=)
+produces three separate =readline()= prompts even though the whole
+invocation is a non-interactive =-c= run with no controlling terminal
+expected to answer them. If stdin is =/dev/null= or closed,
+=readline()= returns =NULL= (EOF) and the module treats that as "do
+nothing," so the run does eventually finish — but a run with stdin
+attached to a real terminal or a pipe that doesn't immediately close will
+block waiting for a keypress that a script author never expected to need.
+
+*Workaround*: keep =typo_correction.so= out of the module search path for
+any non-interactive/scripted/CI use (see [[*Modules load even with
+=--norc=]] for how bacon decides what to load). There is currently no
+finer-grained "disable interactive prompting in this module" switch.
+
+* Build problems
+
+** Missing dependency: pkg-config error
+
+=make= (any target not in the dependency-check skip list — see
+[[file:maintenance.org::*Dependency checking gate][maintenance.org]]) fails hard via =$(error ...)= if a required package is
+missing, e.g.:
+
+#+begin_example
+config.mk:107: *** Missing dependency: json-glib-1.0.  Stop.
+#+end_example
+
+=make check-deps= gives a full OK/MISSING report for every package in
+=$(DEPS_REQUIRED)= (=glib-2.0 gobject-2.0 gio-2.0 gio-unix-2.0
+gmodule-2.0 json-glib-1.0 yaml-0.1= plus whichever of =readline=/
+=editline= was detected) without triggering the hard error, since
+=check-deps= is in the skip list. Fix with =make install-deps=
+(auto-detects Fedora/Ubuntu/Arch via =dnf=/=apt-get=/=pacman=) or install
+the missing package manually.
+
+** Submodules not cloned
+
+=deps/crispy/= or =deps/yaml-glib/= being empty directories (present but
+with no files) means the repo was cloned without =--recurse-submodules=.
+Compilation fails with missing-header errors referencing paths under
+=deps/crispy/src/= or =deps/yaml-glib/src/=. Fix:
+
+#+begin_src sh
+git submodule update --init --recursive
+#+end_src
+
+** Stale =src/bacon-version.h=
+
+Since commit =a92866d= this file is generated and gitignored (see
+[[file:maintenance.org::*The generated =src/bacon-version.h=][maintenance.org]]). Its regeneration rule depends on both
+=src/bacon-version.h.in= *and* =config.mk=, so a plain =make= after
+editing either regenerates it correctly. If it looks stale anyway (e.g.
+=BACON_VERSION_STRING= doesn't match what =config.mk= says), the most
+reliable fix is =make clean= (or delete the file directly) followed by a
+rebuild — Make's timestamp-based staleness check can be fooled by clock
+skew (e.g. a fresh git checkout where the =.in= file and =config.mk= get
+the same mtime, or a network filesystem with coarse timestamp
+resolution).
+
+** Module =.so= not loading
+
+Check, in order:
+
+1. Does the module directory actually contain the =.so=? (=ls
+   build/release/modules/=, or the installed =$(MODULEDIR)=.)
+2. Any =Bacon-WARNING= at startup about a directory that couldn't be
+   opened (=cannot open directory '...'=)? That's =-M= pointed somewhere
+   that doesn't exist, not the module itself.
+3. Was it actually built? =modules= is a separate top-level target from
+   =all='s default (though it *is* part of =all= unless
+   =BUILD_MODULES=0=) — a partial build (=make lib= or =make bacon= alone)
+   does not build modules.
+4. Does it have unresolved symbols? A module that references a
+   =pkg-config=-gated optional dependency (=gobject_inspector= needs
+   =girepository-2.0=, =http_client= needs =libsoup-3.0=/=json-glib-1.0=)
+   silently compiles with empty flags if that dependency is missing
+   locally, and either fails to build or fails to =dlopen= at runtime
+   with an unresolved-symbol error. Run =pkg-config --exists
+   girepository-2.0= / =libsoup-3.0= to check.
+5. =G_MESSAGES_DEBUG=Bacon= surfaces module-manager debug output that a
+   default run suppresses.
+
+* Runtime problems
+
+** Shell won't start as a login shell
+
+Confirm =bacon= is listed in =/etc/shells= (required by many login-shell
+consumers, e.g. =chsh=) and that the binary path used there matches an
+actually-installed =bacon= (=which bacon=, or the =$(BINDIR)= path from
+=make show-config=). See also
+[[*Recovering a broken login shell]] below if this is currently blocking
+you from logging in at all — read that section *before* experimenting
+further with =chsh= if you're on the affected account's only session.
+
+** RC file not sourced
+
+Which RC files get sourced depends on invocation mode (from
+=src/main.c=):
+
+| Mode                        | Files sourced (in order)                                            |
+|-------------------------------+--------------------------------------------------------------------------|
+| Login shell (=-l=/=--login=)  | =~/.bacon_profile= if it exists, else =~/.profile=; then always =~/.baconrc= |
+| Interactive, non-login        | =~/.baconrc=                                                        |
+| Non-interactive (e.g. =-c=, or a script file, without =-i=) | =$BACON_ENV= (a file path), only if that environment variable is set |
+| Any mode with =--norc=        | None of the above                                                    |
+
+A script run as =bacon myscript.strip= (no =-i=/=-l=) sources *nothing*
+by default unless =$BACON_ENV= is set — this is standard POSIX-shell
+practice (bash behaves the same way for non-interactive, non-login
+shells with =$BASH_ENV=) and is not a bug, but it surprises people
+expecting their =~/.baconrc= aliases/functions to be available inside a
+plain script.
+
+** Job control oddities in embedded/non-tty contexts
+
+Fixed in commit =2998dd0= (=fix(job-control): prevent SIGTTOU suspension
+in embedded shells=). Before that fix, any code path that unconditionally
+called =tcsetpgrp()= whenever =isatty(STDIN_FILENO)= was true — including
+inside a shell instance *embedded* in another application that happens to
+share a real terminal fd but hasn't set up job-control semantics (foreground
+process-group ownership, =SIGTTOU= ignored) — could get the *embedding*
+process itself suspended with =SIGTTOU= the moment bacon tried to hand off
+the terminal, since taking terminal control from a background-group
+caller is exactly what =SIGTTOU= exists to police.
+
+The fix adds =bacon_terminal_can_handoff()= (=src/core/
+bacon-terminal-private.h=), which requires *all* of:
+
+- the calling process is currently the foreground process group of the
+  controlling terminal (=tcgetpgrp(STDIN_FILENO) == getpgrp()=), and
+- =SIGTTOU= is explicitly ignored by the caller (checked via
+  =sigaction()=, not changed by bacon itself).
+
+Terminal handoff (and, for pipelines, whether stages even get their own
+process group via =setpgid=) only happens when this check passes *and*
+the shell was constructed with =BACON_FLAG_INTERACTIVE= or
+=BACON_FLAG_MONITOR= *and* the job isn't backgrounded. Practical
+implication for embedders (per the updated doc comment on
+=bacon_shell_new()= in =src/core/bacon-shell.h=): setting
+=BACON_FLAG_INTERACTIVE= alone does *not* by itself authorize taking a
+terminal from a host application — the host must also actually be the
+terminal's foreground process group and have =SIGTTOU= ignored, which is
+exactly what a normal interactive shell's own startup does for itself but
+an embedding application (e.g. CMacs) must do deliberately if it wants
+bacon-run jobs to get real terminal control. =tests/test-terminal-control.c=
+covers this with eight PTY-based regression tests (embedded commands,
+source files, pipelines, batch execution, interactive job control,
+background jobs, and =fg=).
+
+If you're seeing a shell (bacon or its embedding host) mysteriously stop
+with =SIGTTOU= (visible as a stopped-job state in =ps=/=jobs=, or the
+whole terminal appearing to hang), check whether the host process is
+actually foreground and has =SIGTTOU= ignored before assuming it's a
+bacon bug — the class of bug this commit fixes is specifically about
+callers that *don't* meet those preconditions.
+
+** readline / terminal weirdness
+
+Standard readline troubleshooting applies (bacon uses it directly for
+line editing): a corrupted terminal state after a crash can usually be
+fixed with =reset= or =stty sane= from a different terminal or after the
+process exits. =set -o vi=/=set -o emacs= toggle readline's editing mode
+at runtime (=rl_variable_bind("editing-mode", ...)=, read back via
+=rl_editing_mode=, per CLAUDE.md) — if key bindings feel wrong, confirm
+which mode is active rather than assuming a bug.
+
+* Recovering a broken login shell
+
+If you've =chsh='d to =bacon= and it now fails to start (crash, missing
+shared library, a broken RC file causing an early abort, etc.), you can
+be locked out of a normal login. This is a genuine "don't panic, but act
+carefully" situation:
+
+1. *Don't log out of any session where you're still logged in* until the
+   shell is fixed — that session is your recovery path.
+2. From a still-working session (even a bacon one that's merely
+   misbehaving, not crashing at startup), run =bacon --norc= directly: if
+   it starts, the problem is in an RC file (=~/.baconrc=,
+   =~/.bacon_profile=), not bacon itself — fix or remove the offending
+   file, or move it aside (=mv ~/.baconrc ~/.baconrc.bak=) and re-add
+   pieces incrementally.
+3. If =bacon --norc= itself won't start (e.g. crashes, or
+   =libbacon-1.0.so= is missing/broken after a bad install), use another
+   login method to get in: most systems accept =chsh -s /bin/bash
+   <user>= run by *root* (or via =sudo=) regardless of what the target
+   user's current shell is, or a display manager / SSH server can often
+   be told to launch a specific shell for one login (e.g. SSH:
+   =ssh user@host /bin/bash=, which runs the given command instead of
+   the account's login shell entirely, sidestepping the broken shell
+   without changing =/etc/passwd= at all).
+4. If you have any root/sudo access at all, the fastest fix is simply
+   =chsh -s /bin/bash <affected-user>= (or edit =/etc/passwd= directly)
+   to revert the shell, diagnose bacon separately, and switch back once
+   it's confirmed working via =bacon --norc= or =bacon -c 'true'= from a
+   non-login context first.
+5. Single-user/rescue mode (most Linux distributions: a boot-time recovery
+   target, or a live USB mounting the root filesystem) is the last
+   resort if no other login path exists — edit =/etc/passwd= there to
+   restore a known-good shell for the affected account.
+6. Once back in: rebuild bacon fresh (=make clean-all && make=), confirm
+   =./build/release/bacon --version= and =bacon --norc -c 'true'= both
+   work, *then* re-add RC file contents incrementally rather than all at
+   once, and only re-run =chsh -s $(which bacon)= after confirming a
+   plain interactive =bacon --norc= session behaves normally end to end
+   (prompt, job control, Ctrl+C, Ctrl+D).
+
+The safest general rule: never make bacon your login shell on a system
+you can't otherwise reach (no separate SSH/console/root access) without
+first confirming, from a *non-login* invocation, that both a bare
+=bacon --norc= session and your actual =~/.baconrc= work correctly.
+
+* Known limitations (summary)
+
+The following are documented, intentional-or-accepted limitations, not
+bugs to chase further — see CLAUDE.md's "Known Issues / Gotchas" for the
+canonical list this section summarizes:
+
+- =${VAR:-N}= is bash's default-value operator, not a negative-substring
+  form; bash's =${VAR: -N}= (space before the minus) isn't a separate
+  supported syntax.
+- =${VAR/pat/rep}= uses glob/=fnmatch= patterns, so =a*= is greedy —
+  escape metacharacters for a literal match.
+- Bare =$10= is =$1= followed by a literal =0=; use =${10}= for the tenth
+  positional parameter.
+- Ctrl+C discarding the current line in interactive mode is intended
+  behavior.
+- Module =Makefile=s must keep =$(CFLAGS)= single-quoted when invoked
+  from the top-level =modules= target, to avoid the sub-make's shell
+  reinterpreting the path list.
+- =make -j= can race =libbacon-1.0.so= against =bacon-language-server=
+  (see [[*Symptom → cause → fix]] table above, and
+  [[file:maintenance.org::*Make targets][maintenance.org's LSP target entry]] for the exact missing
+  dependency).
+
+Two further issues were confirmed during preparation of this guide and
+are *not* yet reflected in CLAUDE.md's Known Issues list — see this
+guide's [[*Prefix-assignment / for-loop `-c` execution bug][dedicated section]] (assignment-prefix statements and
+compound commands both mishandled specifically when they are not the
+*first* statement of a multi-statement =-c= string) and
+[[*Interactive prompt from `typo_correction` under `-c`][the typo_correction section]] (unconditional =readline()= prompting with
+no interactivity check). Anyone fixing either should also update
+CLAUDE.md's "Known Issues / Gotchas" section, per the drift this whole
+guide exists to avoid.
