@@ -36,7 +36,7 @@ Concretely, bacon is worth reaching for over bash or Python when:
 - *You want typed structured data flowing through a pipeline* (JSON in,
   filter, project, table out) instead of parsing fragile whitespace-split
   text — see =structured_pipeline= below (with an important caveat, see
-  [[*Bug: module-provided commands are claimed by typo correction][the interceptor bug]]).
+  [[*Limitation: interceptors only inspect the first pipeline stage][the interceptor limitation]]).
 - *You're building on GObject-based software already* (GTK apps,
   GStreamer pipelines, systemd/D-Bus tooling) and want a shell that
   speaks the same object model, including a plugin system where modules
@@ -48,9 +48,9 @@ Concretely, bacon is worth reaching for over bash or Python when:
 
 Where bash or Python still win, honestly: see [[*When NOT to use bacon]] at
 the end. This document does not oversell bacon — several capabilities
-documented in the source comments (JSON structured pipelines, module
-commands whose names resemble real binaries, multi-line shell control
-flow) are currently broken in this build, and are called out explicitly
+documented in the source comments --- piping into a module command
+(=echo ... | from-json=) and multi-line shell control flow in a script
+file --- are still broken in this build, and are called out explicitly
 below with reproduction steps rather than hidden.
 
 * A guided tour of data/examples/
@@ -102,13 +102,13 @@ exit code.
 | 31 | c-math                          | =math.h=, =-lm= auto-linked              | OK |
 | 32 | c-enums-unions                  | Enums/unions at file scope               | OK |
 | 33 | c-callbacks                     | Function pointers, =qsort=, GLib foreach | OK |
-| 34 | structured-pipelines            | =from-json \vert where \vert to-table=  | Partially broken — stages resolve, but =select= is still claimed by typo correction and no data reaches stdout |
-| 35 | gobject-introspection           | =gi= command (GIRepository)              | *Broken* — =gi= is never reached, see below |
-| 36 | dbus-integration                 | =dbus= command                          | *Broken* — =dbus= is never reached, see below |
+| 34 | structured-pipelines            | =from-json \vert where \vert to-table=  | Broken — verbs are used as later pipeline stages, which interceptors never see |
+| 35 | gobject-introspection           | =gi= command (GIRepository)              | OK |
+| 36 | dbus-integration                 | =dbus= command                          | OK |
 | 37 | error-recovery                   | Typo correction ("Did you mean...?")    | OK (by design — see note) |
 | 38 | file-watches                     | =watch= command (GFileMonitor)          | OK |
 | 39 | sandboxed-execution              | =sandbox= command (clone() namespaces)  | OK |
-| 40 | http-client                      | =http= command (libsoup3)               | *Broken* — =http= is never reached, see below |
+| 40 | http-client                      | =http= command (libsoup3)               | OK (makes real network requests) |
 
 7 of 40 (18%) are broken or partially broken as shipped. The breakage
 clusters into three root causes described in detail after the tour.
@@ -251,9 +251,12 @@ format their columns correctly.
 
 ** Modules and advanced features (34–40)
 
-This is where things fall apart. Of the six "advanced module" examples,
-four are fully broken and the fifth (=37=) is working as designed but
-worth understanding. Only =38= (file watches) and =39= (sandboxing) work.
+These exercise the module system. =35= (GObject introspection), =36=
+(D-Bus), =38= (file watches), =39= (sandboxing) and =40= (HTTP) all work;
+=37= is working as designed but worth understanding. Only =34=
+(structured pipelines) is still broken, because its verbs are used as
+later pipeline stages --- see
+[[*Limitation: interceptors only inspect the first pipeline stage][the interceptor limitation]].
 
 =38-file-watches.strip= (inotify, via the =inotify_watch= module) works
 well — real output:
@@ -420,34 +423,69 @@ definitions take effect for *subsequent* lines, not within the line
 being parsed. Define aliases on their own line, as
 =05-aliases.strip= does.
 
-*** Bug: module-provided commands are claimed by typo correction
+*** Fixed: module commands shadowed by typo correction
 
-Distinct from the alias bug above, and still open. =gi=, =dbus=, =http=
-and the =structured_pipeline= verbs are *command interceptors*, not
-aliases. The core dispatches the error hook chain when a name fails
-ordinary lookup, and =typo_correction= claims that error --- returning
-=TRUE= unconditionally whenever it finds any near-match candidate ---
-before the command-interceptor dispatch ever runs. The owning module
-never gets a chance to handle its own command:
+A module-provided command (=dbus=, =gi=, =http=, =sandbox=, =watch=, the
+=structured_pipeline= verbs) is not a builtin and not on =$PATH=, so it
+always fails ~bacon_shell_lookup_command()~. The shell used to dispatch
+the "command not found" error hook right there and, if a handler claimed
+it, ~goto pipeline_done~ --- jumping clean past command-interceptor
+dispatch. =typo_correction= claims any name with a near match on
+=$PATH=, so:
+
+| Command   | Near match on =$PATH= | Old result       |
+|-----------+------------------------+------------------|
+| =dbus=    | =gdbus=, =ibus=        | shadowed         |
+| =gi=      | =gio=                  | shadowed         |
+| =http=    | =htop=, =httpd=        | shadowed         |
+| =sandbox= | none                   | worked           |
+| =watch=   | none                   | worked           |
+
+Whether a module command worked came down to whether its name happened
+to resemble an installed binary.
+
+The shell now defers the not-found report: an unresolved name is
+recorded, command interceptors get first refusal, and only if none
+claims it does the error hook run. All five commands work:
 
 #+begin_src sh
-$ ./build/release/bacon --norc data/examples/35-gobject-introspection.strip
-bacon: command not found: gi
+$ ./build/release/bacon --norc -c 'gi'
+gi - GObject Introspection shell interface
+$ ./build/release/bacon --norc -c 'dbus'
+dbus - D-Bus client
 #+end_src
 
-This is why =35-gobject-introspection.strip=,
-=36-dbus-integration.strip= and =40-http-client.strip= are still
-unusable, and why =select= still fails in
-=34-structured-pipelines.strip=. *Workaround: none from the script
-side* --- the interceptor never runs. Removing =typo_correction.so=
-from the module directory restores the module commands.
+=35-gobject-introspection.strip=, =36-dbus-integration.strip= and
+=40-http-client.strip= no longer emit any "command not found".
 
-Fixing the stage-reporting bug above narrowed this: a module command
-used as a *later* pipeline stage is no longer pre-empted by a
-near-match against stage zero's name, so =from-json=, =where= and
-=to-table= now resolve. A module command whose own name has a
-near-match on =$PATH= (=select=, =gi=, =http=, =dbus=) is still
-claimed.
+*** Limitation: interceptors only inspect the first pipeline stage
+
+Still open, and a design limitation rather than an ordering mistake.
+~bacon_module_manager_dispatch_command_interceptor()~ hands each module
+the whole pipeline, and every shipped module then reads =stages[0]=
+(=structured-pipeline...c:1299=, =dbus...c:988=, =sandbox...c:503=). A
+module command used as a *later* stage is therefore never consulted:
+
+#+begin_src sh
+$ ./build/release/bacon --norc -c 'from-json'
+from-json: no input on stdin          # stage 0: interceptor runs
+
+$ ./build/release/bacon --norc -c 'echo "[{\"a\":1}]" | from-json'
+                                       # stage 1: nothing at all
+#+end_src
+
+This is why =34-structured-pipelines.strip= prints its section headers
+but no data --- its whole idiom is
+=echo JSON | from-json | where ... | to-table=, which needs the verbs in
+non-initial positions. Fixing it properly means letting an interceptor
+claim a single *stage* (reading the previous stage's stdout) rather than
+the whole pipeline, which is an interface change, not a reordering.
+*Workaround: use =<= redirection instead of a pipe* so the module
+command is the only stage:
+
+#+begin_src sh
+$ ./build/release/bacon --norc -c 'from-json < data.json'
+#+end_src
 
 *** Bug: `set -euo pipefail` (the bash idiom) does not parse
 

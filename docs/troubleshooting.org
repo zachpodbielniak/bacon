@@ -23,7 +23,7 @@ Companion to [[file:maintenance.org][maintenance.org]] (build/test/release proce
 | =make DEBUG=1=, =DEBUG=1 ASAN=1=  | Symbol-ful and/or sanitizer-instrumented build — see [[file:maintenance.org::*Debug and sanitizer builds][maintenance.org]] |
 | =gdb ./build/release/bacon=       | Standard gdb attach/run; combine with =make DEBUG=1= for a build with =-g -O0= |
 | =strace -f -o trace.log bacon ...=| Full syscall trace — the =-f= is important since bacon forks for external commands and pipeline stages |
-| Module loading messages           | Passing a bad =-M PATH= produces a =Bacon-WARNING= from =bacon-module-manager= (e.g. =cannot open directory '...'=); check what actually loaded with =G_MESSAGES_DEBUG=Bacon= or by inspecting the module directories bacon searches (see [[*Module .so not loading]]) |
+| Module loading messages           | Passing a bad =-M PATH= produces a =Bacon-WARNING= from =bacon-module-manager= (e.g. =cannot open directory '...'=); check what actually loaded with =G_MESSAGES_DEBUG=Bacon= or by inspecting the module directories bacon searches (see [[*Module =.so= not loading]]) |
 
 Note on =-v=: bacon's short option =-v= is =--version= (see =bacon --help=),
 *not* verbose mode — verbose mode is only reachable via =set -v= at
@@ -293,8 +293,7 @@ and then activates every module found. There is no flag or environment
 variable to disable module loading outright. This is why
 =typo_correction= (and any other loaded module implementing a
 command-interceptor or error-handler hook) affects even a bare =--norc -c
-'...'= run — see [[*Interactive prompt from `typo_correction` under
-`-c`][the next section]].
+'...'= run — see [[*Interactive prompt from =typo_correction= under =-c=][the next section]].
 
 *If you need a module-free repro or a module-free automation
 environment*: build without =BUILD_MODULES=1= disabled at the top-level
@@ -558,7 +557,7 @@ are *not* yet reflected in CLAUDE.md's Known Issues list — see this
 guide's [[*Prefix-assignment / for-loop `-c` execution bug][dedicated section]] (assignment-prefix statements and
 compound commands both mishandled specifically when they are not the
 *first* statement of a multi-statement =-c= string) and
-[[*Interactive prompt from `typo_correction` under `-c`][the typo_correction section]] (unconditional =readline()= prompting with
+[[*Interactive prompt from =typo_correction= under =-c=][the typo_correction section]] (unconditional =readline()= prompting with
 no interactivity check). Anyone fixing either should also update
 CLAUDE.md's "Known Issues / Gotchas" section, per the drift this whole
 guide exists to avoid.

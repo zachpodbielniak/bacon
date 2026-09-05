@@ -157,7 +157,7 @@ From =make help= and the three makefiles:
 | =bacon=         | The =bacon= executable                                                | =lib=, =$(OUTDIR)/bacon=            |
 | =gir=           | GObject Introspection =.gir=/=.typelib=                              | =$(OUTDIR)/$(GIR_FILE)=, =$(OUTDIR)/$(TYPELIB_FILE)= |
 | =modules=       | Loops over every =modules/*/= with a =Makefile= and runs =$(MAKE) -C= it, passing =OUTDIR=, =LIBDIR=, =CFLAGS=, =LDFLAGS= | =lib=, =$(OUTDIR)/modules=          |
-| =lsp=           | Builds =bacon-language-server=                                       | =lib=, =$(LSP_BIN)= — see the missing-dependency note in [[*A note on the LSP target and make -j][the LSP section]] |
+| =lsp=           | Builds =bacon-language-server=                                       | =lib=, =$(LSP_BIN)= — see the missing-dependency note in [[file:troubleshooting.org][the make -j race note in Troubleshooting]] |
 | =deps=          | Builds the =yaml-glib= and =crispy= object files only (no link)      | =$(YAMLGLIB_OBJS)=, =$(CRISPY_OBJS)= |
 | =test=          | Builds every =tests/test-*.c= into its own binary and runs all of them in TAP mode, aggregating results | =lib lsp=, =$(TEST_BINS)=           |
 | =install=       | =install-lib install-bin install-headers install-pc= (+ =install-gir= if =BUILD_GIR=1=, + =install-modules= if =BUILD_MODULES=1=) | those sub-targets                    |
@@ -339,7 +339,7 @@ builds =lib=, =lsp=, and every test binary, then runs each one with
 the =test= target's recipe in the =Makefile= (not a separate script):
 
 - Each suite's TAP output is captured to a =mktemp= file, not a shell
-  command substitution — see [[*Why TAP output goes to a temp file (commit 0844fba)]] below for why.
+  command substitution — see [[*Why TAP output goes to a temp file (commit =0844fba=)]] below for why.
 - The suite's declared case count is read from the TAP plan line
   (=sed -n 's/^1\.\.\([0-9][0-9]*\)/\1/p'=).
 - A suite that exits non-zero has its failing case count computed from
@@ -352,7 +352,7 @@ the =test= target's recipe in the =Makefile= (not a separate script):
   exit from =make=.
 
 As of this writing (=git show 2998dd0=, which added the
-=test-terminal-control= suite), the suite runs *673 cases across 29
+=test-terminal-control= suite), the suite runs *675 cases across 29
 suites*. CLAUDE.md and README.org both still say "652 tests across 28
 suites" — see [[file:troubleshooting.org][troubleshooting.org]]'s verification notes; that number is
 stale and should be corrected in both files.
@@ -614,7 +614,7 @@ the diff — follow that pattern; see any of the commits above with
 Not a formally documented process in the repo, but derivable from what the
 build actually requires to produce a self-consistent release:
 
-1. Confirm =make test= passes cleanly (673/673 cases, 29/29 suites as of
+1. Confirm =make test= passes cleanly (675/675 cases, 29/29 suites as of
    this writing — see [[*The test system]]).
 2. Bump =VERSION_MAJOR=/=MINOR=/=MICRO= in =config.mk= as appropriate (see
    [[*Bumping the version]]); this is the *only* place version numbers live —

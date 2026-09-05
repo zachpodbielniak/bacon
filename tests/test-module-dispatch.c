@@ -30,6 +30,9 @@
 #include "../src/interfaces/bacon-input-filter.h"
 #include "../src/interfaces/bacon-prompt-provider.h"
 #include "../src/interfaces/bacon-variable-hook.h"
+#include "../src/interfaces/bacon-command-interceptor.h"
+#include "../src/core/bacon-pipeline.h"
+#include "../src/core/bacon-pipeline-stage.h"
 
 /* ---- Shared recording state ---- */
 
@@ -483,6 +486,121 @@ test_variable_module_new(VariableRecord *record)
 
 /* ---- Helpers ---- */
 
+
+/* ---- Command-interceptor test module ---- */
+
+typedef struct {
+    gboolean called;
+    gchar   *last_cmd;
+    gint     call_order;
+} InterceptRecord;
+
+#define TEST_TYPE_INTERCEPT_MODULE (test_intercept_module_get_type())
+G_DECLARE_FINAL_TYPE(TestInterceptModule, test_intercept_module,
+                     TEST, INTERCEPT_MODULE, BaconModule)
+
+struct _TestInterceptModule
+{
+    BaconModule      parent_instance;
+    InterceptRecord *record;
+    gchar           *claim_cmd;
+};
+
+static gboolean
+test_intercept_module_activate(BaconModule *module)
+{
+    (void)module;
+    return TRUE;
+}
+
+static const gchar *
+test_intercept_module_get_name(BaconModule *module)
+{
+    (void)module;
+    return "test-intercept-module";
+}
+
+static gboolean
+test_intercept_module_intercept(BaconCommandInterceptor *self,
+                                gpointer                pipeline,
+                                gint                   *exit_code)
+{
+    TestInterceptModule *mod = TEST_INTERCEPT_MODULE(self);
+    GPtrArray *stages;
+    BaconPipelineStage *stage;
+    GPtrArray *argv;
+    const gchar *cmd;
+
+    stages = bacon_pipeline_get_stages(BACON_PIPELINE(pipeline));
+    if (stages == NULL || stages->len == 0)
+        return FALSE;
+
+    stage = g_ptr_array_index(stages, 0);
+    argv = bacon_pipeline_stage_get_argv(stage);
+    if (argv == NULL || argv->len == 0)
+        return FALSE;
+
+    cmd = g_ptr_array_index(argv, 0);
+    if (g_strcmp0(cmd, mod->claim_cmd) != 0)
+        return FALSE;
+
+    mod->record->called = TRUE;
+    g_free(mod->record->last_cmd);
+    mod->record->last_cmd = g_strdup(cmd);
+    mod->record->call_order = ++g_call_counter;
+
+    *exit_code = 0;
+    return TRUE;
+}
+
+static void
+test_intercept_module_iface_init(BaconCommandInterceptorInterface *iface)
+{
+    iface->intercept_command = test_intercept_module_intercept;
+}
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(TestInterceptModule, test_intercept_module,
+    BACON_TYPE_MODULE,
+    G_IMPLEMENT_INTERFACE(BACON_TYPE_COMMAND_INTERCEPTOR,
+                          test_intercept_module_iface_init))
+
+static void
+test_intercept_module_finalize(GObject *object)
+{
+    TestInterceptModule *self = TEST_INTERCEPT_MODULE(object);
+
+    g_free(self->claim_cmd);
+    G_OBJECT_CLASS(test_intercept_module_parent_class)->finalize(object);
+}
+
+static void
+test_intercept_module_class_init(TestInterceptModuleClass *klass)
+{
+    BaconModuleClass *mod_class = BACON_MODULE_CLASS(klass);
+
+    G_OBJECT_CLASS(klass)->finalize = test_intercept_module_finalize;
+    mod_class->activate = test_intercept_module_activate;
+    mod_class->get_name = test_intercept_module_get_name;
+}
+
+static void
+test_intercept_module_init(TestInterceptModule *self)
+{
+    self->record = NULL;
+    self->claim_cmd = NULL;
+}
+
+static BaconModule *
+test_intercept_module_new(InterceptRecord *record, const gchar *claim_cmd)
+{
+    TestInterceptModule *self;
+
+    self = g_object_new(TEST_TYPE_INTERCEPT_MODULE, NULL);
+    self->record = record;
+    self->claim_cmd = g_strdup(claim_cmd);
+    return BACON_MODULE(self);
+}
+
 static BaconShell *
 make_shell(void)
 {
@@ -727,6 +845,84 @@ test_no_handlers_no_crash(void)
 
 /* ---- main ---- */
 
+
+/*
+ * A module-provided command is not a builtin and not on $PATH, so it
+ * always fails bacon_shell_lookup_command().  The shell used to
+ * dispatch the "command not found" error hook right there, and a
+ * typo-correction style handler that claimed the error skipped past
+ * command-interceptor dispatch entirely -- permanently shadowing any
+ * module command whose name resembled an installed binary (dbus, gi,
+ * http), while ones with no near match (sandbox, watch) worked.
+ *
+ * The interceptor must get first refusal on an unknown word.
+ */
+static void
+test_interceptor_beats_claiming_error_handler(void)
+{
+    g_autoptr(BaconShell) shell = make_shell();
+    BaconModuleManager *mm;
+    InterceptRecord irec = { FALSE, NULL, 0 };
+    ErrorRecord erec = { FALSE, 0, NULL, TRUE, 0 };
+    BaconModule     *interceptor;
+    TestErrorModule *greedy;
+
+    mm = bacon_shell_get_module_manager(shell);
+    g_assert_nonnull(mm);
+
+    interceptor = test_intercept_module_new(&irec, "zz-not-a-real-command");
+    greedy = test_error_module_new(&erec);
+
+    g_assert_true(bacon_module_manager_register(mm, interceptor));
+    g_assert_true(bacon_module_manager_register(mm,
+                                               BACON_MODULE(greedy)));
+    bacon_module_manager_activate_all(mm);
+
+    g_call_counter = 0;
+    bacon_shell_execute_line(shell, "zz-not-a-real-command");
+
+    g_assert_true(irec.called);
+    g_assert_cmpstr(irec.last_cmd, ==, "zz-not-a-real-command");
+    g_assert_false(erec.called);
+
+    g_free(irec.last_cmd);
+    g_free(erec.last_message);
+    g_object_unref(interceptor);
+    g_object_unref(greedy);
+}
+
+/* If no interceptor claims the word, the error hook must still fire. */
+static void
+test_error_handler_still_fires_when_unintercepted(void)
+{
+    g_autoptr(BaconShell) shell = make_shell();
+    BaconModuleManager *mm;
+    InterceptRecord irec = { FALSE, NULL, 0 };
+    ErrorRecord erec = { FALSE, 0, NULL, TRUE, 0 };
+    BaconModule     *interceptor;
+    TestErrorModule *greedy;
+
+    mm = bacon_shell_get_module_manager(shell);
+    interceptor = test_intercept_module_new(&irec, "some-other-name");
+    greedy = test_error_module_new(&erec);
+
+    g_assert_true(bacon_module_manager_register(mm, interceptor));
+    g_assert_true(bacon_module_manager_register(mm,
+                                               BACON_MODULE(greedy)));
+    bacon_module_manager_activate_all(mm);
+
+    bacon_shell_execute_line(shell, "zz-not-a-real-command");
+
+    g_assert_false(irec.called);
+    g_assert_true(erec.called);
+    g_assert_cmpint(erec.last_exit_code, ==, 127);
+
+    g_free(irec.last_cmd);
+    g_free(erec.last_message);
+    g_object_unref(interceptor);
+    g_object_unref(greedy);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -752,6 +948,10 @@ main(int argc, char **argv)
                     test_priority_order);
     g_test_add_func("/module/dispatch/no-handlers-no-crash",
                     test_no_handlers_no_crash);
+    g_test_add_func("/module/dispatch/interceptor-beats-claiming-error-handler",
+                    test_interceptor_beats_claiming_error_handler);
+    g_test_add_func("/module/dispatch/error-handler-fires-when-unintercepted",
+                    test_error_handler_still_fires_when_unintercepted);
 
     return g_test_run();
 }

@@ -5286,7 +5286,9 @@ bacon_shell_execute_line(BaconShell   *self,
         BaconPipeline *pipeline;
         BaconPipelineOperator op;
         BaconPipelineResult *result;
+        gchar *not_found_cmd;
 
+        not_found_cmd = NULL;
         pipeline = g_ptr_array_index(pipelines, i);
 
         /* Check && and || short-circuiting against the previous result */
@@ -5422,30 +5424,24 @@ bacon_shell_execute_line(BaconShell   *self,
                 } else if (priv->module_manager != NULL) {
                     /*
                      * Command not found (no builtin, function, or
-                     * PATH entry).  Offer the error-hook chain a
-                     * chance to handle it -- e.g. a command_not_found
-                     * module printing a "did you mean?" suggestion.
-                     * If a handler claims the error, skip the normal
-                     * fork/exec path (which would otherwise exit 127
-                     * silently); otherwise fall through so the
-                     * pipeline's execvp failure preserves prior
-                     * behavior.
+                     * PATH entry).  Do *not* report it yet: a
+                     * command-interceptor module may still claim this
+                     * name.  Module-provided commands such as "dbus",
+                     * "gi" and "http" are never real executables, so
+                     * they always land here, and dispatching the
+                     * error hook now let a "did you mean?" suggestion
+                     * claim the error and skip past interceptor
+                     * dispatch entirely -- permanently shadowing any
+                     * module command whose name happens to resemble
+                     * an installed binary (dbus~gdbus, http~htop,
+                     * gi~gio), while ones with no near match
+                     * ("sandbox", "watch") worked by luck.
+                     *
+                     * Record the name and decide after the
+                     * interceptors have had their refusal.
                      */
-                    GError *nf_err;
-                    gboolean claimed;
-
-                    nf_err = g_error_new(BACON_ERROR,
-                                         BACON_ERROR_NOT_FOUND,
-                                         "%s: command not found",
-                                         cmd_name);
-                    claimed = bacon_module_manager_dispatch_error(
-                                  priv->module_manager, pipeline,
-                                  nf_err, 127);
-                    g_error_free(nf_err);
-                    if (claimed) {
-                        last_exit = 127;
-                        goto pipeline_done;
-                    }
+                    if (not_found_cmd == NULL)
+                        not_found_cmd = g_strdup(cmd_name);
                 }
             }
         }
@@ -5485,6 +5481,30 @@ bacon_shell_execute_line(BaconShell   *self,
             if (bacon_module_manager_dispatch_command_interceptor(
                     priv->module_manager, pipeline, &intercept_exit)) {
                 last_exit = intercept_exit;
+                goto pipeline_done;
+            }
+        }
+
+        /*
+         * No interceptor claimed it, so the unresolved name really is
+         * unknown.  Now offer it to the error-hook chain ("did you
+         * mean?"); if nothing claims that either, fall through so the
+         * pipeline's own execvp failure preserves prior behaviour.
+         */
+        if (not_found_cmd != NULL && priv->module_manager != NULL) {
+            GError *nf_err;
+            gboolean claimed;
+
+            nf_err = g_error_new(BACON_ERROR,
+                                 BACON_ERROR_NOT_FOUND,
+                                 "%s: command not found",
+                                 not_found_cmd);
+            claimed = bacon_module_manager_dispatch_error(
+                          priv->module_manager, pipeline, nf_err, 127);
+            g_error_free(nf_err);
+
+            if (claimed) {
+                last_exit = 127;
                 goto pipeline_done;
             }
         }
@@ -5572,6 +5592,7 @@ bacon_shell_execute_line(BaconShell   *self,
 pipeline_done:
         op = bacon_pipeline_get_operator(pipeline);
         (void)op;
+        g_free(not_found_cmd);
     }
 
     g_ptr_array_unref(pipelines);

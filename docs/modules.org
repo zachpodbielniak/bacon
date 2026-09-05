@@ -135,7 +135,7 @@ modules load. See the verification log at the end of this document.
 "Adds builtins" here means a command registered through
 =BaconCommandInterceptor=, which behaves like a builtin from the user's
 perspective but is *not* visible to =type= or =help= (see above) and is
-subject to the shadowing gotcha described in [[*Command interceptors can be shadowed by typo_correction][Troubleshooting]].
+subject to the shadowing gotcha described in [[*Command interceptors used to be shadowed by typo_correction][Troubleshooting]].
 
 * Modules
 
@@ -180,7 +180,7 @@ Named directory bookmarks, stored one =NAME=PATH= pair per line at
   - =bookmark go= requires a captured shell reference (set in
     =BaconStartupShutdown.on_startup=); if that hook never ran, it fails
     with exit code 1.
-  - See [[*Command interceptors can be shadowed by typo_correction][Troubleshooting]] --- on a stock Fedora system with a script or
+  - See [[*Command interceptors used to be shadowed by typo_correction][Troubleshooting]] --- on a stock Fedora system with a script or
     binary named e.g. =bookmarks= on =$PATH=, typing =bookmark ...= may
     get hijacked into a typo-correction prompt instead of running the
     module. This was reproduced live: with a =~/bin/scripts/bookmarks=
@@ -745,48 +745,49 @@ point =-M= at a module directory that excludes it. There is no
 config-level "off switch" — see [[*Enabling, disabling, and configuring modules][Enabling, disabling, and configuring
 modules]].
 
-* Command interceptors can be shadowed by typo_correction
+* Command interceptors used to be shadowed by typo_correction
 
-This is a second, related bug worth documenting prominently because it
-silently breaks module-provided commands: =bookmark=, =clip=, =http=,
-=dbus=, =gi=, =inspect=, =sandbox=, =watch=, =pipelog=, =where=, etc. are
-*not* real builtins — they are =BaconCommandInterceptor= pseudo-commands.
-Tracing the dispatch order in =src/core/bacon-shell.c= (around lines
-5344-5414):
+Module-provided commands --- =bookmark=, =clip=, =http=, =dbus=, =gi=,
+=inspect=, =sandbox=, =watch=, =pipelog=, =where= and friends --- are not
+real builtins. They are =BaconCommandInterceptor= pseudo-commands, so
+they always fail ~bacon_shell_lookup_command()~ and land on the
+not-found path.
 
-1. The shell first calls =bacon_shell_lookup_command()= to resolve the
-   command word against real builtins, shell functions, and =$PATH=.
-2. *Only if that lookup fails* does it dispatch the error-handler chain
-   (=bacon_module_manager_dispatch_error()=, feeding =typo_correction=
-   and =command_not_found=) with a synthetic "command not found" error.
-   If *any* error handler "claims" the error (returns =TRUE=), the
-   pipeline is considered handled and execution jumps straight to
-   =pipeline_done=.
-3. *Command interceptors run after that*, later in the same function —
-   but only if nothing claimed the not-found error in step 2.
+The shell used to dispatch the error-handler chain
+(~bacon_module_manager_dispatch_error()~, feeding =typo_correction= and
+=command_not_found=) at that point, and if any handler claimed the error
+it jumped straight to =pipeline_done= --- past command-interceptor
+dispatch entirely. =typo_correction='s ~handle_error()~ returns =TRUE=
+whenever it finds any candidate within edit distance 3, *even if the
+user answers "no"*, so any module command whose name resembled something
+on =$PATH= was permanently unreachable:
 
-=typo_correction='s =handle_error()= returns =TRUE= unconditionally
-whenever it finds at least one candidate within edit distance 3 — *even
-if the user answers "no"*, and even in non-interactive mode where
-=readline()= returns immediately on EOF. So: any command-interceptor
-pseudo-command whose name happens to be within edit distance 3 of some
-real builtin or =$PATH= executable on your system gets permanently
-shadowed by a typo-correction prompt and never reaches its module's
-interceptor at all.
+| Command   | Near match | Old result |
+|-----------+-------------+------------|
+| =dbus=    | =gdbus=     | shadowed   |
+| =gi=      | =gio=       | shadowed   |
+| =http=    | =htop=      | shadowed   |
+| =sandbox= | none        | worked     |
+| =watch=   | none        | worked     |
 
-Reproduced live on this system: with a script literally named
-=bookmarks= on =$PATH= and an =xclip=/=clm=/=drip=-adjacent set of
-binaries present, =bookmark --help= and =clip --help= were both hijacked
-into "Did you mean...?" prompts instead of running the =bookmarks=/
-=clipboard= modules' own =--help= output. By contrast, =watch --help=,
-=inspect --help=, =sandbox --help=, and =pipelog --help= worked as
-expected on this system simply because no sufficiently close =$PATH=/
-builtin name happened to exist — this is inherently dependent on what's
-installed on a given machine, not a property of the modules themselves.
+Whether a module worked came down to what happened to be installed on
+the machine.
 
-*Workaround:* same as above — disable =typo_correction= (remove its
-=.so=) if you rely on command-interceptor modules whose names might
-collide with something on your =$PATH=.
+The shell now defers the not-found report: the unresolved name is
+recorded, command interceptors get first refusal, and the error hook
+runs only if no interceptor claims the word. All of the above work, and
+=35-gobject-introspection.strip=, =36-dbus-integration.strip= and
+=40-http-client.strip= run clean. A regression test covering the
+ordering lives in =tests/test-module-dispatch.c= as
+=/module/dispatch/interceptor-beats-claiming-error-handler=.
+
+** Still open: interceptors only see the first pipeline stage
+
+~bacon_module_manager_dispatch_command_interceptor()~ passes each module
+the whole pipeline, and every shipped module reads =stages[0]=. A module
+command used as a *later* stage is never consulted, so
+=echo ... | from-json= does nothing while =from-json < file= works.
+Prefer =<= redirection over a pipe into a module command.
 
 * Troubleshooting
 
@@ -810,7 +811,7 @@ collide with something on your =$PATH=.
   modules live and how they load]]) — there is no config file that can
   silently exclude it.
 - A pseudo-command from a =BaconCommandInterceptor= module "not found"
-  may actually be the [[*Command interceptors can be shadowed by typo_correction][typo_correction shadowing bug]] above, not a load
+  may actually be the [[*Command interceptors used to be shadowed by typo_correction][the former shadowing bug]] above, not a load
   failure at all — try disabling =typo_correction= to confirm.
 
 ** Module conflicts
@@ -841,7 +842,7 @@ collide with something on your =$PATH=.
   first on a command-not-found error — but because *either* handler
   claiming the error is enough to short-circuit dispatch (see above),
   this only changes *which* suggestion you see, not whether the
-  [[*Command interceptors can be shadowed by typo_correction][shadowing bug]] happens.
+  [[*Command interceptors used to be shadowed by typo_correction][former shadowing bug]] happens.
 - Every other bundled module is left at =BACON_MODULE_PRIORITY_NORMAL=
   (0), so within a given hook chain (e.g. all the =BaconCompletionProvider=s)
   they run in whatever order the module manager happened to load and

@@ -413,7 +413,7 @@ the synthesized =main()=; everything else (declarations, expressions,
 control flow, blocks) goes *inside* it. This is what lets
 =26-c-functions.strip= define =int fib(int n) { ... }= at top level and
 then call =fib(10)= from a later "loose" line — confirmed via
-=--generate-c= (see [[*--generate-c][below]]), which shows =fib=, =repeat_str= and
+=--generate-c= (see [[*=--generate-c NAME=][below]]), which shows =fib=, =repeat_str= and
 =min_max= emitted above =main=.
 
 ** Verified against the examples
