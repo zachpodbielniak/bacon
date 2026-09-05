@@ -181,6 +181,34 @@ bacon_command_not_found_module_get_description(BaconModule *module)
 
 /* ── BaconErrorHandler ─────────────────────────────────────────────── */
 
+
+/*
+ * Pick the stage that actually failed to resolve.
+ *
+ * The shell resolves pipeline stages in order, calling
+ * bacon_pipeline_stage_set_executable() on each one it resolves, so by
+ * the time this error hook runs the failing stage is the first one that
+ * still has no executable.  Reading stages[0] unconditionally named the
+ * wrong command for any multi-stage pipeline -- `echo hi | nosuchcmd`
+ * reported "command not found: echo".
+ */
+static BaconPipelineStage *
+failing_stage(GPtrArray *stages)
+{
+	guint i;
+
+	for (i = 0; i < stages->len; i++)
+	{
+		BaconPipelineStage *st;
+
+		st = g_ptr_array_index(stages, i);
+		if (bacon_pipeline_stage_get_executable(st) == NULL)
+			return st;
+	}
+
+	return g_ptr_array_index(stages, 0);
+}
+
 static gboolean
 bacon_command_not_found_module_handle_error(BaconErrorHandler *self,
                                            gpointer          pipeline,
@@ -207,7 +235,7 @@ bacon_command_not_found_module_handle_error(BaconErrorHandler *self,
 	if (stages == NULL || stages->len == 0)
 		return FALSE;
 
-	stage = g_ptr_array_index(stages, 0);
+	stage = failing_stage(stages);
 	argv = bacon_pipeline_stage_get_argv(stage);
 	if (argv == NULL || argv->len == 0)
 		return FALSE;

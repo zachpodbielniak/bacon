@@ -1304,6 +1304,86 @@ test_cmdsub_sees_alias(void)
 	g_object_unref(shell);
 }
 
+/*
+ * An alias must expand wherever a word is in command position, not only
+ * as the first word of the line.  `echo hi | ccount` used to leave
+ * ccount unexpanded and die with "command not found", while
+ * `ccount file` worked.
+ */
+static void
+test_alias_expands_in_later_pipeline_stage(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *expanded;
+
+	shell = make_shell();
+	parser = bacon_parser_new(shell);
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell, "alias ccount=\"wc -c\"");
+
+	expanded = bacon_parser_expand_variables(parser,
+	                                         "$(echo hi | ccount)", env);
+	g_assert_cmpstr(expanded, ==, "3");
+	g_free(expanded);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_alias_expands_after_semicolon(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *expanded;
+
+	shell = make_shell();
+	parser = bacon_parser_new(shell);
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell, "alias g=\"echo GG\"");
+
+	expanded = bacon_parser_expand_variables(parser, "$(true; g)", env);
+	g_assert_cmpstr(expanded, ==, "GG");
+	g_free(expanded);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+/* An alias name is only expanded in command position, never as an
+ * argument and never inside quotes. */
+static void
+test_alias_not_expanded_in_argument_or_quotes(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	BaconEnvironment *env;
+	gchar *expanded;
+
+	shell = make_shell();
+	parser = bacon_parser_new(shell);
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell, "alias g=\"echo GG\"");
+
+	expanded = bacon_parser_expand_variables(parser, "$(echo g)", env);
+	g_assert_cmpstr(expanded, ==, "g");
+	g_free(expanded);
+
+	expanded = bacon_parser_expand_variables(parser,
+	                                         "$(echo \"g is a word\")", env);
+	g_assert_cmpstr(expanded, ==, "g is a word");
+	g_free(expanded);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
 static void
 test_cmdsub_sees_builtin(void)
 {
@@ -1868,6 +1948,12 @@ main(int argc, char *argv[])
 	                test_cmdsub_sees_function);
 	g_test_add_func("/advanced/cmdsub/sees-alias",
 	                test_cmdsub_sees_alias);
+	g_test_add_func("/advanced/alias/expands-in-later-pipeline-stage",
+	                test_alias_expands_in_later_pipeline_stage);
+	g_test_add_func("/advanced/alias/expands-after-semicolon",
+	                test_alias_expands_after_semicolon);
+	g_test_add_func("/advanced/alias/not-expanded-in-argument-or-quotes",
+	                test_alias_not_expanded_in_argument_or_quotes);
 	g_test_add_func("/advanced/cmdsub/sees-builtin",
 	                test_cmdsub_sees_builtin);
 	g_test_add_func("/advanced/cmdsub/sees-variable",

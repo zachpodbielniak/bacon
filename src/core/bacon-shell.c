@@ -712,9 +712,11 @@ bacon_shell_lookup_command(BaconShell   *self,
 static gchar *
 expand_alias(BaconShellPrivate *priv, const gchar *text)
 {
-    const gchar *space;
-    gchar *first_word;
-    const gchar *alias_val;
+    GString *out;
+    const gchar *p;
+    gboolean in_single_quote;
+    gboolean in_double_quote;
+    gboolean at_cmd_pos;
 
     /* Skip leading whitespace */
     while (*text == ' ' || *text == '\t')
@@ -723,21 +725,91 @@ expand_alias(BaconShellPrivate *priv, const gchar *text)
     if (*text == '\0')
         return g_strdup(text);
 
-    /* Extract first word */
-    space = text;
-    while (*space != '\0' && *space != ' ' && *space != '\t')
-        space++;
+    out = g_string_new(NULL);
+    p = text;
+    in_single_quote = FALSE;
+    in_double_quote = FALSE;
+    at_cmd_pos = TRUE;
 
-    first_word = g_strndup(text, (gsize)(space - text));
-    alias_val = g_hash_table_lookup(priv->aliases, first_word);
-    g_free(first_word);
+    /*
+     * An alias is expanded wherever a word sits in *command position*:
+     * the start of the line, or just after an unquoted ';', '|', '||',
+     * '&&' or '&'.  This used to expand only the very first word of the
+     * whole line, so `echo hi | ccount` never expanded ccount and died
+     * with "command not found" while `ccount file` worked.
+     *
+     * Quote state is tracked for the same reason the variable, tilde and
+     * brace expanders track it: this runs before tokenisation, and a
+     * word inside '...' or "..." is not in command position and must be
+     * copied through untouched.
+     */
+    while (*p != '\0') {
+        if (*p == '\'' && !in_double_quote) {
+            in_single_quote = !in_single_quote;
+            g_string_append_c(out, *p);
+            p++;
+            at_cmd_pos = FALSE;
+            continue;
+        }
 
-    if (alias_val != NULL) {
-        /* Replace the first word with the alias expansion */
-        return g_strconcat(alias_val, space, NULL);
+        if (*p == '"' && !in_single_quote) {
+            in_double_quote = !in_double_quote;
+            g_string_append_c(out, *p);
+            p++;
+            at_cmd_pos = FALSE;
+            continue;
+        }
+
+        if (in_single_quote || in_double_quote) {
+            g_string_append_c(out, *p);
+            p++;
+            continue;
+        }
+
+        if (*p == ' ' || *p == '\t') {
+            g_string_append_c(out, *p);
+            p++;
+            continue;
+        }
+
+        if (*p == ';' || *p == '|' || *p == '&') {
+            g_string_append_c(out, *p);
+            p++;
+            at_cmd_pos = TRUE;
+            continue;
+        }
+
+        if (at_cmd_pos) {
+            const gchar *word_end;
+            gchar *word;
+            const gchar *alias_val;
+
+            word_end = p;
+            while (*word_end != '\0' && *word_end != ' ' &&
+                   *word_end != '\t' && *word_end != ';' &&
+                   *word_end != '|' && *word_end != '&' &&
+                   *word_end != '\'' && *word_end != '"')
+                word_end++;
+
+            word = g_strndup(p, (gsize)(word_end - p));
+            alias_val = g_hash_table_lookup(priv->aliases, word);
+
+            if (alias_val != NULL)
+                g_string_append(out, alias_val);
+            else
+                g_string_append(out, word);
+
+            g_free(word);
+            p = word_end;
+            at_cmd_pos = FALSE;
+            continue;
+        }
+
+        g_string_append_c(out, *p);
+        p++;
     }
 
-    return g_strdup(text);
+    return g_string_free(out, FALSE);
 }
 
 /* ---- Variable assignment detection ---- */

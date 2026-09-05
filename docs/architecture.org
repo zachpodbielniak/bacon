@@ -52,7 +52,7 @@ one call to =bacon_shell_run()=. This means:
 
 - =tests/test-*.c= link directly against =libbacon-1.0= and drive
   =BaconShell=, =BaconParser=, etc. as a library, with no subprocess spawning
-  needed for most of the 670 tests.
+  needed for most of the 673 tests.
 - A module (=modules/*.so=) also links against the library and gets the full
   public API through the umbrella header =src/bacon.h= (=src/main.c= and
   every module both =#include <bacon.h>=, never individual headers directly

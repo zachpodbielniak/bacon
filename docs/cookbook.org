@@ -36,7 +36,7 @@ Concretely, bacon is worth reaching for over bash or Python when:
 - *You want typed structured data flowing through a pipeline* (JSON in,
   filter, project, table out) instead of parsing fragile whitespace-split
   text — see =structured_pipeline= below (with an important caveat, see
-  [[*Bug: piping into a module-provided command breaks the previous stage][the pipeline bug]]).
+  [[*Bug: module-provided commands are claimed by typo correction][the interceptor bug]]).
 - *You're building on GObject-based software already* (GTK apps,
   GStreamer pipelines, systemd/D-Bus tooling) and want a shell that
   speaks the same object model, including a plugin system where modules
@@ -73,7 +73,7 @@ exit code.
 | 02 | c-to-shell-pipes             | Piping C stdout into shell tools           | OK |
 | 03 | variables-and-env            | Shell variables, export, env               | OK |
 | 04 | conditionals                 | =&&=, =\vert\vert=, =;= chains             | OK |
-| 05 | aliases                      | =alias=/=unalias=, =type=                  | Partially broken — last line ("pipe into alias") fails, see below |
+| 05 | aliases                      | =alias=/=unalias=, =type=                  | OK |
 | 06 | redirections                 | =>=, =>>=, =2>=, =&>=                      | OK |
 | 07 | glib-string-ops              | GLib string functions from shell context   | OK |
 | 08 | glib-data-structures         | GList/GHashTable in a C block              | OK |
@@ -86,14 +86,14 @@ exit code.
 | 15 | shell-builtins                 | Builtin showcase                          | OK |
 | 16 | practical-sysinfo               | System info dashboard                    | OK |
 | 17 | glib-datetime                   | =GDateTime=                              | OK |
-| 18 | text-processing                 | C string gen piped into unix text tools  | Partially broken — the =awk '{printf ...}'= stage fails, see below |
+| 18 | text-processing                 | C string gen piped into unix text tools  | OK |
 | 19 | encoding                        | Base64, MD5/SHA1/SHA256 via GLib         | OK |
 | 20 | showcase                        | One script touching most features        | OK |
 | 21 | c-variables                     | Persisting C vars across lines            | OK |
 | 22 | c-blocks                        | Multi-line ={ ... }= C blocks             | OK |
 | 23 | structs                         | C structs in a block                     | OK |
 | 24 | glib-containers                 | GList/GHashTable/GPtrArray/GString       | OK |
-| 25 | mixed-c-bash                    | C blocks interleaved with shell           | Partially broken — same =awk= issue as #18 |
+| 25 | mixed-c-bash                    | C blocks interleaved with shell           | OK |
 | 26 | c-functions                     | File-scope C function definitions        | OK |
 | 27 | c-control-flow                  | C =for=/=while=/=switch= outside blocks  | OK |
 | 28 | c-string-processing             | =GString=/=GRegex= manipulation          | OK |
@@ -102,7 +102,7 @@ exit code.
 | 31 | c-math                          | =math.h=, =-lm= auto-linked              | OK |
 | 32 | c-enums-unions                  | Enums/unions at file scope               | OK |
 | 33 | c-callbacks                     | Function pointers, =qsort=, GLib foreach | OK |
-| 34 | structured-pipelines            | =from-json \vert where \vert to-table=  | *Broken* — every stage fails, see below |
+| 34 | structured-pipelines            | =from-json \vert where \vert to-table=  | Partially broken — stages resolve, but =select= is still claimed by typo correction and no data reaches stdout |
 | 35 | gobject-introspection           | =gi= command (GIRepository)              | *Broken* — =gi= is never reached, see below |
 | 36 | dbus-integration                 | =dbus= command                          | *Broken* — =dbus= is never reached, see below |
 | 37 | error-recovery                   | Typo correction ("Did you mean...?")    | OK (by design — see note) |
@@ -243,16 +243,11 @@ out to =uptime=/=free= — exactly the "C where it's better, shell where
 it's better" mix bacon is for.
 
 =18-text-processing.strip= and =25-mixed-c-bash.strip= both pipe a C-block
-report into =awk '{printf "%-10s...", $1, $4, $11}'= to format columns,
-and both fail identically:
-
-#+begin_example
-awk: cmd. line:1: printf "%-10s %5s%% %s\n"
-awk: cmd. line:1: ^ syntax error
-#+end_example
-
-This is not an awk problem — see [[*Bug: brace expansion runs inside single quotes]]
-below for the root cause and a working substitute.
+report into =awk '{printf "%-10s...", $1, $4, $11}'= to format columns.
+Both used to die with =awk: syntax error=, because brace expansion ran
+inside the single-quoted awk program and split it into four words. That
+is fixed (see [[*Fixed: brace expansion ran inside quotes]]); both scripts now
+format their columns correctly.
 
 ** Modules and advanced features (34–40)
 
@@ -379,39 +374,80 @@ a b c
 Regression tests live in =tests/test-parser-expansion.c= under
 =/parser/brace/single-quoted-*= and =/parser/brace/double-quoted-literal=.
 
-*** Bug: piping into a module-provided command breaks the previous stage
+*** Fixed: aliases in a later pipeline stage
 
-Any pipeline where a later stage resolves through an alias or a
-command-interceptor module (rather than a plain builtin/=$PATH= lookup)
-causes the *earlier* stage's command to fail to resolve, even when that
-earlier stage works perfectly on its own:
+Two separate defects combined here, and the first hid the second.
+
+Alias expansion only ever ran on the first word of a line, so an alias
+used as anything but the leading command was never expanded:
+
+#+begin_src sh
+$ ./build/release/bacon --norc -c 'alias ccount="wc -c"'  # (on a prior line)
+$ echo hi | ccount
+bacon: command not found: echo     # <- blames the wrong command
+#+end_src
+
+The misleading name came from the second defect: the =typo_correction=
+and =command_not_found= modules both read =stages[0]= when reporting a
+"command not found", rather than the stage that actually failed. So a
+failure in *any* stage was reported against the *first* stage's command.
+
+Both are fixed. ~expand_alias()~ now expands a word in any command
+position --- line start, or after an unquoted =;=, =|=, =||=, =&&= or
+=&= --- while tracking quote state so an alias name inside ='...'= or
+="..."= stays literal, and both modules now locate the failing stage
+(the first one with no executable resolved) instead of assuming stage
+zero.
+
+#+begin_src sh
+$ ./build/release/bacon --norc -c 'echo hi | nosuchcmd'
+bacon: command not found: nosuchcmd      # names the real culprit
+#+end_src
+
+=data/examples/05-aliases.strip= now runs to completion, its last line
+(=echo "how many bytes?" | ccount=) printing =16=.
+
+Note that an alias defined and used on the *same* line still will not
+expand:
 
 #+begin_src sh
 $ ./build/release/bacon --norc -c 'alias mycat="cat"; echo hi | mycat'
-bacon: command not found: echo
-Did you mean one of these?
-  1) echo
-  2) gecho
-  3) exch
+bacon: command not found: mycat
 #+end_src
 
-=echo= is a normal builtin and works everywhere else. Swap in any real
-external command and it still breaks:
+That is not a bug --- bash behaves identically, because alias
+definitions take effect for *subsequent* lines, not within the line
+being parsed. Define aliases on their own line, as
+=05-aliases.strip= does.
+
+*** Bug: module-provided commands are claimed by typo correction
+
+Distinct from the alias bug above, and still open. =gi=, =dbus=, =http=
+and the =structured_pipeline= verbs are *command interceptors*, not
+aliases. The core dispatches the error hook chain when a name fails
+ordinary lookup, and =typo_correction= claims that error --- returning
+=TRUE= unconditionally whenever it finds any near-match candidate ---
+before the command-interceptor dispatch ever runs. The owning module
+never gets a chance to handle its own command:
 
 #+begin_src sh
-$ ./build/release/bacon --norc -c 'alias mycat="cat"; ls | mycat'
-bacon: command not found: ls
+$ ./build/release/bacon --norc data/examples/35-gobject-introspection.strip
+bacon: command not found: gi
 #+end_src
 
-This is exactly why =data/examples/05-aliases.strip='s last line
-(=echo "how many bytes?" | ccount=, where =ccount= is an alias for
-=wc -c=) fails, and why every line of =34-structured-pipelines.strip=
-fails (=from-json=, =where=, =select=, =to-table= are module-intercepted
-commands, not aliases, but trigger the identical symptom). *Workaround:
-avoid piping into an alias or module command; write a file and have the
-module command read the file directly* (structured_pipeline commands
-all read stdin, so redirect a file to stdin with =<= instead of piping,
-which sidesteps the multi-stage pipeline path entirely).
+This is why =35-gobject-introspection.strip=,
+=36-dbus-integration.strip= and =40-http-client.strip= are still
+unusable, and why =select= still fails in
+=34-structured-pipelines.strip=. *Workaround: none from the script
+side* --- the interceptor never runs. Removing =typo_correction.so=
+from the module directory restores the module commands.
+
+Fixing the stage-reporting bug above narrowed this: a module command
+used as a *later* pipeline stage is no longer pre-empted by a
+near-match against stage zero's name, so =from-json=, =where= and
+=to-table= now resolve. A module command whose own name has a
+near-match on =$PATH= (=select=, =gi=, =http=, =dbus=) is still
+claimed.
 
 *** Bug: `set -euo pipefail` (the bash idiom) does not parse
 
