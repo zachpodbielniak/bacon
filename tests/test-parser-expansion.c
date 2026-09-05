@@ -314,6 +314,106 @@ test_brace_with_prefix(void)
 	g_object_unref(shell);
 }
 
+/*
+ * Brace expansion must not fire inside quotes.  bash expands only an
+ * unquoted {a,b}; both '{a,b}' and "{a,b}" are literal.  Before this was
+ * fixed, a single-quoted awk program or JSON literal was split into
+ * several words with the braces stripped.
+ */
+static void
+test_brace_single_quoted_literal(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	gchar *result;
+
+	shell = make_shell();
+	parser = make_parser(shell);
+
+	result = bacon_parser_expand_braces(parser, "'{a,b,c}'");
+	g_assert_cmpstr(result, ==, "'{a,b,c}'");
+	g_free(result);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_brace_double_quoted_literal(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	gchar *result;
+
+	shell = make_shell();
+	parser = make_parser(shell);
+
+	result = bacon_parser_expand_braces(parser, "\"{a,b,c}\"");
+	g_assert_cmpstr(result, ==, "\"{a,b,c}\"");
+	g_free(result);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_brace_single_quoted_awk_program(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	gchar *result;
+
+	shell = make_shell();
+	parser = make_parser(shell);
+
+	result = bacon_parser_expand_braces(
+	        parser, "awk '{printf \"%-10s %5s\", $1, $4}'");
+	g_assert_cmpstr(result, ==,
+	                "awk '{printf \"%-10s %5s\", $1, $4}'");
+	g_free(result);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+static void
+test_brace_single_quoted_json_literal(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	gchar *result;
+
+	shell = make_shell();
+	parser = make_parser(shell);
+
+	result = bacon_parser_expand_braces(
+	        parser, "'[{\"name\":\"a\",\"age\":30}]'");
+	g_assert_cmpstr(result, ==, "'[{\"name\":\"a\",\"age\":30}]'");
+	g_free(result);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
+/* An unquoted brace beside a quoted one must still expand. */
+static void
+test_brace_unquoted_still_expands_next_to_quoted(void)
+{
+	BaconShell *shell;
+	BaconParser *parser;
+	gchar *result;
+
+	shell = make_shell();
+	parser = make_parser(shell);
+
+	result = bacon_parser_expand_braces(parser, "'{x,y}' {a,b}");
+	g_assert_cmpstr(result, ==, "'{x,y}' a b");
+	g_free(result);
+
+	g_object_unref(parser);
+	g_object_unref(shell);
+}
+
 /* ==== History Expansion ==== */
 
 static void
@@ -1542,6 +1642,16 @@ main(int argc, char **argv)
 	                test_brace_unmatched_passthrough);
 	g_test_add_func("/parser/brace/with-prefix",
 	                test_brace_with_prefix);
+	g_test_add_func("/parser/brace/single-quoted-literal",
+	                test_brace_single_quoted_literal);
+	g_test_add_func("/parser/brace/double-quoted-literal",
+	                test_brace_double_quoted_literal);
+	g_test_add_func("/parser/brace/single-quoted-awk-program",
+	                test_brace_single_quoted_awk_program);
+	g_test_add_func("/parser/brace/single-quoted-json-literal",
+	                test_brace_single_quoted_json_literal);
+	g_test_add_func("/parser/brace/unquoted-still-expands-next-to-quoted",
+	                test_brace_unquoted_still_expands_next_to_quoted);
 
 	/* History expansion */
 	g_test_add_func("/parser/history/bang-bang",

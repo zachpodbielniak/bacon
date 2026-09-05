@@ -2732,6 +2732,8 @@ bacon_parser_expand_braces(BaconParser  *self,
     GString *result;
     const gchar *p;
     const gchar *end;
+    gboolean in_single_quote;
+    gboolean in_double_quote;
 
     g_return_val_if_fail(BACON_IS_PARSER(self), NULL);
     g_return_val_if_fail(text != NULL, NULL);
@@ -2743,8 +2745,43 @@ bacon_parser_expand_braces(BaconParser  *self,
     result = g_string_new(NULL);
     p = text;
     end = text + strlen(text);
+    in_single_quote = FALSE;
+    in_double_quote = FALSE;
 
     while (p < end) {
+        /*
+         * Quote state, tracked the way bacon_parser_expand_variables()
+         * and expand_tilde() already track it.  This expander tracked
+         * none, so '{a,b,c}' was split into three words and a
+         * single-quoted awk program or JSON literal --- '{printf "%s",
+         * $1}', '[{"name":"a"}]' --- arrived at the command mangled.
+         *
+         * Unlike variable expansion, brace expansion is suppressed
+         * inside "..." as well: bash prints both "{a,b}" and '{a,b}'
+         * literally, and only expands an unquoted {a,b}.  That is why
+         * this function suppresses on either quote while
+         * expand_variables() deliberately keeps expanding inside "...".
+         */
+        if (*p == '\'' && !in_double_quote) {
+            in_single_quote = !in_single_quote;
+            g_string_append_c(result, *p);
+            p++;
+            continue;
+        }
+
+        if (*p == '"' && !in_single_quote) {
+            in_double_quote = !in_double_quote;
+            g_string_append_c(result, *p);
+            p++;
+            continue;
+        }
+
+        if (in_single_quote || in_double_quote) {
+            g_string_append_c(result, *p);
+            p++;
+            continue;
+        }
+
         if (*p == '{') {
             const gchar *close;
             const gchar *brace_start;
