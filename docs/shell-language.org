@@ -186,57 +186,40 @@ b
 c
 #+end_example
 
-** A consequence worth knowing: expansion runs once, over the whole line, before any stage executes
+** Expansion happens per statement
 
-This is the single most important architectural fact about bacon's
-expansion pipeline, and it is *not* mentioned in README.org or CLAUDE.md.
-Variable expansion, tilde expansion, and glob expansion each run exactly
-once over the complete raw text handed to =bacon_shell_execute_line()=
-— which, for one line typed at the REPL, one =;=-joined one-liner passed
-to =-c=, or one loop-body string, is everything up to the next newline
-or the end of that call. They run *before* the line is split into
-separate pipelines and *before any of those pipelines execute*.
-
-In bash, each simple command in a =;=-separated (or =&&=/=||=-separated)
-sequence is expanded and executed in turn, so a later command sees the
-effects — =cd=, =export=, variable assignment — of an earlier one on the
-same line. In bacon, a later command in that same sequence is expanded
-using the state that existed *before the whole line started running*.
-
-Verified — a =cd= earlier in the same line does not affect a glob later
-in the *same* line:
+A line holding several statements is split at top-level =;=, =&&= and
+=||= *before* expansion, and each statement is then expanded immediately
+before it runs. A later statement therefore sees what an earlier one
+did --- a =cd=, an =export=, an assignment:
 
 #+begin_example
-$ mkdir -p /tmp/gt2 && touch /tmp/gt2/z.dat
+$ bacon --norc -c 'true; X=1; echo "[$X]"'
+[1]
 $ bacon --norc -c 'cd /tmp/gt2; echo *.dat'
-*.dat
+z.dat
 #+end_example
 
-(=*.dat= comes back as the literal, unmatched pattern — bash would print
-=z.dat=. Splitting the two statements across separate lines, so each gets
-its own =execute_line()= call, works correctly — see
-=bacon_shell_execute_lines()=.)
+This was not always so. Expansion used to run exactly once over the
+whole raw line before any of it executed, so the second example printed
+the literal =*.dat= and the first printed =[]=: every statement was
+expanded against the state that existed before the line began. That is
+the single most common way a bacon one-liner used to differ from bash,
+and it is fixed.
 
-Same story for variables — an =export= earlier in a one-liner is invisible
-to a =$VAR= reference later in that *same* call:
+Two details of the split are worth knowing:
 
-#+begin_example
-$ bacon --norc -c 'export X=1; echo $X'
-(no output)
-$ printf 'export X=1\necho $X\n' > /tmp/exp.sh && bacon --norc /tmp/exp.sh
-1
-#+end_example
+- Separators inside quotes, =$(...)=, =((...))=, =[[...]]= and ={...}=
+  are not statement boundaries, and =;;= is left alone for =case=. A
+  single =|= (pipe) or =&= (background) is not a split point either ---
+  only the doubled forms.
+- A line containing a compound keyword (=if=, =for=, =while=, =until=,
+  =case=, =do=, =done=, ...) is *not* split, because those constructs own
+  their internal =;= and are handled by the compound-command path
+  before this point. =for i in 1 2; do echo $i; done= is one statement.
 
-Loop bodies are unaffected because each iteration is its own
-=execute_line()= call (see above), and the REPL/script line reader is
-unaffected because each physical line (in the cases where multi-line
-compounds work at all — see the divergence entry on multi-line
-compounds in script files, below) is its own call too. The
-failure mode is specifically *multiple statements packed into one
-=execute_line()= invocation* via =;=, =&&=, =||=, or an embedded
-newline inside a single =-c= argument.
-
-* Variable Expansion
+Within a single simple command, expansion still happens once, which is
+what you want: =echo $a $b= expands both from the same state.
 
 ** Basic forms
 
@@ -1201,12 +1184,11 @@ it will bite:
    single physical line with =;= separating clauses — do not spread
    =do=/=then=/=fi=/=done=/=esac= across separate lines.**
 
-3. **Expansion runs once over the whole multi-statement line, before
-   any of it executes** (see the note above, under *The Expansion
-   Pipeline*). A =cd=, =export=, or assignment earlier in a =;=/=&&=-joined
-   one-liner is invisible to variable/glob expansion later in that same
-   line. Splitting statements across separate lines/=execute_line()=
-   calls avoids this.
+3. *(Fixed.)* Expansion used to run once over the whole
+   multi-statement line before any of it executed, so a later statement
+   could not see an earlier one's =cd=, =export= or assignment. Lines are
+   now split into statements before expansion and each expands at its own
+   execution time.
 
 4. *(Fixed.)* =case $VAR in ...= now matches. The subject was
    compared unexpanded, so it never matched any arm, including =*)=. It

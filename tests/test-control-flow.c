@@ -1320,6 +1320,118 @@ test_builtin_line_is_not_c(void)
 	g_object_unref(shell);
 }
 
+
+/* ==== Per-statement expansion ====
+ *
+ * Expansion used to run once over the whole line before anything in it
+ * executed, so a later statement could not see an earlier one's effect:
+ * `true; X=1; echo $X` printed empty and `cd /tmp; pwd` reported the
+ * old directory. A multi-statement line is now split at top-level
+ * `;`/`&&`/`||` before expansion, and each statement expands at its own
+ * execution time.
+ */
+
+static void
+test_statement_sees_earlier_assignment(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	/* The assignment is not the first statement, so the head-of-line
+	 * assignment path does not apply -- this is the general case. */
+	bacon_shell_execute_line(shell,
+		"true; BACON_SEQ_V=late; export BACON_SEQ_SEEN=$BACON_SEQ_V");
+
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_SEQ_SEEN"),
+	                ==, "late");
+
+	g_object_unref(shell);
+}
+
+static void
+test_and_or_short_circuit(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell, "true && export BACON_SC_AND=ran");
+	bacon_shell_execute_line(shell, "false && export BACON_SC_AND_NOT=ran");
+	bacon_shell_execute_line(shell, "false || export BACON_SC_OR=ran");
+	bacon_shell_execute_line(shell, "true || export BACON_SC_OR_NOT=ran");
+
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_SC_AND"), ==, "ran");
+	g_assert_null(bacon_environment_get(env, "BACON_SC_AND_NOT"));
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_SC_OR"), ==, "ran");
+	g_assert_null(bacon_environment_get(env, "BACON_SC_OR_NOT"));
+
+	g_object_unref(shell);
+}
+
+/* A separator inside quotes is not a statement boundary. */
+static void
+test_quoted_separator_does_not_split(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell, "export BACON_QSEP=\"a;b\"");
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_QSEP"), ==, "a;b");
+
+	bacon_shell_execute_line(shell, "export BACON_QSEP2=\"x && y\"");
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_QSEP2"), ==, "x && y");
+
+	g_object_unref(shell);
+}
+
+/* Compound commands own their internal `;` and must not be split. */
+static void
+test_compound_on_one_line_not_split(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell,
+		"for i in one two; do export BACON_SPLIT_LOOP=$i; done");
+
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_SPLIT_LOOP"),
+	                ==, "two");
+
+	g_object_unref(shell);
+}
+
+/* `exit` must stop the rest of the statement list. */
+static void
+test_exit_stops_statement_list(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell,
+		"export BACON_EXITSEQ_A=ran; exit 3; "
+		"export BACON_EXITSEQ_B=ran");
+
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_EXITSEQ_A"),
+	                ==, "ran");
+	g_assert_null(bacon_environment_get(env, "BACON_EXITSEQ_B"));
+
+	g_object_unref(shell);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1458,6 +1570,18 @@ main(int argc, char **argv)
 	                test_assignment_in_loop_body);
 	g_test_add_func("/control/detect/builtin-line-is-not-c",
 	                test_builtin_line_is_not_c);
+
+	/* Per-statement expansion */
+	g_test_add_func("/control/seq/sees-earlier-assignment",
+	                test_statement_sees_earlier_assignment);
+	g_test_add_func("/control/seq/and-or-short-circuit",
+	                test_and_or_short_circuit);
+	g_test_add_func("/control/seq/quoted-separator-not-split",
+	                test_quoted_separator_does_not_split);
+	g_test_add_func("/control/seq/compound-one-line-not-split",
+	                test_compound_on_one_line_not_split);
+	g_test_add_func("/control/seq/exit-stops-list",
+	                test_exit_stops_statement_list);
 
 	return g_test_run();
 }

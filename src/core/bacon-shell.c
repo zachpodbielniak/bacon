@@ -4420,6 +4420,195 @@ find_matching_paren(const gchar *text)
 	return NULL;
 }
 
+/* Operator joining one top-level statement to the next. */
+typedef enum {
+    STMT_OP_SEQ = 0,   /* ;  or end of line */
+    STMT_OP_AND,       /* && */
+    STMT_OP_OR         /* || */
+} StatementOp;
+
+typedef struct {
+    gchar       *text;
+    StatementOp  prev_op;  /* operator that preceded this statement */
+} Statement;
+
+/*
+ * line_has_compound_keyword:
+ *
+ * TRUE if @line contains if/for/while/until/case as a bare word.
+ *
+ * Those constructs carry their own internal `;` and are handled by
+ * try_compound_command(), so per-statement splitting must leave such
+ * lines alone rather than tear `for i in 1 2; do ...; done` into
+ * fragments.
+ */
+static gboolean
+line_has_compound_keyword(const gchar *line)
+{
+    static const gchar * const kws[] = {
+        "if", "then", "elif", "else", "fi",
+        "for", "while", "until", "do", "done",
+        "case", "esac", "function", NULL
+    };
+    const gchar *p;
+
+    p = line;
+    while (*p != '\0') {
+        const gchar *start;
+        gsize len;
+        guint i;
+
+        while (*p != '\0' && !g_ascii_isalpha(*p))
+            p++;
+        if (*p == '\0')
+            break;
+
+        start = p;
+        while (g_ascii_isalnum(*p) || *p == '_')
+            p++;
+        len = (gsize)(p - start);
+
+        for (i = 0; kws[i] != NULL; i++) {
+            if (strlen(kws[i]) == len &&
+                strncmp(start, kws[i], len) == 0)
+                return TRUE;
+        }
+    }
+
+    return FALSE;
+}
+
+/*
+ * split_top_level_statements:
+ *
+ * Splits @line into statements at top-level `;`, `&&` and `||`,
+ * recording which operator preceded each so the caller can
+ * short-circuit.  Quotes, backslashes, $(...), ((...)), [[...]] and
+ * {...} are respected, `;;` is left alone, and a single `|` (pipe) or
+ * `&` (background) is *not* a split point.
+ *
+ * Returns %NULL when the line holds a single statement, so the caller
+ * can take its ordinary path.
+ *
+ * Returns: (nullable) (element-type Statement): array of statements,
+ *   or %NULL. Free with the caller's loop + g_array_unref().
+ */
+static GArray *
+split_top_level_statements(const gchar *line)
+{
+    GArray *parts;
+    GString *cur;
+    const gchar *p;
+    StatementOp pending;
+    gint paren = 0;
+    gint bracket = 0;
+    gint brace = 0;
+    gboolean in_squote = FALSE;
+    gboolean in_dquote = FALSE;
+
+    parts = g_array_new(FALSE, TRUE, sizeof(Statement));
+    cur = g_string_new(NULL);
+    pending = STMT_OP_SEQ;
+
+    p = line;
+    while (*p != '\0') {
+        gchar c = *p;
+
+        if (c == '\\' && !in_squote && p[1] != '\0') {
+            g_string_append_c(cur, c);
+            g_string_append_c(cur, p[1]);
+            p += 2;
+            continue;
+        }
+        if (in_squote) {
+            g_string_append_c(cur, c);
+            if (c == '\'')
+                in_squote = FALSE;
+            p++;
+            continue;
+        }
+        if (in_dquote) {
+            g_string_append_c(cur, c);
+            if (c == '"')
+                in_dquote = FALSE;
+            p++;
+            continue;
+        }
+        if (c == '\'') { in_squote = TRUE; g_string_append_c(cur, c); p++; continue; }
+        if (c == '"')  { in_dquote = TRUE; g_string_append_c(cur, c); p++; continue; }
+
+        if (c == '[' && p[1] == '[') {
+            bracket++; g_string_append_c(cur, c); g_string_append_c(cur, p[1]); p += 2; continue;
+        }
+        if (c == ']' && p[1] == ']' && bracket > 0) {
+            bracket--; g_string_append_c(cur, c); g_string_append_c(cur, p[1]); p += 2; continue;
+        }
+        if (c == '(') { paren++; g_string_append_c(cur, c); p++; continue; }
+        if (c == ')' && paren > 0) { paren--; g_string_append_c(cur, c); p++; continue; }
+        if (c == '{') { brace++; g_string_append_c(cur, c); p++; continue; }
+        if (c == '}' && brace > 0) { brace--; g_string_append_c(cur, c); p++; continue; }
+
+        /* `;;` is the case terminator. */
+        if (c == ';' && p[1] == ';') {
+            g_string_append_c(cur, c); g_string_append_c(cur, p[1]); p += 2; continue;
+        }
+
+        if (paren == 0 && bracket == 0 && brace == 0) {
+            StatementOp next_op;
+            gsize oplen;
+
+            next_op = STMT_OP_SEQ;
+            oplen = 0;
+
+            if (c == ';') {
+                oplen = 1;
+            } else if (c == '&' && p[1] == '&') {
+                next_op = STMT_OP_AND;
+                oplen = 2;
+            } else if (c == '|' && p[1] == '|') {
+                next_op = STMT_OP_OR;
+                oplen = 2;
+            }
+
+            if (oplen > 0) {
+                Statement st;
+
+                st.text = g_strdup(cur->str);
+                st.prev_op = pending;
+                g_array_append_val(parts, st);
+                g_string_truncate(cur, 0);
+                pending = next_op;
+                p += oplen;
+                continue;
+            }
+        }
+
+        g_string_append_c(cur, c);
+        p++;
+    }
+
+    {
+        Statement st;
+
+        st.text = g_strdup(cur->str);
+        st.prev_op = pending;
+        g_array_append_val(parts, st);
+    }
+    g_string_free(cur, TRUE);
+
+    /* Only interesting if it really split. */
+    if (parts->len < 2) {
+        guint i;
+
+        for (i = 0; i < parts->len; i++)
+            g_free(g_array_index(parts, Statement, i).text);
+        g_array_unref(parts);
+        return NULL;
+    }
+
+    return parts;
+}
+
 /*
  * split_top_level_semicolons:
  * @body: a command-group body (e.g. the text between ( and ) or
@@ -5601,6 +5790,81 @@ bacon_shell_execute_line(BaconShell   *self,
             priv->last_exit_code = compound_exit;
             g_free(expanded);
             return compound_exit;
+        }
+    }
+
+    /*
+     * Split a multi-statement line and run each statement separately.
+     *
+     * Expansion below operates on the whole line at once, so everything
+     * after a `;` was expanded before anything before it had run:
+     * `true; X=1; echo $X` printed empty because $X was substituted
+     * while X was still unset, and `cd /tmp; pwd` reported the old
+     * directory. Splitting here -- before expansion, after compound
+     * detection -- gives each statement its own expansion at its own
+     * execution time, which is what every other shell does.
+     *
+     * Lines carrying a compound keyword are left alone: if/for/while/
+     * until/case own their internal `;` and are handled above, so
+     * tearing them apart here would produce fragments.
+     */
+    if (!line_has_compound_keyword(expanded)) {
+        GArray *stmts;
+
+        stmts = split_top_level_statements(expanded);
+        if (stmts != NULL) {
+            guint si;
+            gint rc;
+            gboolean stmt_was_running;
+
+            /*
+             * Mark the shell running while the list executes, the same
+             * way execute_lines() does.  In -c mode this flag is FALSE
+             * to begin with -- only the REPL sets it -- so using it
+             * directly as the loop guard would stop after the first
+             * statement.  Setting it here makes `exit` and errexit
+             * observable without breaking the ordinary case.
+             */
+            stmt_was_running = priv->running;
+            priv->running = TRUE;
+            rc = priv->last_exit_code;
+
+            for (si = 0; si < stmts->len; si++) {
+                Statement *st;
+                const gchar *body;
+
+                st = &g_array_index(stmts, Statement, si);
+
+                body = st->text;
+                while (*body == ' ' || *body == '\t' || *body == '\n')
+                    body++;
+
+                if (*body == '\0')
+                    continue;
+
+                /* Short-circuit on && / || using the previous result. */
+                if (st->prev_op == STMT_OP_AND && rc != 0)
+                    continue;
+                if (st->prev_op == STMT_OP_OR && rc == 0)
+                    continue;
+
+                rc = bacon_shell_execute_line(self, body);
+
+                if (!priv->running)
+                    break;
+            }
+
+            for (si = 0; si < stmts->len; si++)
+                g_free(g_array_index(stmts, Statement, si).text);
+            g_array_unref(stmts);
+
+            /* Leave a deliberate stop standing; otherwise restore. */
+            if (priv->running)
+                priv->running = stmt_was_running;
+
+            g_free(expanded);
+            priv->last_exit_code = rc;
+            return rc;
         }
     }
 
