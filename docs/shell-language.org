@@ -566,6 +566,30 @@ $ bacon --norc -c 'echo {A..C}'
 A B C
 #+end_example
 
+** Quoting suppresses brace expansion
+
+Brace expansion fires only on an *unquoted* brace group. Both
+=\'...\'= and ="..."= make it literal, matching bash:
+
+#+begin_example
+$ bacon --norc -c "printf '[%s]\n' '{a,b,c}'"
+[{a,b,c}]
+$ bacon --norc -c 'echo "{a,b,c}"'
+{a,b,c}
+$ bacon --norc -c 'echo {a,b,c}'
+a b c
+#+end_example
+
+Note this differs from variable expansion, which *does* still expand
+inside ="..."= (see [[*Quoting][Quoting]]). The asymmetry is bash's, not an accident:
+="$HOME"= interpolates, ="{a,b}"= does not.
+
+This matters for any argument you quote precisely to protect it — an
+=awk= program like ='{print $1}'=, or an inline JSON literal. Earlier
+versions expanded braces regardless of quoting and split such arguments
+into several words; =bacon_parser_expand_braces()= now tracks quote
+state the way the other expanders do.
+
 * History Expansion
 
 Implemented and directly unit-tested against =bacon_parser_expand_history()=

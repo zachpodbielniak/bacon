@@ -345,10 +345,10 @@ liability for module commands with typo-shaped names.
 These were root-caused with gdb and =strace= while building the examples
 above, not guessed at. Reproductions use =./build/release/bacon --norc=.
 
-*** Bug: brace expansion runs inside single quotes
+*** Fixed: brace expansion ran inside quotes
 
-CLAUDE.md documents (and every other expander in the parser honors) that
-"Inside =\'...\'= nothing expands." Brace expansion is the one exception:
+Brace expansion used to be the one expander in the parser that did not
+honor "inside =\'...\'= nothing expands":
 
 #+begin_src sh
 $ ./build/release/bacon --norc -c "printf '[%s]\n' '{a,b,c}'"
@@ -357,25 +357,27 @@ $ ./build/release/bacon --norc -c "printf '[%s]\n' '{a,b,c}'"
 [c]
 #+end_src
 
-instead of the single literal argument =[{a,b,c}]=. This is exactly what
-breaks the =awk= examples above — the awk program
-='{printf "%-10s %5s%% %s\n", $1, $4, $11}'= gets shredded on its commas
-before it ever reaches =awk=:
+instead of the single literal argument =[{a,b,c}]=. That shredded any
+single-quoted =awk= program on its commas before =awk= ever saw it, and
+mangled inline JSON literals the same way, which is most of why the
+=awk= examples and =34-structured-pipelines.strip= misbehaved.
+
+This is now fixed --- =bacon_parser_expand_braces()= tracks quote state
+the way the variable, tilde and history expanders already did. Brace
+expansion is suppressed inside both =\'...\'= and ="..."=, matching bash,
+which expands only an unquoted ={a,b}=:
 
 #+begin_src sh
-$ strace -f -e trace=execve ./build/release/bacon --norc -c \
-    "echo x | awk '{printf \"%-10s %5s%% %s\n\", \$1, \$4, \$11}'"
-execve("/usr/sbin/awk", ["awk",
-  "printf \"%-10s %5s%% %s\\n\"", " $1", " $4", " $11"], ...)
+$ ./build/release/bacon --norc -c "printf '[%s]\n' '{a,b,c}'"
+[{a,b,c}]
+$ ./build/release/bacon --norc -c 'echo "{a,b,c}"'
+{a,b,c}
+$ ./build/release/bacon --norc -c 'echo {a,b,c}'
+a b c
 #+end_src
 
-=awk= receives four broken arguments instead of one program. The same
-bug mangles inline JSON literals — ='[{"name":"alice","age":30}]'=
-becomes two garbled words instead of one string, which is most of why
-=34-structured-pipelines.strip= is unusable with literal JSON on the
-command line. *Workaround: put the awk program or JSON in a file and
-read it, never inline it in single quotes containing a brace group.*
-See the [[*JSON/YAML parsing via structured_pipeline (with a workaround)][structured_pipeline recipe]] below.
+Regression tests live in =tests/test-parser-expansion.c= under
+=/parser/brace/single-quoted-*= and =/parser/brace/double-quoted-literal=.
 
 *** Bug: piping into a module-provided command breaks the previous stage
 
@@ -979,11 +981,11 @@ work.
   ships on the target box. bacon is a specific binary you must build and
   install; a bash/POSIX script is closer to "runs everywhere."
 - *Your script is mostly text munging with no numeric hot loop.* Real
-  =sed=/=awk=/=jq=/=grep= are more concise and battle-tested for that,
-  and — as documented above — =awk= one-liners containing a brace group
-  and JSON literals piped through =structured_pipeline= currently hit
-  real parser bugs in bacon. Don't fight the tool; use plain external
-  =awk=/=jq= for that slice of the script.
+  =sed=/=awk=/=jq=/=grep= are more concise and battle-tested for that.
+  (Single-quoted =awk= programs and JSON literals containing brace
+  groups used to be corrupted by brace expansion; that is fixed, but
+  plain external =awk=/=jq= is still the better tool for that slice of
+  a script.)
 - *You need real multi-line shell control flow* (=if=/=while=/=for=/=case=
   spread across several lines, the way virtually every real shell script
   is written) in a script file or piped input — this is currently broken
