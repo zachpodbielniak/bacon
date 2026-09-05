@@ -3,6 +3,11 @@
 
 * What it is
 
+The server does not filter by file extension --- the editor decides which
+documents to send it. bacon scripts conventionally use =.strip=, and
+=.bacon=, =.bcon= and =.bcn= are recognised by the bundled editor
+integration; register whichever your editor uses against this server.
+
 A =.strip= file mixes two languages in one document: shell text and
 literal C (either bare C statements auto-detected between shell lines, or
 explicit ={ ... }= blocks). A generic language server can only speak one

@@ -100,34 +100,34 @@ precedence chain above:
   builtin; it cannot run an external command.
 - =command [-v|-V] NAME [args...]=
   (=src/commands/bacon-command-command.c=) bypasses aliases and
-  functions the other way: it resolves =NAME= with
-  =g_find_program_in_path()= and forks/execs it directly. Unlike
-  bash's =command=, **it never consults the builtins table at all** ---
-  =command cd /tmp= or =command export FOO=bar= does not run the =cd=
-  or =export= builtin; it tries (and normally fails) to find an
-  external program named =cd= or =export= on =$PATH=. This is a real
-  behavioral divergence from POSIX/bash =command=, which still runs
-  builtins and only skips functions/aliases. =-v= prints the resolved
-  path (or nothing + exit 1 if unresolved); =-V= prints
-  =NAME is PATH= / =NAME: not found=.
-- =type NAME [NAME...]= (=src/commands/bacon-type-command.c=) reports
-  whether a name is an alias, a builtin, or found on =$PATH= --- see
-  the bug noted below: its builtin check does **not** use the real
-  builtins table.
+  functions, but still runs builtins, as POSIX and bash require: it
+  checks the builtins table first and only then resolves =NAME= with
+  =g_find_program_in_path()=. So =command cd /tmp= runs the =cd=
+  builtin and does change the shell's directory. =-v= prints the
+  resolved path, or the name for a builtin; =-V= prints
+  =NAME is PATH= / =NAME is a shell builtin= / =NAME: not found=.
 
-*Bug:* =type='s =is_builtin()= (line 26) checks a hand-maintained,
-stale array of only ten names --- =cd=, =export=, =alias=, =source=,
-=.=, =history=, =jobs=, =type=, =set=, =exit= --- instead of querying
-=bacon_shell_foreach_builtin()= like =builtin= does. Every other
-builtin (=echo=, =printf=, =declare=, =read=, =test=, ...) is
-misreported:
+  (It used to resolve through =$PATH= only, so =command cd= ran
+  =/usr/bin/cd= --- which cannot change the shell's directory --- and
+  =command -v cd= printed nothing.)
+- =type NAME [NAME...]= (=src/commands/bacon-type-command.c=) reports
+  whether a name is an alias, a builtin, or found on =$PATH=. It asks
+  the shell through =bacon_shell_get_builtin()=, so it reports what
+  would actually run:
 
 #+begin_src sh
-$ bacon --norc -c 'type echo; type declare; type cd'
-echo is /usr/sbin/echo          # wrong: echo is a builtin, not this external
-type: declare: not found        # wrong: declare is a builtin
-cd is a shell builtin           # correct (cd is in the stale list)
+$ bacon --norc -c 'type echo; type declare; type mapfile; type ls'
+echo is a shell builtin
+declare is a shell builtin
+mapfile is a shell builtin
+ls is /usr/sbin/ls
 #+end_src
+
+  (=type= used to compare against a hand-maintained array of ten names
+  that had drifted badly. =type printf= reported =/usr/sbin/printf=
+  while the *builtin* is what actually ran, and =type mapfile= said
+  "not found" for a registered builtin --- a wrong answer from the very
+  command you use to check.)
 
 * Quick reference
 
@@ -1128,28 +1128,29 @@ alias ll='ls -la'
 *Synopsis:* =type name [name ...]=
 (=src/commands/bacon-type-command.c:49=)
 
-*Description:* Checks, in order: alias, then "builtin" (see the bug
-below), then =$PATH= via =g_find_program_in_path()=.
-
-*Bug, verified live:* =is_builtin()= (=bacon-type-command.c:26-29,
-59-69=) checks a hand-maintained, stale array of only ten names —
-=cd=, =export=, =alias=, =source=, =.=, =history=, =jobs=, =type=,
-=set=, =exit= — instead of querying the real builtins table the way
-the =builtin= command does. Every other registered builtin is
-misreported, usually falling through to a =$PATH= lookup:
+*Description:* Checks, in order: alias, then the registered builtins
+table via =bacon_shell_get_builtin()=, then =$PATH= via
+=g_find_program_in_path()=.
 
 #+begin_src sh
-$ bacon --norc -c 'type echo; type declare; type cd'
-echo is /usr/sbin/echo          # wrong: echo IS a builtin
-type: declare: not found        # wrong: declare IS a builtin
-cd is a shell builtin           # correct -- cd happens to be in the stale list
+$ bacon --norc -c 'type echo; type declare; type mapfile; type ls'
+echo is a shell builtin
+declare is a shell builtin
+mapfile is a shell builtin
+ls is /usr/sbin/ls
 #+end_src
 
-Only =cd=, =export=, =alias=, =source=, =.=, =history=, =jobs=,
-=type=, =set=, and =exit= are ever reported correctly as "a shell
-builtin" by this command; every other builtin listed in this
-document will be reported as an alias, an external =$PATH= entry, or
-"not found" instead.
+*Formerly wrong:* =is_builtin()= used to check a hand-maintained array
+of ten names --- =cd=, =export=, =alias=, =source=, =.=, =history=,
+=jobs=, =type=, =set=, =exit= --- which had drifted from the ~40
+builtins actually registered. Everything else was misreported, and not
+merely as missing: =type printf= answered =/usr/sbin/printf= while the
+*builtin* is what would really run. Since =type= is the command you use
+to find out what a name resolves to, a wrong answer was worse than no
+answer.
+
+Note that =type= needs a shell to ask. Called with a NULL shell (as a
+unit test might), it can only see =$PATH=.
 
 *Exit status:* 0 if every name resolved; 1 if any didn't.
 
@@ -1158,16 +1159,23 @@ document will be reported as an alias, an external =$PATH= entry, or
 *Synopsis:* =command [-v|-V] command [arguments ...]=
 (=src/commands/bacon-command-command.c:42=)
 
-*Description:* =-v= prints the resolved =$PATH= entry (nothing +
-exit 1 if unresolved); =-V= prints =NAME is PATH= or
-=NAME: not found=. Without =-v=/=-V=, resolves the command with
-=g_find_program_in_path()= and forks/execs it directly.
+*Description:* Bypasses aliases and functions, but still runs
+builtins, as POSIX and bash require. It checks the builtins table
+first and only then resolves through =g_find_program_in_path()=,
+forking/execing an external command. =-v= prints the resolved =$PATH=
+entry, or the bare name for a builtin; =-V= prints =NAME is PATH=,
+=NAME is a shell builtin=, or =NAME: not found=.
 
-*Divergence from bash, verified live:* bacon's =command= *never
-consults the builtins table at all* — unlike POSIX/bash =command=,
-which bypasses only aliases and functions and still runs a real
-builtin when there's no external program of that name. See "Bypassing
-or querying dispatch" above and the Differences section below.
+#+begin_src sh
+$ bacon --norc -c 'command -v cd'
+cd
+$ bacon --norc -c 'command -V printf'
+printf is a shell builtin
+#+end_src
+
+*Formerly wrong:* =command= consulted =$PATH= only, so
+=command cd /tmp= ran =/usr/bin/cd= --- which cannot change the
+shell's directory --- and =command -v cd= printed nothing at all.
 
 *Exit status:* the invoked command's own exit status (128+signum on
 signal termination); 127 if nothing on =$PATH= matched; 1 for
@@ -1332,38 +1340,46 @@ directly call =rl_variable_bind("editing-mode", ...)=, and the
 no-argument listing reads the live mode back via =rl_editing_mode=
 (1=emacs, 0=vi) — this part of CLAUDE.md's description is accurate.
 
-*No positional-parameter support at all, verified live and by
-reading the code:* bash's =set -- arg1 arg2 ...= (reassigning
-=$1 $2 ...=) has no implementation here whatsoever — there is no
-=--=-terminator handling anywhere in =run()=. =set --= is parsed as
-an ordinary short-option string: =arg[0]=='-'=, then the character
-after it (=-=) is checked against =flag_from_short()=, which has no
-case for it, so it fails exactly like any other bad flag:
+*=set -- args= sets the positional parameters.* It replaces =$1 $2 ...=
+with the given words, clearing any previous set first, and updates =$#=:
 
 #+begin_src sh
-$ bacon --norc -c 'set -- a b c'; echo $?
-set: --: invalid option
-2
+$ bacon --norc -c 'set -- a b c; echo "[$1][$2][$3][$#]"'
+[a][b][c][3]
 #+end_src
 
-This affects every script that relies on the common
-=set -- "$@"=-style idiom to load positional parameters — it simply
-does not work in bacon.
+(Note the values are visible to a later statement on the same line
+because statements are expanded individually; see
+[[file:shell-language.org][Shell Language]].)
 
-*=set -u=/=nounset= is tracked but never enforced, confirmed by
-code and live test.* The only place =BACON_FLAG_NOUNSET= is consulted
-anywhere in the codebase is =src/core/bacon-parser.c:2273=, inside the
-handler for the =$-= special-parameter expansion (building the string
-of active option letters) — nowhere in the actual variable-expansion
-path does it raise an "unbound variable" error:
+*Formerly unimplemented:* =set --= had no handling at all. It was parsed
+as an ordinary short-option string, the =-= after =-= was checked
+against =flag_from_short()=, found no case, and failed like any bad
+flag with ="set: --: invalid option"=. Every script using the common
+=set -- "$@"= idiom was broken, and it is also why =shift= and =getopts=
+could not be exercised end to end.
+
+Fixing it exposed a second problem: =set -- a b c= scans as a decrement
+operator to the C-detection heuristics, so the line was handed to gcc
+and failed to compile. A line whose first word is a registered builtin
+is no longer treated as C.
+
+*=set -u=/=nounset= is enforced.* Referencing an unset variable prints
+a diagnostic and fails:
 
 #+begin_src sh
-$ cat u.strip
-set -u
-echo "[$UNSET_VAR_XYZ]"
-$ bacon --norc u.strip
-[]                              # no error -- expands to empty exactly as without -u
+$ bacon --norc -c 'set -u; echo "[$UNSET_VAR_XYZ]"'
+bacon: UNSET_VAR_XYZ: unbound variable
 #+end_src
+
+The status is 127 and a non-interactive shell stops there.
+
+*Formerly inert:* =BACON_FLAG_NOUNSET= was consulted in exactly one
+place --- the =$-= special-parameter expansion, which builds the string
+of active option letters --- so =set -u= showed up in =$-= while an
+unset variable still expanded to empty. The expander returns a string
+and has no error channel, so it now reports through
+=bacon_shell_report_unbound_variable()=.
 
 *=set -e= (errexit) and =set -o pipefail= are both real and verified
 working end to end* (=bacon-shell.c:5494= checks =BACON_FLAG_ERREXIT=
@@ -1415,20 +1431,19 @@ command via a shared dispatcher (process-global static table, not
 per-instance). A bare positional argument is passed straight to
 =rl_parse_and_bind()= as a =keyseq:function-name= binding string.
 
-*Critical bug, verified live and reproducible: bare =bind= and
-=bind -p= segfault when run non-interactively.*
+*Formerly a crash:* bare =bind= and =bind -p= segfaulted (exit 139)
+when run non-interactively:
 
 #+begin_src sh
-$ bacon --norc -c 'bind -p'
-Segmentation fault (core dumped)
-$ bacon --norc -c 'bind'
-Segmentation fault (core dumped)
+$ bacon --norc -c 'bind -p'     # before: Segmentation fault (core dumped)
 #+end_src
 
-Root cause is almost certainly =rl_function_dumper(1)= being called
-before readline has been initialized — readline setup normally only
-happens for the interactive REPL, not the =-c=/script execution
-paths. =-l=, =-P=, and =-m vi= were all tested and do *not* crash:
+readline is only initialised by the interactive REPL, so under =-c= or a
+script every readline entry point here --- =rl_function_dumper()=,
+=rl_funmap_names()=, =rl_get_keymap_by_name()= --- walked uninitialised
+state. =bind= now calls =rl_initialize()= itself, which is safe to
+repeat and does not touch the terminal. =-l=, =-P= and =-m vi= never
+crashed, because they do not reach those entry points the same way.
 
 #+begin_src sh
 $ bacon --norc -c 'bind -l' | head -2; echo $?
@@ -1475,31 +1490,19 @@ arguments; always returns 0.
 This list covers only concrete, source-verified or live-verified
 divergences — not every bash feature bacon happens not to implement.
 
-- *=type= misidentifies almost every builtin as external/not-found.*
-  Its =is_builtin()= check uses a stale, hand-maintained 10-name array
-  (=cd export alias source . history jobs type set exit=) instead of
-  the real builtins table
-  (=src/commands/bacon-type-command.c:26-29,59-69=). =builtin=, by
-  contrast, correctly queries the real table
-  (=src/commands/bacon-builtin-command.c:105=).
-- *=command= never runs a builtin, only external programs.* Unlike
-  POSIX/bash =command=, which skips only aliases and functions and
-  still executes a real builtin when there is no external program of
-  that name, bacon's =command= resolves purely via
-  =g_find_program_in_path()=
-  (=src/commands/bacon-command-command.c:124=) and forks/execs — so
-  =command cd /tmp= or =command export FOO=bar= never invokes the
-  builtin.
-- *=set -- args= (positional-parameter assignment) is not
-  implemented at all.* =set --= errors as an invalid option rather
-  than loading =$1 $2 ...= (=src/commands/bacon-set-command.c=, no
-  =--=-terminator handling anywhere in =run()=). This breaks the very
-  common =set -- "$@"= idiom.
-- *=set -u=/=nounset= has no enforcement.* The flag is tracked and
-  correctly reported via =$-=, but nothing in the variable-expansion
-  path raises an "unbound variable" error — unset variables always
-  expand to empty regardless (only consulted at
-  =src/core/bacon-parser.c:2273=, for =$-= only).
+- *(Fixed.)* =type= reported almost every builtin as external or
+  not-found, from a hand-maintained list that had drifted. It now asks
+  the shell's builtins table.
+- *(Fixed.)* =command= consulted =$PATH= only and never ran a builtin,
+  so =command cd /tmp= could not change directory. It now checks the
+  builtins table first, as POSIX requires.
+- *(Fixed.)* =set -- args= was rejected as "set: --: invalid option",
+  so the positional parameters could not be set at all. It now replaces
+  them, clearing any previous set first.
+- *(Fixed.)* =set -u=/=nounset= was tracked and shown in =$-= but
+  never enforced. Referencing an unset variable now prints
+  ="bacon: NAME: unbound variable"= and exits 127, stopping a
+  non-interactive shell.
 - *(Fixed.)* =trap ... EXIT= now fires on shutdown, in every execution
   mode. =ERR=, =DEBUG= and =RETURN= remain unsupported.
 - *=getopts= cannot read positional parameters implicitly.* Bash's
@@ -1538,9 +1541,9 @@ divergences — not every bash feature bacon happens not to implement.
   functions (=src/commands/bacon-unset-command.c:100-107=).
 - *=disown -h= is a documented no-op* — it neither removes the job
   nor protects it from SIGHUP (=src/commands/bacon-disown-command.c:116-120=).
-- *=bind= and =bind -p= with no interactive readline session
-  (i.e. any =-c=/script invocation) segfault* rather than printing
-  bindings or failing gracefully.
+- *(Fixed.)* =bind= and =bind -p= segfaulted (exit 139) outside an
+  interactive session, because readline is only initialised by the REPL.
+  =bind= now calls =rl_initialize()= itself.
 - *=mapfile=/=readarray= silently misparses =-C=/=-c=* (documented in
   its own source comment as "deferred", but not actually recognized
   by the option loop at all) as the array-name operand instead of

@@ -1513,6 +1513,57 @@ test_shutdown_without_trap(void)
 	g_object_unref(shell);
 }
 
+
+/* A compound after another statement on the same line. */
+static void
+test_compound_after_statement(void)
+{
+	static const gchar * const src[] = {
+		"export BACON_CAS_PRE=yes; for i in one two; do "
+		"export BACON_CAS_LOOP=$i; done; export BACON_CAS_POST=yes",
+		NULL
+	};
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	run_lines(shell, src);
+
+	/* The loop used to be torn into "for i in one two", "do ..." and
+	 * "done" and dispatched as three separate commands. */
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_CAS_PRE"), ==, "yes");
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_CAS_LOOP"), ==, "two");
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_CAS_POST"), ==, "yes");
+
+	g_object_unref(shell);
+}
+
+/*
+ * C statements are separated by `;` too. Splitting them would send each
+ * fragment to its own compilation, leaving a variable declared on one
+ * line undeclared on the next, so C lines are never split.
+ */
+static void
+test_c_line_not_split(void)
+{
+	static const gchar * const src[] = {
+		"int bacon_c_split_x = 41;",
+		"bacon_c_split_x = bacon_c_split_x + 1;",
+		NULL
+	};
+	BaconShell *shell;
+
+	shell = make_shell();
+
+	/* Must not raise "command not found" for the fragments; a
+	 * successful run is the assertion. */
+	run_lines(shell, src);
+
+	g_object_unref(shell);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1671,6 +1722,10 @@ main(int argc, char **argv)
 	                test_trap_exit_runs_once);
 	g_test_add_func("/control/trap/shutdown-without-trap",
 	                test_shutdown_without_trap);
+	g_test_add_func("/control/seq/compound-after-statement",
+	                test_compound_after_statement);
+	g_test_add_func("/control/seq/c-line-not-split",
+	                test_c_line_not_split);
 
 	return g_test_run();
 }

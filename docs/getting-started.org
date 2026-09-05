@@ -17,7 +17,7 @@ worth knowing before you adopt it:
 
 - The core interactive/scripting language (expansions, control flow,
   quoting, redirection, job control, 40+ builtins) is exercised by an
-  automated GTest suite: 716 test cases across 29 suites, run with
+  automated GTest suite: 718 test cases across 29 suites, run with
   =make test=. (=CLAUDE.md= and =README.org= both still say "652 tests
   across 28 suites"; that figure is stale.)
 - A few flags are wired into option parsing but not yet consulted anywhere
@@ -399,8 +399,17 @@ the top of this document, that's not a purely theoretical precaution.
 
 * Running Scripts
 
-bacon scripts use the =.strip= extension ("a strip of bacon"). Three ways
-to run one, all verified:
+bacon scripts conventionally use the =.strip= extension ("a strip of
+bacon"). =.bacon=, =.bcon= and =.bcn= are recognised as well.
+
+The shell itself does not care: it will run a file with any extension, or
+none. The extension only drives editor association --- syntax
+highlighting and which files the language server is offered --- so pick
+whichever you prefer and configure your editor to match. The bundled
+Emacs mode (=../bacon-emacs=) recognises all four, and also opens any
+file whose shebang names =bacon=.
+
+Three ways to run a script, all verified:
 
 ** Direct argument
 #+begin_src sh

@@ -56,7 +56,7 @@ AST for: "FOO=bar echo hi; echo done"
 Both flags parse and print without executing, and are the first thing to
 reach for when a script's behavior doesn't match its apparent structure —
 they answer "did the parser see what I think it saw" independent of
-execution-time bugs (see [[*Prefix-assignment / for-loop `-c` execution bug]]
+execution-time bugs (see [[*Fixed: prefix-assignment and compound-after-statement execution]]
 for a case where the AST is correct but execution still misbehaves).
 
 * How to report a bug
@@ -92,8 +92,8 @@ Include, in order of usefulness:
 |------------------------------------------------------------------------+----------------------------------------------------------------+--------------------------------------------------------------------------|
 | =PATH=/foo make= or =DEBUG=1 ./run.sh= silently does nothing, exit 0 | *Fixed.* The assignment's value ran to the end of the line, absorbing the command. Prefix assignments now run the command and are restored afterwards | Update to a build containing the assignment fix |
 | A =for=/=while=/=case= block works alone but fails as "command not found: for" when another statement precedes it | *Fixed.* A leading assignment swallowed the rest of the line, so the loop was never seen as a compound command | Update to a build containing the assignment fix |
-| Interactive =Y/n/a= prompt appears during a non-interactive =-c= or scripted run, for a mistyped command | The =typo_correction= module calls =readline()= unconditionally on any "command not found", with no interactive/tty check | Don't have =typo_correction.so= in the loaded module path for scripted/CI use (point =-M= elsewhere, or remove/rename the =.so= in the module directory being loaded) |
-| =make -j= fails with =file format not recognized= or undefined =bacon_c_detect_*=, but a plain re-run of =make -j= succeeds | =$(LSP_BIN)='s link rule in =rules.mk= lists only =$(OUTDIR)/$(LIB_STATIC)= as a prerequisite, but actually links against the *shared* library via =-l$(LIB_NAME)=; under =-j= the LSP link can start before =$(OUTDIR)/$(LIB_SHARED_FULL)= (built by the sibling =lib= target) has finished writing | Run =make= without =-j= for this project, or build =make lib= first and only then =make -j <other targets>=; the real fix is adding =$(OUTDIR)/$(LIB_SHARED_FULL)= as a prerequisite of =$(LSP_BIN)= in =rules.mk= (line 94) |
+| Interactive =Y/n/a= prompt appears during a non-interactive =-c= or scripted run | *Fixed.* =typo_correction= and =smart_paste= called =readline()=/=fgetc()= with no tty check, so a script that mistyped a command hung on a prompt nobody could answer | Update to a build containing the tty guard |
+| =make -j= fails with =file format not recognized= or undefined =bacon_c_detect_*= | *Fixed.* =$(LSP_BIN)= links the *shared* library but listed only the static one as a prerequisite, so under =-j= the LSP link could start before =libbacon-1.0.so= finished writing | Update to a build containing the =rules.mk= dependency fix |
 | =${VAR: -N}=-style bash negative-substring syntax doesn't work        | bacon only implements =${VAR:-default}= (the *default-value* operator); a leading space before a negative number, bash's substring-from-the-end idiom, isn't a supported form | Use =${VAR: -N}='s effect explicitly, e.g. via =${VAR:offset:length}= with a computed non-negative offset, or a separate =${#VAR}=-based calculation |
 | =${VAR/a*/rep}= replaces more than expected                          | =${VAR/pat/rep}= uses glob (=fnmatch=)-style patterns, like bash; =*= is greedy | Escape glob metacharacters to match literally, or narrow the pattern (e.g. =${VAR/a[^b]*b/rep}=-style bracket restriction) |
 | =$10= inside a function/script doesn't expand to the tenth positional parameter | Bare =$10= parses as =$1= followed by the literal character =0=, matching bash | Use =${10}= (braced form) for the tenth-and-beyond positional parameters |
@@ -103,7 +103,7 @@ Include, in order of usefulness:
 Each of the entries above that has more nuance gets its own subsection
 below.
 
-* Prefix-assignment / for-loop `-c` execution bug
+* Fixed: prefix-assignment and compound-after-statement execution
 
 This is really one root cause manifesting as two apparently-different
 symptoms, both confirmed by direct reproduction in this session.
@@ -178,75 +178,39 @@ invokes bacon as =$SHELL= or via =bacon -c=, are silent no-ops: the
 prefix-assignment form is precisely the shape that triggers the bug, and
 =make=/=./run.sh= (the "rest of the line") never runs.
 
-** The apparently-separate for-loop symptom, explained
+** Fixed: a compound after another statement on the same line
 
 #+begin_src sh
 $ bacon -c 'echo hello; for i in 1 2 3; do echo $i; done'
 hello
 bacon: command not found: for
-...
 bacon: command not found: do
-...
 bacon: command not found: done
-...
-$ echo $?
-127
 #+end_src
 
-versus, alone on its own =-c= line:
+The loop worked alone but not when anything preceded it. Two causes,
+both fixed:
+
+1. A leading assignment used to swallow the rest of the line, so the
+   loop text was never seen at all.
+2. Expansion ran once over the whole line, and a line was only checked
+   for a compound construct as a *whole*. A line is now split into
+   statements before expansion, and the splitter copies a compound
+   construct verbatim so its internal =;= stays with it.
 
 #+begin_src sh
-$ bacon -c 'for i in 1 2 3; do echo $i; done'
+$ bacon -c 'echo hello; for i in 1 2 3; do echo $i; done'
+hello
 1
 2
 3
-$ echo $?
-0
 #+end_src
 
-This looked at first like two candidate causes: compound-command detection
-breaking when preceded by another statement, or semicolon-splitting
-breaking compound-command recognition. *Neither is actually the deeper
-bug here* — confirmed by testing with module loading disabled
-(=-M /nonexistent=, which doesn't remove the compiled-in dev module
-directory but rules out a third-party module's involvement) and observing
-the same "command not found: for/do/done" sequence.
-
-The actual mechanism: =for=/=while=/=case=/etc. compound-command detection
-in bacon (per CLAUDE.md, "Compound command detection BEFORE variable
-expansion") works on statement boundaries the same way ordinary pipeline
-splitting does — it needs to see the =for ... done= text as a *self
-contained* unit at the point it's checked. When =echo hello;= precedes it
-on the same =-c= line, and *that* leading text doesn't happen to be
-assignment-shaped (so the swallow-the-whole-line bug above doesn't apply
-here), the multi-statement string is otherwise handled correctly by
-=;=-splitting for plain commands (=echo hi; echo bye= alone works fine,
-independently verified) — but the for-loop keyword sequence specifically
-is not being recognized as a compound command once it's not the leading
-text of the whole =-c= argument, and instead each of its keywords (=for=,
-=do=, =done=) is dispatched as an ordinary external command lookup, which
-fails as "command not found". This is a distinct defect from the
-assignment-swallow bug (different code path — compound-command detection,
-not =try_variable_assignment=), but shares the same shape: *something
-that should apply to a single statement is instead conditioned on being
-first in the whole input string*.
-
-The interactive =Y/n/a= "Did you mean" prompting seen alongside this (from
-=typo_correction=, see next section) is a *third*, independent problem
-layered on top: because =for=/=do=/=done= fail command lookup, and modules
-auto-load even under plain =-c= invocation, =typo_correction= gets a
-"command not found" callback for each keyword and tries to prompt
-interactively, hanging a non-interactive run on stdin until it hits EOF.
-
-*Workarounds*: put a compound command (=for=/=while=/=until=/=case=) as
-the *first* statement of a =-c= string, or as the first statement of a
-script file executed via =bacon script.strip= rather than combined with a
-preceding statement on one =-c= line. Splitting the preceding statement
-into its own =bacon -c= invocation, or moving both into a script file,
-avoids the bug entirely (script-file execution processes one line per
-=bacon_shell_execute_line= call, which sidesteps this whole class of "must
-be first in the whole string" bugs the same way it sidesteps the
-assignment-swallow bug above).
+Two things the splitter deliberately leaves alone: a separator inside
+quotes, =$(...)=, =((...))=, =[[...]]= or ={...}=, and *C lines*. A C
+region's statements are separated by =;= too, and splitting them would
+send each fragment to its own compilation --- a variable declared on one
+line would be undeclared on the next.
 
 * Modules load even with =--norc=
 
@@ -267,7 +231,7 @@ and then activates every module found. There is no flag or environment
 variable to disable module loading outright. This is why
 =typo_correction= (and any other loaded module implementing a
 command-interceptor or error-handler hook) affects even a bare =--norc -c
-'...'= run — see [[*Interactive prompt from =typo_correction= under =-c=][the next section]].
+'...'= run — see [[*Fixed: interactive prompt from =typo_correction= under =-c=][the next section]].
 
 *If you need a module-free repro or a module-free automation
 environment*: build without =BUILD_MODULES=1= disabled at the top-level
@@ -277,35 +241,29 @@ sure the compiled-in dev/system directories don't exist or don't contain
 the offending module for that invocation (e.g. temporarily move
 =typo_correction.so= out of the module directory).
 
-* Interactive prompt from =typo_correction= under =-c=
+* Fixed: interactive prompt from =typo_correction= under =-c=
 
-=modules/typo_correction/bacon-typo-correction-module.c= calls =readline()=
-directly, unconditionally, whenever a command-not-found callback fires —
-there is no check against =bacon_shell_get_flags()= for
-=BACON_FLAG_INTERACTIVE=, and no =isatty(STDIN_FILENO)= guard, anywhere in
-the module:
+=typo_correction= called =readline()= unconditionally on any
+command-not-found, with no =isatty()= or interactive-flag check, so a
+=-c= command or a script that mistyped a command printed a prompt into
+its output and then blocked on a read nobody could answer --- it hung
+until killed unless stdin was redirected. =smart_paste= had the same
+shape of problem through =fgetc()=, and once input filtering was
+actually dispatched it consumed a line of the script as the answer.
 
-#+begin_src c
-g_printerr("bacon: command not found: %s\n", cmd);
-prompt = g_strdup_printf("Did you mean '%s'? [Y/n/a] ", suggestion);
-answer = readline(prompt);
+Both now require stdin *and* stdout to be terminals and decline
+otherwise, so interactive behaviour is unchanged and a non-interactive
+run reports the error and moves on:
+
+#+begin_src sh
+$ bacon --norc -c 'ecko hi; echo after'
+bacon: ecko: command not found
+after
 #+end_src
 
-Confirmed: =bacon -c 'echo hello; for i in 1 2 3; do echo $i; done'=
-(which, per [[*Prefix-assignment / for-loop `-c` execution bug][above]],
-ends up doing three failed command lookups for =for=/=do=/=done=)
-produces three separate =readline()= prompts even though the whole
-invocation is a non-interactive =-c= run with no controlling terminal
-expected to answer them. If stdin is =/dev/null= or closed,
-=readline()= returns =NULL= (EOF) and the module treats that as "do
-nothing," so the run does eventually finish — but a run with stdin
-attached to a real terminal or a pipe that doesn't immediately close will
-block waiting for a keypress that a script author never expected to need.
-
-*Workaround*: keep =typo_correction.so= out of the module search path for
-any non-interactive/scripted/CI use (see [[*Modules load even with
-=--norc=]] for how bacon decides what to load). There is currently no
-finer-grained "disable interactive prompting in this module" switch.
+An unknown command now also reports itself and returns 127. It used to
+print nothing and leave =$?= at 0 once the error-hook chain declined,
+so =set -e= could not see it either.
 
 * Build problems
 
@@ -528,10 +486,10 @@ canonical list this section summarizes:
 
 Two further issues were confirmed during preparation of this guide and
 are *not* yet reflected in CLAUDE.md's Known Issues list — see this
-guide's [[*Prefix-assignment / for-loop `-c` execution bug][dedicated section]] (assignment-prefix statements and
+guide's [[*Fixed: prefix-assignment and compound-after-statement execution][dedicated section]] (assignment-prefix statements and
 compound commands both mishandled specifically when they are not the
 *first* statement of a multi-statement =-c= string) and
-[[*Interactive prompt from =typo_correction= under =-c=][the typo_correction section]] (unconditional =readline()= prompting with
+[[*Fixed: interactive prompt from =typo_correction= under =-c=][the typo_correction section]] (unconditional =readline()= prompting with
 no interactivity check). Anyone fixing either should also update
 CLAUDE.md's "Known Issues / Gotchas" section, per the drift this whole
 guide exists to avoid.

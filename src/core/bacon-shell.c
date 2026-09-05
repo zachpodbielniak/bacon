@@ -4423,6 +4423,61 @@ find_matching_paren(const gchar *text)
 	return NULL;
 }
 
+/*
+ * compound_span_end:
+ *
+ * If @p begins a compound construct (if/for/while/until/case), return a
+ * pointer just past its terminator (fi/done/esac); otherwise %NULL.
+ *
+ * The statement splitter uses this to copy a whole construct verbatim.
+ * Without it a line like `echo hello; for i in 1 2; do echo $i; done`
+ * could not be split at all: the `;` inside the loop belongs to the
+ * loop, so splitting naively produced "for i in 1 2", "do echo $i" and
+ * "done" as separate commands -- which is exactly what that line used
+ * to do.
+ */
+static const gchar *
+compound_span_end(const gchar *p)
+{
+    static const struct {
+        const gchar *open;
+        const gchar *close;
+        gsize        len;
+    } kinds[] = {
+        { "if",    "fi",   2 },
+        { "for",   "done", 3 },
+        { "while", "done", 5 },
+        { "until", "done", 5 },
+        { "case",  "esac", 4 },
+        { NULL, NULL, 0 }
+    };
+    guint i;
+
+    while (*p == ' ' || *p == '\t')
+        p++;
+
+    for (i = 0; kinds[i].open != NULL; i++) {
+        gsize len;
+
+        len = kinds[i].len;
+        if (strncmp(p, kinds[i].open, len) != 0)
+            continue;
+        if (p[len] != ' ' && p[len] != '\t')
+            continue;
+
+        {
+            const gchar *close;
+
+            close = find_matching_keyword(p + len, kinds[i].open,
+                                          kinds[i].close);
+            if (close != NULL)
+                return close + strlen(kinds[i].close);
+        }
+    }
+
+    return NULL;
+}
+
 /* Operator joining one top-level statement to the next. */
 typedef enum {
     STMT_OP_SEQ = 0,   /* ;  or end of line */
@@ -4435,51 +4490,6 @@ typedef struct {
     StatementOp  prev_op;  /* operator that preceded this statement */
 } Statement;
 
-/*
- * line_has_compound_keyword:
- *
- * TRUE if @line contains if/for/while/until/case as a bare word.
- *
- * Those constructs carry their own internal `;` and are handled by
- * try_compound_command(), so per-statement splitting must leave such
- * lines alone rather than tear `for i in 1 2; do ...; done` into
- * fragments.
- */
-static gboolean
-line_has_compound_keyword(const gchar *line)
-{
-    static const gchar * const kws[] = {
-        "if", "then", "elif", "else", "fi",
-        "for", "while", "until", "do", "done",
-        "case", "esac", "function", NULL
-    };
-    const gchar *p;
-
-    p = line;
-    while (*p != '\0') {
-        const gchar *start;
-        gsize len;
-        guint i;
-
-        while (*p != '\0' && !g_ascii_isalpha(*p))
-            p++;
-        if (*p == '\0')
-            break;
-
-        start = p;
-        while (g_ascii_isalnum(*p) || *p == '_')
-            p++;
-        len = (gsize)(p - start);
-
-        for (i = 0; kws[i] != NULL; i++) {
-            if (strlen(kws[i]) == len &&
-                strncmp(start, kws[i], len) == 0)
-                return TRUE;
-        }
-    }
-
-    return FALSE;
-}
 
 /*
  * split_top_level_statements:
@@ -4554,6 +4564,22 @@ split_top_level_statements(const gchar *line)
         /* `;;` is the case terminator. */
         if (c == ';' && p[1] == ';') {
             g_string_append_c(cur, c); g_string_append_c(cur, p[1]); p += 2; continue;
+        }
+
+        /*
+         * At the start of a statement, a compound construct is copied
+         * whole so its internal `;` is not treated as a separator.
+         */
+        if (paren == 0 && bracket == 0 && brace == 0 &&
+            cur->len == 0) {
+            const gchar *span;
+
+            span = compound_span_end(p);
+            if (span != NULL) {
+                g_string_append_len(cur, p, (gssize)(span - p));
+                p = span;
+                continue;
+            }
         }
 
         if (paren == 0 && bracket == 0 && brace == 0) {
@@ -5807,14 +5833,53 @@ bacon_shell_execute_line(BaconShell   *self,
      * detection -- gives each statement its own expansion at its own
      * execution time, which is what every other shell does.
      *
-     * Lines carrying a compound keyword are left alone: if/for/while/
-     * until/case own their internal `;` and are handled above, so
-     * tearing them apart here would produce fragments.
+     * A compound construct is copied whole by the splitter, so its
+     * internal `;` stays with it.
+     *
+     * C is skipped entirely. A C region's statements are separated by
+     * `;` too, and splitting them sends each fragment off to its own
+     * compilation -- a variable declared on one line is then undeclared
+     * on the next. C lines are detected further down and handed to the
+     * compiler as a unit.
      */
-    if (!line_has_compound_keyword(expanded)) {
+    if (!looks_like_c(expanded)) {
         GArray *stmts;
 
         stmts = split_top_level_statements(expanded);
+
+        /*
+         * Safety net: if any fragment begins with a keyword that can
+         * only continue a compound (do, done, then, fi, elif, else,
+         * esac), the split tore a construct apart -- most likely an
+         * unterminated one that compound_span_end() could not resolve.
+         * Abandon the split and let the whole line take its old path.
+         */
+        if (stmts != NULL) {
+            guint ci;
+
+            for (ci = 0; ci < stmts->len; ci++) {
+                const gchar *frag;
+
+                frag = g_array_index(stmts, Statement, ci).text;
+                while (*frag == ' ' || *frag == '\t' || *frag == '\n')
+                    frag++;
+
+                if (g_str_has_prefix(frag, "do") ||
+                    g_str_has_prefix(frag, "done") ||
+                    g_str_has_prefix(frag, "then") ||
+                    g_str_has_prefix(frag, "fi") ||
+                    g_str_has_prefix(frag, "elif") ||
+                    g_str_has_prefix(frag, "else") ||
+                    g_str_has_prefix(frag, "esac")) {
+                    for (ci = 0; ci < stmts->len; ci++)
+                        g_free(g_array_index(stmts, Statement, ci).text);
+                    g_array_unref(stmts);
+                    stmts = NULL;
+                    break;
+                }
+            }
+        }
+
         if (stmts != NULL) {
             guint si;
             gint rc;
