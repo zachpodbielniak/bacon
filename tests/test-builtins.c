@@ -20,6 +20,7 @@
 #include "../src/commands/bacon-export-command.h"
 #include "../src/commands/bacon-alias-command.h"
 #include "../src/core/bacon-shell.h"
+#include "../src/core/bacon-builtins.h"
 #include "../src/commands/bacon-exit-command.h"
 #include "../src/commands/bacon-type-command.h"
 
@@ -290,30 +291,52 @@ static void
 test_type_builtin(void)
 {
     BaconTypeCommand *type_cmd;
+    BaconShell *shell;
     GError *error = NULL;
     gchar *argv[3];
     gint ret;
 
     type_cmd = bacon_type_command_new();
 
+    /*
+     * `type` asks the shell which builtins are registered.  It used to
+     * compare against a hardcoded list of ten names, which had drifted
+     * badly -- printf, mapfile and pushd were reported as external or
+     * missing while the builtin is what actually runs.  With no shell
+     * it can only see $PATH, so this test needs a real one.
+     */
+    shell = bacon_shell_new(0);
+    bacon_shell_register_default_builtins(shell);
+
     /* "type cd" should identify cd as a builtin */
     argv[0] = (gchar *)"type";
     argv[1] = (gchar *)"cd";
     argv[2] = NULL;
 
-    ret = bacon_command_run(BACON_COMMAND(type_cmd), 2, argv, NULL, &error);
+    ret = bacon_command_run(BACON_COMMAND(type_cmd), 2, argv, shell, &error);
     g_assert_no_error(error);
     g_assert_cmpint(ret, ==, 0);
 
     /* "type export" should identify export as a builtin */
     argv[1] = (gchar *)"export";
-    ret = bacon_command_run(BACON_COMMAND(type_cmd), 2, argv, NULL, &error);
+    ret = bacon_command_run(BACON_COMMAND(type_cmd), 2, argv, shell, &error);
+    g_assert_no_error(error);
+    g_assert_cmpint(ret, ==, 0);
+
+    /* Builtins that the old hardcoded list omitted entirely. */
+    argv[1] = (gchar *)"printf";
+    ret = bacon_command_run(BACON_COMMAND(type_cmd), 2, argv, shell, &error);
+    g_assert_no_error(error);
+    g_assert_cmpint(ret, ==, 0);
+
+    argv[1] = (gchar *)"mapfile";
+    ret = bacon_command_run(BACON_COMMAND(type_cmd), 2, argv, shell, &error);
     g_assert_no_error(error);
     g_assert_cmpint(ret, ==, 0);
 
     /* "type ls" should find ls on PATH (usually /usr/bin/ls) */
     argv[1] = (gchar *)"ls";
-    ret = bacon_command_run(BACON_COMMAND(type_cmd), 2, argv, NULL, &error);
+    ret = bacon_command_run(BACON_COMMAND(type_cmd), 2, argv, shell, &error);
     g_assert_no_error(error);
     g_assert_cmpint(ret, ==, 0);
 
@@ -324,6 +347,7 @@ test_type_builtin(void)
     g_assert_cmpint(ret, ==, 1);
 
     g_object_unref(type_cmd);
+    g_object_unref(shell);
 }
 
 static void

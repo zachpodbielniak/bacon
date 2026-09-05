@@ -165,6 +165,34 @@ void bacon_shell_foreach_alias (BaconShell   *self,
                                   gpointer      user_data);
 
 /**
+ * bacon_shell_get_builtin:
+ * @self: a #BaconShell
+ * @name: a command name
+ *
+ * Looks up a registered builtin by name.
+ *
+ * Returns: (transfer none) (nullable): the #BaconCommand registered
+ *     under @name, or %NULL if no builtin has that name
+ */
+/**
+ * bacon_shell_report_unbound_variable:
+ * @self: a #BaconShell
+ * @name: the variable that was referenced while unset
+ *
+ * Reports a reference to an unset variable under `set -u`.  Prints the
+ * diagnostic and marks the current line as failed so the shell can
+ * abandon it, matching bash's "unbound variable" behaviour.
+ *
+ * The expander has no error channel of its own -- it returns a string --
+ * so this is how nounset is signalled back to the shell.
+ */
+void bacon_shell_report_unbound_variable (BaconShell  *self,
+                                          const gchar *name);
+
+BaconCommand *bacon_shell_get_builtin (BaconShell  *self,
+                                       const gchar *name);
+
+/**
  * bacon_shell_foreach_builtin:
  * @self: a #BaconShell
  * @func: callback invoked for each builtin (key=name, value=BaconCommand*)

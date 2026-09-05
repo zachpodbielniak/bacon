@@ -22,11 +22,15 @@
  * - `type name` shows what kind of command name is
  */
 
-/* List of known builtins for identification */
-static const gchar * const builtin_names[] = {
-    "cd", "export", "alias", "source", ".", "history",
-    "jobs", "type", "set", "exit", NULL
-};
+/*
+ * `type` used to compare against a hardcoded list of ten names here.
+ * It drifted: printf, mapfile, pushd and most of the other ~40
+ * registered builtins were absent, so `type printf` reported
+ * /usr/sbin/printf while the *builtin* is what actually runs, and
+ * `type mapfile` said "not found" for a builtin that exists.  Since
+ * `type` is how you check what a name resolves to, a wrong answer here
+ * is worse than no answer.  Ask the shell instead.
+ */
 
 struct _BaconTypeCommand
 {
@@ -57,15 +61,12 @@ bacon_type_command_get_help(BaconCommand *cmd)
 }
 
 static gboolean
-is_builtin(const gchar *name)
+is_builtin(BaconShell *shell, const gchar *name)
 {
-    const gchar * const *p;
+    if (shell == NULL)
+        return FALSE;
 
-    for (p = builtin_names; *p != NULL; p++) {
-        if (g_strcmp0(*p, name) == 0)
-            return TRUE;
-    }
-    return FALSE;
+    return bacon_shell_get_builtin(shell, name) != NULL;
 }
 
 static gint
@@ -103,7 +104,7 @@ bacon_type_command_run(BaconCommand  *cmd,
         }
 
         /* Check if it's a builtin */
-        if (is_builtin(name)) {
+        if (is_builtin(shell, name)) {
             g_print("%s is a shell builtin\n", name);
             continue;
         }

@@ -3,7 +3,7 @@
 ## Build
 
 - `make` for release, `make DEBUG=1` for debug
-- `make test` to run tests (704 tests across 29 suites)
+- `make test` to run tests (708 tests across 29 suites)
 - `make modules` to build plugins
 - `make clean` to clean
 - `make install-deps` to install system dependencies
@@ -187,7 +187,7 @@ Use Conventional Commits: `feat:`, `fix:`, `docs:`, `chore:`, `test:`, `refactor
 
 ## Scripts
 
-bacon scripts use the `.strip` extension ("a strip of bacon"). Run with:
+bacon scripts conventionally use the `.strip` extension ("a strip of bacon"). `.bacon`, `.bcon` and `.bcn` are also recognised by the editor tooling; the shell itself will run a file with any extension. Run with:
 
 ```bash
 bacon deploy.strip

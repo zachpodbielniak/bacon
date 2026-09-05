@@ -83,6 +83,7 @@ struct _BaconShellPrivate
      */
     int               sig_pipe[2];
     gboolean          in_input_filter; /* re-entrancy guard for the input-filter chain */
+    gboolean          unbound_error;   /* set -u: an unset variable was referenced */
 };
 
 struct _BaconShell
@@ -546,6 +547,7 @@ bacon_shell_new(BaconFlags flags)
     priv->module_manager = bacon_module_manager_new();
     priv->parser = bacon_parser_new(self);
     priv->in_input_filter = FALSE;
+    priv->unbound_error = FALSE;
     priv->main_loop = g_main_loop_new(NULL, FALSE);
 
     /* Bridge core signals into the module hook chains. */
@@ -651,6 +653,35 @@ bacon_shell_foreach_alias(BaconShell *self,
     priv = bacon_shell_get_instance_private(self);
 
     g_hash_table_foreach(priv->aliases, func, user_data);
+}
+
+void
+bacon_shell_report_unbound_variable(BaconShell  *self,
+                                    const gchar *name)
+{
+    BaconShellPrivate *priv;
+
+    g_return_if_fail(BACON_IS_SHELL(self));
+
+    priv = bacon_shell_get_instance_private(self);
+
+    g_printerr("bacon: %s: unbound variable\n",
+               name != NULL ? name : "");
+    priv->unbound_error = TRUE;
+}
+
+BaconCommand *
+bacon_shell_get_builtin(BaconShell  *self,
+                        const gchar *name)
+{
+    BaconShellPrivate *priv;
+
+    g_return_val_if_fail(BACON_IS_SHELL(self), NULL);
+    g_return_val_if_fail(name != NULL, NULL);
+
+    priv = bacon_shell_get_instance_private(self);
+
+    return g_hash_table_lookup(priv->builtins, name);
 }
 
 void
@@ -5578,9 +5609,24 @@ bacon_shell_execute_line(BaconShell   *self,
      * back to execute_line, or `FOO=bar; echo $FOO` would print the
      * value $FOO had before the assignment ran. */
     pre_expansion = g_strdup(expanded);
+    priv->unbound_error = FALSE;
     var_expanded = bacon_parser_expand_variables(priv->parser,
                                                  expanded, priv->env);
     g_free(expanded);
+
+    /*
+     * set -u: the expander raised an unbound-variable error.  bash
+     * abandons the command and, non-interactively, the shell.
+     */
+    if (priv->unbound_error) {
+        priv->unbound_error = FALSE;
+        g_free(var_expanded);
+        g_free(pre_expansion);
+        priv->last_exit_code = 127;
+        if (!(priv->flags & BACON_FLAG_INTERACTIVE))
+            priv->running = FALSE;
+        return 127;
+    }
 
     /* Tilde expansion */
     {
@@ -5863,6 +5909,46 @@ bacon_shell_execute_line(BaconShell   *self,
                         g_free(saved_argc);
                         g_ptr_array_unref(saved_params);
                         goto pipeline_done;
+                    }
+                }
+
+                /*
+                 * A bare NAME=value standing as its own command.
+                 *
+                 * try_variable_assignment() only inspects the head of
+                 * the line, so an assignment in any later position --
+                 * `true; X=1` or a loop body's `X=1` -- fell through to
+                 * command lookup and failed.  It used to fail silently;
+                 * now that command-not-found is reported it would be
+                 * noisy as well as wrong.
+                 */
+                if (argv->len == 1) {
+                    const gchar *eq;
+
+                    eq = strchr(cmd_name, '=');
+                    if (eq != NULL && eq != cmd_name) {
+                        const gchar *ip;
+                        gboolean valid;
+
+                        valid = (g_ascii_isalpha(cmd_name[0]) ||
+                                 cmd_name[0] == '_');
+                        for (ip = cmd_name; valid && ip < eq; ip++) {
+                            if (!g_ascii_isalnum(*ip) && *ip != '_')
+                                valid = FALSE;
+                        }
+
+                        if (valid) {
+                            gchar *aname;
+
+                            aname = g_strndup(cmd_name,
+                                              (gsize)(eq - cmd_name));
+                            bacon_environment_set(priv->env, aname, eq + 1);
+                            if (priv->flags & BACON_FLAG_ALLEXPORT)
+                                bacon_environment_export(priv->env, aname);
+                            g_free(aname);
+                            last_exit = 0;
+                            goto pipeline_done;
+                        }
                     }
                 }
 
@@ -6911,6 +6997,46 @@ is_c_block_start(const gchar *line)
  * this to the shell keywords keeps the two accumulators from fighting
  * over a brace.
  */
+/*
+ * first_word_is_builtin:
+ *
+ * TRUE if @line's first word names a registered builtin.
+ *
+ * The C-detection heuristics look at operators, and some perfectly
+ * ordinary shell lines read as C to them: `set -- a b c` scans as a
+ * decrement, gets handed to gcc, and fails to compile.  A line whose
+ * first word is a builtin is shell, whatever the rest of it looks like.
+ */
+static gboolean
+first_word_is_builtin(BaconShell *self, const gchar *line)
+{
+    BaconShellPrivate *priv;
+    const gchar *p;
+    const gchar *start;
+    gchar *word;
+    gboolean found;
+
+    priv = bacon_shell_get_instance_private(self);
+
+    p = line;
+    while (*p == ' ' || *p == '\t')
+        p++;
+
+    start = p;
+    while (*p != '\0' && *p != ' ' && *p != '\t' && *p != ';' &&
+           *p != '|' && *p != '&' && *p != '(' && *p != '<' && *p != '>')
+        p++;
+
+    if (p == start)
+        return FALSE;
+
+    word = g_strndup(start, (gsize)(p - start));
+    found = g_hash_table_lookup(priv->builtins, word) != NULL;
+    g_free(word);
+
+    return found;
+}
+
 static gboolean
 starts_shell_compound(const gchar *text)
 {
@@ -7190,7 +7316,7 @@ bacon_shell_execute_lines(BaconShell  *self,
         }
 
         /* Check if this line looks like C */
-        if (looks_like_c(line)) {
+        if (!first_word_is_builtin(self, line) && looks_like_c(line)) {
             if (c_accum == NULL)
                 c_accum = g_string_new(NULL);
             g_string_append(c_accum, line);

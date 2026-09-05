@@ -13,6 +13,7 @@
 
 #define BACON_COMPILATION
 #include "bacon-command-command.h"
+#include "../core/bacon-shell.h"
 #include "../bacon-types.h"
 
 #include <string.h>
@@ -104,6 +105,23 @@ bacon_command_command_run(BaconCommand  *cmd,
 		gint j;
 
 		for (j = i; j < argc; j++) {
+			/*
+			 * A builtin is a valid target for `command`, and
+			 * `command -v` must say so.  This used to consult
+			 * $PATH only, so `command -v cd` reported nothing
+			 * even though `command cd` is supposed to run the
+			 * builtin.
+			 */
+			if (shell_ptr != NULL && BACON_IS_SHELL(shell_ptr) &&
+			    bacon_shell_get_builtin(BACON_SHELL(shell_ptr),
+			                            argv[j]) != NULL) {
+				if (verbose)
+					g_print("%s is a shell builtin\n", argv[j]);
+				else
+					g_print("%s\n", argv[j]);
+				continue;
+			}
+
 			path = g_find_program_in_path(argv[j]);
 			if (path != NULL) {
 				if (verbose)
@@ -118,6 +136,24 @@ bacon_command_command_run(BaconCommand  *cmd,
 			}
 		}
 		return ret;
+	}
+
+	/*
+	 * Run a builtin if that is what the name refers to.
+	 *
+	 * `command` exists to bypass functions and aliases, not builtins:
+	 * bash runs `command cd /tmp` as the cd builtin.  This resolved
+	 * through $PATH only, so `command cd` either ran /usr/bin/cd (which
+	 * cannot change the shell's directory) or failed outright.
+	 */
+	if (shell_ptr != NULL && BACON_IS_SHELL(shell_ptr)) {
+		BaconCommand *builtin;
+
+		builtin = bacon_shell_get_builtin(BACON_SHELL(shell_ptr),
+		                                  argv[i]);
+		if (builtin != NULL)
+			return bacon_command_run(builtin, argc - i, &argv[i],
+			                         shell_ptr, error);
 	}
 
 	/* Resolve command in PATH */

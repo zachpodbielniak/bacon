@@ -91,7 +91,12 @@ $(OBJDIR)/lsp/%.o: lsp/%.c | $(OBJDIR)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -Ilsp -MMD -MP -c $< -o $@
 
-$(LSP_BIN): $(LSP_OBJS) $(OUTDIR)/$(LIB_STATIC)
+# Links against the *shared* library (-l$(LIB_NAME)), so that is what it
+# must depend on.  Listing only the static lib let `make -j` start this
+# link while libbacon-1.0.so was still being written, which surfaced as
+# "file format not recognized" or undefined bacon_c_detect_* -- and went
+# away on a re-run, which is what made it look flaky rather than wrong.
+$(LSP_BIN): $(LSP_OBJS) $(OUTDIR)/$(LIB_STATIC) $(OUTDIR)/$(LIB_SHARED_FULL)
 	@echo "  LINK    $@"
 	$(CC) -o $@ $(LSP_OBJS) -L$(OUTDIR) -l$(LIB_NAME) $(LDFLAGS) -Wl,-rpath,'$$ORIGIN'
 

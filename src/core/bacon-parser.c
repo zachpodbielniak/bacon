@@ -2334,8 +2334,23 @@ bacon_parser_expand_variables(BaconParser      *self,
 
                 var_name = g_strndup(start, (gsize)(p - start));
                 value = bacon_environment_get(env, var_name);
-                if (value != NULL)
+                if (value != NULL) {
                     g_string_append(result, value);
+                } else {
+                    /*
+                     * set -u (nounset).  The flag was tracked and shown
+                     * in $-, but nothing ever enforced it: an unset
+                     * variable expanded to empty exactly as without it.
+                     */
+                    BaconParserPrivate *npp;
+
+                    npp = bacon_parser_get_instance_private(self);
+                    if (npp->shell != NULL &&
+                        (bacon_shell_get_flags(npp->shell)
+                         & BACON_FLAG_NOUNSET))
+                        bacon_shell_report_unbound_variable(npp->shell,
+                                                            var_name);
+                }
                 g_free(var_name);
                 continue;
             }

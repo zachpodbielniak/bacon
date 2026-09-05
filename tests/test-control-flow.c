@@ -1210,6 +1210,116 @@ test_for_list_glob_no_match_is_literal(void)
 	g_object_unref(shell);
 }
 
+
+/* ==== set --, set -u, and assignments in any position ==== */
+
+/*
+ * `set -- a b c` replaces the positional parameters.  It used to be
+ * rejected outright as "set: --: invalid option", so there was no way
+ * to populate $1..$N at all.
+ */
+static void
+test_set_dashdash_sets_positional_params(void)
+{
+	static const gchar * const src[] = {
+		"set -- alpha beta gamma",
+		"export BACON_POS_1=$1",
+		"export BACON_POS_3=$3",
+		"export BACON_POS_N=$#",
+		NULL
+	};
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	run_lines(shell, src);
+
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_POS_1"), ==, "alpha");
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_POS_3"), ==, "gamma");
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_POS_N"), ==, "3");
+
+	g_object_unref(shell);
+}
+
+/* A second `set --` must replace, not append to, the previous set. */
+static void
+test_set_dashdash_replaces_previous(void)
+{
+	static const gchar * const src[] = {
+		"set -- a b c",
+		"set -- x",
+		"export BACON_POS2_N=$#",
+		"export BACON_POS2_1=$1",
+		NULL
+	};
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	run_lines(shell, src);
+
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_POS2_N"), ==, "1");
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_POS2_1"), ==, "x");
+
+	g_object_unref(shell);
+}
+
+/*
+ * An assignment that is not the first statement of the line used to
+ * fall through to command lookup, because try_variable_assignment()
+ * only inspects the head of the line.  It failed silently until
+ * command-not-found reporting was added.
+ */
+static void
+test_assignment_in_loop_body(void)
+{
+	static const gchar * const src[] = {
+		"for i in one two; do",
+		"    BACON_LOOPVAR=$i",
+		"    export BACON_LOOP_SEEN=$BACON_LOOPVAR",
+		"done",
+		NULL
+	};
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	run_lines(shell, src);
+
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_LOOPVAR"), ==, "two");
+
+	g_object_unref(shell);
+}
+
+/* `set -- ...` must not be mistaken for C: the `--` scans as a
+ * decrement operator to the C-detection heuristics. */
+static void
+test_builtin_line_is_not_c(void)
+{
+	static const gchar * const src[] = {
+		"set -- a b",
+		"export BACON_NOTC=$1",
+		NULL
+	};
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	run_lines(shell, src);
+
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_NOTC"), ==, "a");
+
+	g_object_unref(shell);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1338,6 +1448,16 @@ main(int argc, char **argv)
 	                test_for_list_expands_variable);
 	g_test_add_func("/control/for/glob-no-match-is-literal",
 	                test_for_list_glob_no_match_is_literal);
+
+	/* set --, and assignments in any position */
+	g_test_add_func("/control/set/dashdash-positional-params",
+	                test_set_dashdash_sets_positional_params);
+	g_test_add_func("/control/set/dashdash-replaces-previous",
+	                test_set_dashdash_replaces_previous);
+	g_test_add_func("/control/assign/in-loop-body",
+	                test_assignment_in_loop_body);
+	g_test_add_func("/control/detect/builtin-line-is-not-c",
+	                test_builtin_line_is_not_c);
 
 	return g_test_run();
 }

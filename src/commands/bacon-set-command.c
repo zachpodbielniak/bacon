@@ -7,6 +7,8 @@
 
 #define BACON_COMPILATION
 #include "bacon-set-command.h"
+#include "../core/bacon-environment.h"
+#include <stdlib.h>
 #include "../bacon-types.h"
 #include "../core/bacon-shell.h"
 
@@ -176,6 +178,52 @@ bacon_set_command_run(BaconCommand  *cmd,
 		gboolean enable;
 
 		arg = argv[i];
+
+		/*
+		 * `set -- a b c` replaces the positional parameters.  This
+		 * was unimplemented: "--" fell through to the short-flag
+		 * loop and was rejected as "set: --: invalid option", so
+		 * there was no way to set $1..$N at all -- which in turn
+		 * made shift and getopts untestable.
+		 */
+		if (g_strcmp0(arg, "--") == 0) {
+			BaconEnvironment *env;
+			gint  pi;
+			gchar key[16];
+			guint old_count;
+			guint n_new;
+
+			if (shell_ptr == NULL || !BACON_IS_SHELL(shell_ptr))
+				return 0;
+
+			env = bacon_shell_get_environment(BACON_SHELL(shell_ptr));
+
+			/* Clear the previous set before installing the new. */
+			old_count = 0;
+			{
+				const gchar *cnt;
+
+				cnt = bacon_environment_get(env, "#");
+				if (cnt != NULL)
+					old_count = (guint)strtoul(cnt, NULL, 10);
+			}
+			for (pi = 1; pi <= (gint)old_count; pi++) {
+				g_snprintf(key, sizeof(key), "%d", pi);
+				bacon_environment_unset(env, key);
+			}
+
+			n_new = 0;
+			for (pi = i + 1; pi < argc; pi++) {
+				n_new++;
+				g_snprintf(key, sizeof(key), "%u", n_new);
+				bacon_environment_set(env, key, argv[pi]);
+			}
+
+			g_snprintf(key, sizeof(key), "%u", n_new);
+			bacon_environment_set(env, "#", key);
+
+			return 0;
+		}
 
 		if (arg[0] == '-') {
 			enable = TRUE;

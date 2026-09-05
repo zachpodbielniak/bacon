@@ -118,7 +118,9 @@ c
 #+end_example
 
 *** Scripts
-bacon scripts use the =.strip= extension (a strip of bacon). Scripts can be executed directly with a shebang:
+bacon scripts conventionally use the =.strip= extension (a strip of bacon); =.bacon=, =.bcon= and =.bcn= are equally recognised by the editor tooling. bacon itself does not care about the extension --- it will run any file --- so the choice only affects syntax highlighting and LSP association.
+
+Scripts can be executed directly with a shebang:
 
 #+begin_src sh
 #!/usr/bin/env bacon
@@ -487,7 +489,7 @@ bacon/
 │   ├── module/                 # Module base class and manager
 │   └── boxed/                  # GBoxed types (tokens, completions, redirections, ...)
 ├── modules/                    # First-party plugin modules
-├── tests/                      # GLib GTest suite (704 tests across 29 suites)
+├── tests/                      # GLib GTest suite (708 tests across 29 suites)
 ├── deps/                       # Bundled submodules (crispy, yaml-glib)
 ├── data/                       # Desktop files, shell registration
 ├── config.mk                   # Build configuration
