@@ -19,6 +19,7 @@
 
 #include "../src/bacon-types.h"
 #include "../src/core/bacon-shell.h"
+#include "../src/core/bacon-builtins.h"
 #include "../src/core/bacon-environment.h"
 #include "../src/commands/bacon-command.h"
 #include "../src/commands/bacon-cd-command.h"
@@ -1432,6 +1433,86 @@ test_exit_stops_statement_list(void)
 	g_object_unref(shell);
 }
 
+
+/* ==== trap ... EXIT ==== */
+
+/*
+ * EXIT is signal 0, so there is no sigaction() to fire it: the shell has
+ * to run it on the way out, and nothing did. The action was stored and
+ * printed by `trap -p`, but never executed. bacon_shell_shutdown() now
+ * runs it, and every execution mode calls that -- previously only the
+ * interactive REPL did any shutdown work at all.
+ */
+static void
+test_trap_exit_runs_on_shutdown(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	/* make_shell() registers only a handful of builtins; trap is
+	 * not among them. */
+	bacon_shell_register_default_builtins(shell);
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell,
+		"trap \"export BACON_TRAP_RAN=yes\" EXIT");
+
+	/* Not yet -- the trap fires at shutdown, not when it is set. */
+	g_assert_null(bacon_environment_get(env, "BACON_TRAP_RAN"));
+
+	bacon_shell_shutdown(shell);
+
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_TRAP_RAN"),
+	                ==, "yes");
+
+	g_object_unref(shell);
+}
+
+/* Shutting down twice must not run the trap twice. */
+static void
+test_trap_exit_runs_once(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell();
+	/* make_shell() registers only a handful of builtins; trap is
+	 * not among them. */
+	bacon_shell_register_default_builtins(shell);
+	env = bacon_shell_get_environment(shell);
+
+	bacon_shell_execute_line(shell,
+		"trap \"export BACON_TRAP_ONCE=first\" EXIT");
+
+	bacon_shell_shutdown(shell);
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_TRAP_ONCE"),
+	                ==, "first");
+
+	/* A second shutdown is a no-op, and the trap is cleared anyway. */
+	bacon_shell_execute_line(shell, "export BACON_TRAP_ONCE=second");
+	bacon_shell_shutdown(shell);
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_TRAP_ONCE"),
+	                ==, "second");
+
+	g_object_unref(shell);
+}
+
+/* No trap set: shutdown must still be harmless. */
+static void
+test_shutdown_without_trap(void)
+{
+	BaconShell *shell;
+
+	shell = make_shell();
+	/* make_shell() registers only a handful of builtins; trap is
+	 * not among them. */
+	bacon_shell_register_default_builtins(shell);
+	bacon_shell_execute_line(shell, "true");
+	bacon_shell_shutdown(shell);
+	g_object_unref(shell);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1582,6 +1663,14 @@ main(int argc, char **argv)
 	                test_compound_on_one_line_not_split);
 	g_test_add_func("/control/seq/exit-stops-list",
 	                test_exit_stops_statement_list);
+
+	/* trap ... EXIT */
+	g_test_add_func("/control/trap/exit-runs-on-shutdown",
+	                test_trap_exit_runs_on_shutdown);
+	g_test_add_func("/control/trap/exit-runs-once",
+	                test_trap_exit_runs_once);
+	g_test_add_func("/control/trap/shutdown-without-trap",
+	                test_shutdown_without_trap);
 
 	return g_test_run();
 }

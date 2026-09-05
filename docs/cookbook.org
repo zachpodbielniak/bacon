@@ -36,7 +36,7 @@ Concretely, bacon is worth reaching for over bash or Python when:
 - *You want typed structured data flowing through a pipeline* (JSON in,
   filter, project, table out) instead of parsing fragile whitespace-split
   text — see =structured_pipeline= below (with an important caveat, see
-  [[*Limitation: interceptors only inspect the first pipeline stage][the interceptor limitation]]).
+  [[*Fixed: structured verbs in a later pipeline stage][the interceptor note]]).
 - *You're building on GObject-based software already* (GTK apps,
   GStreamer pipelines, systemd/D-Bus tooling) and want a shell that
   speaks the same object model, including a plugin system where modules
@@ -102,7 +102,7 @@ exit code.
 | 31 | c-math                          | =math.h=, =-lm= auto-linked              | OK |
 | 32 | c-enums-unions                  | Enums/unions at file scope               | OK |
 | 33 | c-callbacks                     | Function pointers, =qsort=, GLib foreach | OK |
-| 34 | structured-pipelines            | =from-json \vert where \vert to-table=  | Broken — verbs are used as later pipeline stages, which interceptors never see |
+| 34 | structured-pipelines            | =from-json \vert where \vert to-table=  | OK |
 | 35 | gobject-introspection           | =gi= command (GIRepository)              | OK |
 | 36 | dbus-integration                 | =dbus= command                          | OK |
 | 37 | error-recovery                   | Typo correction ("Did you mean...?")    | OK (by design — see note) |
@@ -257,7 +257,7 @@ These exercise the module system. =35= (GObject introspection), =36=
 =37= is working as designed but worth understanding. Only =34=
 (structured pipelines) is still broken, because its verbs are used as
 later pipeline stages --- see
-[[*Limitation: interceptors only inspect the first pipeline stage][the interceptor limitation]].
+[[*Fixed: structured verbs in a later pipeline stage][the interceptor note]].
 
 =38-file-watches.strip= (inotify, via the =inotify_watch= module) works
 well — real output:
@@ -459,34 +459,41 @@ dbus - D-Bus client
 =35-gobject-introspection.strip=, =36-dbus-integration.strip= and
 =40-http-client.strip= no longer emit any "command not found".
 
-*** Limitation: interceptors only inspect the first pipeline stage
+*** Fixed: structured verbs in a later pipeline stage
 
-Still open, and a design limitation rather than an ordering mistake.
 ~bacon_module_manager_dispatch_command_interceptor()~ hands each module
-the whole pipeline, and every shipped module then reads =stages[0]=
-(=structured-pipeline...c:1299=, =dbus...c:988=, =sandbox...c:503=). A
-module command used as a *later* stage is therefore never consulted:
+the whole pipeline, and every shipped module reads =stages[0]=, so a
+module command used as a *later* stage was never consulted:
+=echo JSON | from-json= did nothing while =from-json < file= worked.
+=structured_pipeline= only chained a multi-stage pipeline when stage 0
+was a producer it recognised (=ls --structured=), so a pipeline fed by
+an ordinary command was declined outright.
+
+It now claims a pipeline when *any* stage is one of its verbs, provided
+every stage from that point on is too. The non-structured prefix runs
+first and its output becomes the chain's stdin; the verbs are then piped
+into one another, each reading stdin and writing stdout as before:
 
 #+begin_src sh
-$ ./build/release/bacon --norc -c 'from-json'
-from-json: no input on stdin          # stage 0: interceptor runs
-
-$ ./build/release/bacon --norc -c 'echo "[{\"a\":1}]" | from-json'
-                                       # stage 1: nothing at all
+$ bacon --norc -c 'echo "[{\"name\":\"a\",\"age\":30}]" | from-json | to-table'
+name  age
+----  ---
+a     30
 #+end_src
 
-This is why =34-structured-pipelines.strip= prints its section headers
-but no data --- its whole idiom is
-=echo JSON | from-json | where ... | to-table=, which needs the verbs in
-non-initial positions. Fixing it properly means letting an interceptor
-claim a single *stage* (reading the previous stage's stdout) rather than
-the whole pipeline, which is an interface change, not a reordering.
-*Workaround: use =<= redirection instead of a pipe* so the module
-command is the only stage:
+=34-structured-pipelines.strip= runs end to end now --- parse, filter,
+select and sort all produce real output.
 
-#+begin_src sh
-$ ./build/release/bacon --norc -c 'from-json < data.json'
-#+end_src
+One thing that is *not* a bug: an unquoted =>= in
+=where age > 27= is a shell redirection, exactly as it would be in bash,
+so it never reaches the module. Quote it (=where age '>' 27=) or use the
+brace form (=where { .age > 27 }=). The bundled example was written with
+the unquoted form and has been corrected.
+
+Modules other than =structured_pipeline= still read =stages[0]= and
+handle a whole pipeline at a time, which suits them --- =sandbox=,
+=watch= and =gi= are not pipeline filters. A module that wants to sit
+mid-pipeline can follow what =structured_pipeline= does.
 
 *** Fixed: assignments, case subjects and for lists
 
@@ -967,13 +974,8 @@ after
 #+end_src
 
 =after= should not print under =set -e=, but does once a =trap= is
-registered. =trap ... EXIT= was also verified to never fire at normal
-script termination (with or without an explicit =exit 0=), and
-=trap ... ERR= is rejected outright (=trap: ERR: invalid signal
-specification= — only real signal names are accepted, not the bash
-pseudo-signal =ERR=). *Practical implication: don't rely on =trap= for
-cleanup or on =set -e= to stop a script once a =trap= is registered —
-check =$?= manually after commands that must not fail.*
+registered. (=trap ... EXIT= now fires at normal shutdown in every
+execution mode; it used to be stored and never run.)
 
 ** Argument handling
 

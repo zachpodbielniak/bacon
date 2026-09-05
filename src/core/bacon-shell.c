@@ -25,6 +25,7 @@
 #include "../commands/bacon-break-command.h"
 #include "../commands/bacon-continue-command.h"
 #include "../commands/bacon-return-command.h"
+#include "../commands/bacon-trap-command.h"
 #include "../bacon-types.h"
 
 #include <stdio.h>
@@ -84,6 +85,7 @@ struct _BaconShellPrivate
     int               sig_pipe[2];
     gboolean          in_input_filter; /* re-entrancy guard for the input-filter chain */
     gboolean          unbound_error;   /* set -u: an unset variable was referenced */
+    gboolean          did_shutdown;    /* bacon_shell_shutdown() has run */
 };
 
 struct _BaconShell
@@ -548,6 +550,7 @@ bacon_shell_new(BaconFlags flags)
     priv->parser = bacon_parser_new(self);
     priv->in_input_filter = FALSE;
     priv->unbound_error = FALSE;
+    priv->did_shutdown = FALSE;
     priv->main_loop = g_main_loop_new(NULL, FALSE);
 
     /* Bridge core signals into the module hook chains. */
@@ -7143,6 +7146,60 @@ bacon_shell_run(BaconShell *self)
         close(priv->sig_pipe[1]);
         priv->sig_pipe[0] = -1;
         priv->sig_pipe[1] = -1;
+    }
+
+    bacon_shell_shutdown(self);
+}
+
+void
+bacon_shell_shutdown(BaconShell *self)
+{
+    BaconShellPrivate *priv;
+
+    g_return_if_fail(BACON_IS_SHELL(self));
+
+    priv = bacon_shell_get_instance_private(self);
+
+    if (priv->did_shutdown)
+        return;
+    priv->did_shutdown = TRUE;
+
+    /*
+     * Run `trap ... EXIT`.
+     *
+     * EXIT is signal 0, so there is no sigaction() to fire it -- the
+     * shell has to do it explicitly, and nothing did: the action was
+     * stored, printed by `trap -p`, and never executed.  Clear it first
+     * so a trap that itself exits cannot recurse, and allow the shell to
+     * keep running for the duration so the action's own statements are
+     * not cut short by a stop that is already in progress.
+     */
+    {
+        const gchar *exit_action;
+
+        exit_action = bacon_trap_command_get_exit_action();
+        if (exit_action != NULL && exit_action[0] != '\0') {
+            gchar *action;
+            gboolean was_running;
+            gint saved_exit;
+
+            action = g_strdup(exit_action);
+            bacon_trap_command_clear_exit_action();
+
+            was_running = priv->running;
+            saved_exit = priv->last_exit_code;
+            priv->running = TRUE;
+
+            bacon_shell_execute_line(self, action);
+
+            /* $? belongs to the command that ended the shell, not to
+             * the trap. */
+            priv->last_exit_code = saved_exit;
+            priv->running = was_running;
+            g_free(action);
+        } else if (exit_action != NULL) {
+            bacon_trap_command_clear_exit_action();
+        }
     }
 
     /* Dispatch shutdown hooks */

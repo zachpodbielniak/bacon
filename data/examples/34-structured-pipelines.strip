@@ -15,8 +15,11 @@ echo '[{"name":"alice","age":30,"role":"engineer"},{"name":"bob","age":25,"role"
 
 # where with numeric comparison
 echo ""
+# NOTE: the comparison operator is quoted.  An unquoted > is a shell
+# redirection, exactly as it would be in bash, so it never reaches the
+# module.  `where { .age > 27 }` is the other supported form.
 echo "--- Filter: age > 27 ---"
-echo '[{"name":"alice","age":30,"role":"engineer"},{"name":"bob","age":25,"role":"designer"},{"name":"carol","age":35,"role":"engineer"},{"name":"dave","age":28,"role":"manager"}]' | from-json | where age > 27 | to-table
+echo '[{"name":"alice","age":30,"role":"engineer"},{"name":"bob","age":25,"role":"designer"},{"name":"carol","age":35,"role":"engineer"},{"name":"dave","age":28,"role":"manager"}]' | from-json | where age '>' 27 | to-table
 
 # select: project specific columns
 echo ""

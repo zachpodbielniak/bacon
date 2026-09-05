@@ -30,6 +30,8 @@
 #include <gio/gio.h>
 #include <gmodule.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -1192,6 +1194,11 @@ apply_stage_to_data(BaconStructuredData *sd,
 	return NULL;
 }
 
+static gboolean run_structured_chain(GPtrArray *stages, guint start,
+                                     gint *exit_code);
+static gboolean run_one_structured_stage(BaconPipelineStage *stage,
+                                         gint *exit_code);
+
 /*
  * is_structured_command:
  *
@@ -1315,6 +1322,162 @@ bacon_structured_pipeline_module_intercept_command(BaconCommandInterceptor *self
 	 * Any remaining non-structured stages get the text output
 	 * piped through them via popen.
 	 */
+	/*
+	 * A structured verb in a *later* stage: `echo JSON | from-json |
+	 * where ...`.
+	 *
+	 * The chaining below only triggers when stage 0 is a producer this
+	 * module recognises (ls --structured), so a pipeline whose first
+	 * stage is an ordinary command was declined outright and the verbs
+	 * were reported as "command not found".  Run the non-structured
+	 * prefix, feed its output in as stdin, and let the verbs chain from
+	 * there.
+	 */
+	if (stages->len > 1 && !is_structured_command(argv) &&
+	    !is_ls_structured(argv))
+	{
+		guint k;
+		gboolean rest_structured;
+
+		/* Find the first structured verb. */
+		for (k = 1; k < stages->len; k++)
+		{
+			BaconPipelineStage *st;
+
+			st = g_ptr_array_index(stages, k);
+			if (is_structured_command(
+			        bacon_pipeline_stage_get_argv(st)))
+				break;
+		}
+
+		/* Every stage from there on must be one of ours; if some
+		 * external command is mixed in, this is not our pipeline. */
+		rest_structured = (k < stages->len);
+		if (rest_structured)
+		{
+			guint j;
+
+			for (j = k; j < stages->len; j++)
+			{
+				BaconPipelineStage *st;
+
+				st = g_ptr_array_index(stages, j);
+				if (!is_structured_command(
+				        bacon_pipeline_stage_get_argv(st)))
+				{
+					rest_structured = FALSE;
+					break;
+				}
+			}
+		}
+
+		if (rest_structured)
+		{
+			GString *prefix;
+			guint j;
+			FILE *fp;
+			GString *captured;
+			gchar buf[4096];
+			size_t n;
+			int pipefd[2];
+			int saved_stdin;
+			gboolean ok;
+
+			/* Build the prefix as a shell command line. */
+			prefix = g_string_new(NULL);
+			for (j = 0; j < k; j++)
+			{
+				BaconPipelineStage *st;
+				GPtrArray *st_argv;
+				guint a;
+
+				if (j > 0)
+					g_string_append(prefix, " | ");
+
+				st = g_ptr_array_index(stages, j);
+				st_argv = bacon_pipeline_stage_get_argv(st);
+
+				for (a = 0; a < st_argv->len; a++)
+				{
+					gchar *quoted;
+
+					if (a > 0)
+						g_string_append_c(prefix, ' ');
+					quoted = g_shell_quote(
+					    g_ptr_array_index(st_argv, a));
+					g_string_append(prefix, quoted);
+					g_free(quoted);
+				}
+			}
+
+			captured = g_string_new(NULL);
+			fp = popen(prefix->str, "r");
+			g_string_free(prefix, TRUE);
+
+			if (fp == NULL)
+			{
+				g_string_free(captured, TRUE);
+				*exit_code = 1;
+				return TRUE;
+			}
+
+			while ((n = fread(buf, 1, sizeof(buf), fp)) > 0)
+				g_string_append_len(captured, buf, (gssize)n);
+			pclose(fp);
+
+			/* Hand the captured text to the chain as stdin. */
+			if (pipe(pipefd) < 0)
+			{
+				g_string_free(captured, TRUE);
+				*exit_code = 1;
+				return TRUE;
+			}
+
+			{
+				const gchar *w = captured->str;
+				gsize remaining = captured->len;
+
+				/* A large payload would block on a pipe
+				 * nobody is draining yet, so write through a
+				 * child. */
+				if (fork() == 0)
+				{
+					close(pipefd[0]);
+					while (remaining > 0)
+					{
+						gssize wrote;
+
+						wrote = write(pipefd[1], w,
+						              remaining);
+						if (wrote <= 0)
+							break;
+						w += wrote;
+						remaining -= (gsize)wrote;
+					}
+					close(pipefd[1]);
+					_exit(0);
+				}
+			}
+
+			close(pipefd[1]);
+			g_string_free(captured, TRUE);
+
+			saved_stdin = dup(STDIN_FILENO);
+			dup2(pipefd[0], STDIN_FILENO);
+			close(pipefd[0]);
+
+			ok = run_structured_chain(stages, k, exit_code);
+
+			dup2(saved_stdin, STDIN_FILENO);
+			close(saved_stdin);
+			wait(NULL);
+
+			if (!ok)
+				*exit_code = 1;
+			return TRUE;
+		}
+	}
+
 	if (stages->len > 1 && is_ls_structured(argv))
 	{
 		guint i;
@@ -1564,6 +1727,115 @@ bacon_structured_pipeline_module_intercept_command(BaconCommandInterceptor *self
 		return handle_builtins(argv, exit_code);
 
 	return FALSE;
+}
+
+
+/*
+ * run_one_structured_stage:
+ *
+ * Runs a single structured verb for @stage.  Mirrors the single-stage
+ * dispatch at the end of intercept_command(); factored out so a chain
+ * can invoke each verb in turn.
+ */
+static gboolean
+run_one_structured_stage(BaconPipelineStage *stage, gint *exit_code)
+{
+	GPtrArray *argv;
+	const gchar *cmd;
+
+	argv = bacon_pipeline_stage_get_argv(stage);
+	if (argv == NULL || argv->len == 0)
+		return FALSE;
+
+	cmd = g_ptr_array_index(argv, 0);
+	if (cmd == NULL)
+		return FALSE;
+
+	if (strcmp(cmd, "where") == 0)
+		return handle_where(argv,
+		                    bacon_pipeline_stage_get_redirections(stage),
+		                    exit_code);
+	if (strcmp(cmd, "select") == 0)
+		return handle_select(argv, exit_code);
+	if (strcmp(cmd, "sort-by") == 0)
+		return handle_sort_by(argv, exit_code);
+	if (strcmp(cmd, "from-json") == 0)
+		return handle_from_json(argv, exit_code);
+	if (strcmp(cmd, "to-json") == 0)
+		return handle_to_json(argv, exit_code);
+	if (strcmp(cmd, "to-table") == 0)
+		return handle_to_table(argv, exit_code);
+
+	return FALSE;
+}
+
+/*
+ * run_structured_chain:
+ *
+ * Runs stages [@start, end) as a chain of structured verbs.
+ *
+ * Each verb reads stdin and writes stdout, so they are chained by
+ * pointing stdout at a pipe and making that pipe the next verb's stdin.
+ * The last verb writes to the real stdout.  Whatever is already on stdin
+ * when this is called feeds the first verb.
+ */
+static gboolean
+run_structured_chain(GPtrArray *stages, guint start, gint *exit_code)
+{
+	int saved_stdin;
+	int saved_stdout;
+	guint i;
+	gboolean ok = TRUE;
+
+	saved_stdin = dup(STDIN_FILENO);
+	saved_stdout = dup(STDOUT_FILENO);
+
+	for (i = start; i < stages->len; i++)
+	{
+		BaconPipelineStage *stage;
+		gboolean is_last;
+		int pipefd[2];
+
+		stage = g_ptr_array_index(stages, i);
+		is_last = (i + 1 == stages->len);
+
+		if (!is_last)
+		{
+			if (pipe(pipefd) < 0)
+			{
+				ok = FALSE;
+				break;
+			}
+			fflush(stdout);
+			dup2(pipefd[1], STDOUT_FILENO);
+			close(pipefd[1]);
+		}
+
+		if (!run_one_structured_stage(stage, exit_code))
+			ok = FALSE;
+
+		fflush(stdout);
+
+		if (!is_last)
+		{
+			/* Restore stdout, then make this verb's output the
+			 * next one's input. */
+			dup2(saved_stdout, STDOUT_FILENO);
+			dup2(pipefd[0], STDIN_FILENO);
+			close(pipefd[0]);
+		}
+
+		if (!ok)
+			break;
+	}
+
+	fflush(stdout);
+	dup2(saved_stdin, STDIN_FILENO);
+	dup2(saved_stdout, STDOUT_FILENO);
+	close(saved_stdin);
+	close(saved_stdout);
+
+	return ok;
 }
 
 static void

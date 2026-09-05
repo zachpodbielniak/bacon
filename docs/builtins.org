@@ -811,10 +811,13 @@ Trap state (=trap_actions[]=/=trap_shell=) is *process-global static
 storage*, not per-shell-instance — relevant only if bacon is embedded
 multiple times in one process.
 
-*Bug, verified live: the =EXIT= pseudo-signal is inert.* It is
-accepted, stored, and shown by =trap=/=trap -p=, but signal number 0
-never gets a =sigaction()= call (guarded by =if (sig > 0)=), and no
-code anywhere in =src/core/bacon-shell.c= fires it on shell exit:
+*Fixed: =trap ... EXIT= now fires.* EXIT is signal 0, so there is no
+=sigaction()= to run it --- the shell has to do so on its way out, and
+nothing did: the action was stored, shown by =trap -p=, and never
+executed. =bacon_shell_shutdown()= runs it now, and every execution mode
+calls that. Previously only the interactive REPL did any shutdown work,
+so a =-c= command, a script and piped stdin also exited without
+dispatching module shutdown hooks or saving history.
 
 #+begin_src sh
 $ cat t.strip
@@ -1497,12 +1500,8 @@ divergences — not every bash feature bacon happens not to implement.
   path raises an "unbound variable" error — unset variables always
   expand to empty regardless (only consulted at
   =src/core/bacon-parser.c:2273=, for =$-= only).
-- *=trap ... EXIT= is accepted but never fires.* Signal 0 (EXIT) is
-  stored and shown by =trap=/=trap -p= but never gets a =sigaction()=
-  call, and nothing in the shutdown path executes it
-  (=src/commands/bacon-trap-command.c:237=, guarded by =if (sig > 0)=).
-  =ERR=, =DEBUG=, and =RETURN= pseudo-signals are not recognized at
-  all (bash supports all four).
+- *(Fixed.)* =trap ... EXIT= now fires on shutdown, in every execution
+  mode. =ERR=, =DEBUG= and =RETURN= remain unsupported.
 - *=getopts= cannot read positional parameters implicitly.* Bash's
   =getopts optstring name= (no explicit =args=) parses =$1 $2 ...=;
   bacon's always reports end-of-options unless =args= are given

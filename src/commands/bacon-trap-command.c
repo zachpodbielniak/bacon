@@ -246,6 +246,20 @@ bacon_trap_command_run(BaconCommand  *cmd,
 	return 0;
 }
 
+
+const gchar *
+bacon_trap_command_get_exit_action(void)
+{
+	return trap_actions[0];
+}
+
+void
+bacon_trap_command_clear_exit_action(void)
+{
+	g_free(trap_actions[0]);
+	trap_actions[0] = NULL;
+}
+
 static void
 bacon_trap_command_class_init(BaconTrapCommandClass *klass)
 {

@@ -1083,6 +1083,10 @@ main(int argc, char **argv)
     if (opt_command != NULL) {
         ret = bacon_shell_execute_line(shell, opt_command);
         g_free(opt_command);
+        /* Runs `trap ... EXIT`, shutdown hooks and history save.  Only
+         * bacon_shell_run() used to do this, so none of it happened for
+         * -c, a script, or piped stdin. */
+        bacon_shell_shutdown(shell);
         g_object_unref(shell);
         return ret;
     }
@@ -1098,6 +1102,7 @@ main(int argc, char **argv)
         } else {
             ret = bacon_shell_get_last_exit_code(shell);
         }
+        bacon_shell_shutdown(shell);
         g_object_unref(shell);
         return ret;
     }
@@ -1120,6 +1125,7 @@ main(int argc, char **argv)
 
         g_strfreev(lines);
         ret = bacon_shell_get_last_exit_code(shell);
+        bacon_shell_shutdown(shell);
         g_object_unref(shell);
         return ret;
     }

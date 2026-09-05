@@ -335,6 +335,22 @@ void bacon_shell_set_last_exit_code (BaconShell *self,
 void bacon_shell_quit (BaconShell *self);
 
 /**
+ * bacon_shell_shutdown:
+ * @self: a #BaconShell
+ *
+ * Performs end-of-session work: runs any `trap ... EXIT` action,
+ * dispatches #BaconStartupShutdown shutdown hooks, and saves history.
+ *
+ * Safe to call more than once; only the first call does anything.
+ *
+ * Every execution mode must call this. It used to live inline at the
+ * end of bacon_shell_run(), so a `-c` command, a script and piped stdin
+ * exited without running an EXIT trap, without telling modules the
+ * shell was going away, and without saving history.
+ */
+void bacon_shell_shutdown (BaconShell *self);
+
+/**
  * bacon_shell_execute_c_block:
  * @self: a #BaconShell
  * @code: C source code (body of main, without outer braces)
