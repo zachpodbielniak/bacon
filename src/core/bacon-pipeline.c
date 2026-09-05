@@ -16,6 +16,7 @@
 #include "../interfaces/bacon-executable.h"
 #include "../commands/bacon-command.h"
 #include "../executables/bacon-external-command.h"
+#include "../module/bacon-module-manager.h"
 #include "../boxed/bacon-redirection.h"
 #include "../boxed/bacon-pipeline-result.h"
 #include "../bacon-types.h"
@@ -515,6 +516,10 @@ bacon_pipeline_execute(BaconPipeline  *self,
     gboolean all_success;
     gboolean job_control;
     gboolean terminal_given;
+    BaconModuleManager *of_mm;
+    gboolean of_active;
+    int of_pipe[2];
+    int of_saved_stdout;
 
     g_return_val_if_fail(BACON_IS_PIPELINE(self), -1);
 
@@ -569,6 +574,58 @@ bacon_pipeline_execute(BaconPipeline  *self,
 
     pids = g_new0(GPid, n_stages);
     exit_codes = g_array_sized_new(FALSE, TRUE, sizeof(gint), n_stages);
+
+    /*
+     * Output filtering.
+     *
+     * Command output normally goes straight to the descriptor this
+     * process inherited, so there is nothing for a BaconOutputFilter to
+     * read.  When -- and only when -- an active module provides one, the
+     * pipeline's stdout is pointed at a pipe for the duration, drained
+     * in the parent, passed through the filter chain and written on to
+     * the real stdout.
+     *
+     * Gating on has_output_filter() keeps this free for everyone else:
+     * with no such module the descriptor is untouched and behaviour is
+     * bit-for-bit what it was.  The cost when it is on is real and worth
+     * stating: children see a pipe rather than a tty, so programs that
+     * probe isatty() will drop colour and switch to block buffering, and
+     * full-screen programs should not be run under a filter at all.
+     *
+     * Both pipe ends are FD_CLOEXEC: fd 1 survives exec because dup2()
+     * clears the flag on the copy, while the stray descriptors close in
+     * every child that execs, so the parent's read sees EOF once the
+     * writers are gone.  A stage that redirects its own stdout replaces
+     * fd 1 after the fork and is therefore not captured, which is the
+     * behaviour you want for `cmd > file`.
+     */
+    of_mm = (shell != NULL) ? bacon_shell_get_module_manager(shell) : NULL;
+    of_active = (of_mm != NULL)
+        && bacon_module_manager_has_output_filter(of_mm);
+    of_pipe[0] = -1;
+    of_pipe[1] = -1;
+    of_saved_stdout = -1;
+
+    if (of_active) {
+        if (pipe(of_pipe) < 0) {
+            of_active = FALSE;
+        } else {
+            fcntl(of_pipe[0], F_SETFD, FD_CLOEXEC);
+            fcntl(of_pipe[1], F_SETFD, FD_CLOEXEC);
+
+            of_saved_stdout = dup(STDOUT_FILENO);
+            if (of_saved_stdout < 0) {
+                close(of_pipe[0]);
+                close(of_pipe[1]);
+                of_pipe[0] = -1;
+                of_pipe[1] = -1;
+                of_active = FALSE;
+            } else {
+                fcntl(of_saved_stdout, F_SETFD, FD_CLOEXEC);
+                dup2(of_pipe[1], STDOUT_FILENO);
+            }
+        }
+    }
 
     /* Fork/exec each stage */
     for (i = 0; i < n_stages; i++) {
@@ -730,6 +787,49 @@ bacon_pipeline_execute(BaconPipeline  *self,
             g_free(pipes[i]);
         }
         g_free(pipes);
+    }
+
+    /*
+     * Drain the capture pipe *before* reaping, so a stage producing more
+     * than a pipe buffer's worth of output cannot block on write() while
+     * we block in waitpid().
+     */
+    if (of_active) {
+        GString *captured;
+        gchar    buf[4096];
+        gssize   n_read;
+        gchar   *filtered;
+        gsize    out_len;
+
+        /* Put the real stdout back before writing anything to it. */
+        dup2(of_saved_stdout, STDOUT_FILENO);
+        close(of_saved_stdout);
+        of_saved_stdout = -1;
+
+        /* Drop the parent's write end so the read below can see EOF. */
+        close(of_pipe[1]);
+        of_pipe[1] = -1;
+
+        captured = g_string_new(NULL);
+        while ((n_read = read(of_pipe[0], buf, sizeof(buf))) > 0)
+            g_string_append_len(captured, buf, n_read);
+
+        close(of_pipe[0]);
+        of_pipe[0] = -1;
+
+        out_len = captured->len;
+        filtered = bacon_module_manager_dispatch_output_filter(
+                       of_mm, captured->str, captured->len, &out_len);
+
+        if (filtered != NULL) {
+            if (out_len > 0)
+                (void)!write(STDOUT_FILENO, filtered, out_len);
+            g_free(filtered);
+        } else if (captured->len > 0) {
+            (void)!write(STDOUT_FILENO, captured->str, captured->len);
+        }
+
+        g_string_free(captured, TRUE);
     }
 
     /* Wait for all children and collect exit codes */

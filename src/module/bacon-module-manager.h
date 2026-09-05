@@ -327,6 +327,20 @@ gboolean bacon_module_manager_dispatch_command_interceptor (BaconModuleManager *
  * Returns: (transfer full) (nullable): filtered text, or %NULL.
  *          Free with g_free().
  */
+/**
+ * bacon_module_manager_has_output_filter:
+ * @self: a #BaconModuleManager
+ *
+ * Returns whether any *active* module implements #BaconOutputFilter.
+ *
+ * Capturing command output is only worth its cost when something will
+ * actually consume it, so the pipeline uses this to decide whether to
+ * route stdout through a pipe at all.
+ *
+ * Returns: %TRUE if at least one active module filters output
+ */
+gboolean bacon_module_manager_has_output_filter (BaconModuleManager *self);
+
 gchar *bacon_module_manager_dispatch_output_filter (BaconModuleManager *self,
                                                    const gchar       *text,
                                                    gsize              len,

@@ -372,13 +372,13 @@ HELLO, ZACH!
 ** Module System
 bacon has a GInterface-based plugin architecture with 13 hook GInterfaces. Modules are shared libraries (=.so=) loaded at startup from the build tree (development), the installed module directory (=$(PREFIX)/lib*/bacon/modules=), and any path passed with =-M=.
 
-*Note:* 12 of the 13 interfaces are dispatched by the core. =BaconOutputFilter= is the exception --- filtering command output would require routing every child's stdout back through the shell, which the execution model does not currently do, so that interface is declared but never fired. See [[file:docs/module-development.org][Module Development]] for each hook's status.
+*Note:* all 13 interfaces are dispatched by the core. =BaconOutputFilter= routes command output through a pipe so a module can rewrite it, and is engaged only when an active module actually implements it --- with none loaded, output goes straight to the inherited descriptor as before. See [[file:docs/module-development.org][Module Development]] for each hook's status and the trade-offs of output capture.
 
 *** Hook Interfaces
 - *BaconStartupShutdown* --- shell lifecycle (init, teardown)
 - *BaconPromptProvider* --- custom prompt rendering
 - *BaconInputFilter* --- transform input before parsing
-- *BaconOutputFilter* --- transform output before display (declared, not yet dispatched)
+- *BaconOutputFilter* --- transform output before display
 - *BaconCompletionProvider* --- tab completion sources
 - *BaconCommandInterceptor* --- intercept/rewrite commands before execution
 - *BaconDirectoryHook* --- react to directory changes
@@ -487,7 +487,7 @@ bacon/
 │   ├── module/                 # Module base class and manager
 │   └── boxed/                  # GBoxed types (tokens, completions, redirections, ...)
 ├── modules/                    # First-party plugin modules
-├── tests/                      # GLib GTest suite (689 tests across 29 suites)
+├── tests/                      # GLib GTest suite (690 tests across 29 suites)
 ├── deps/                       # Bundled submodules (crispy, yaml-glib)
 ├── data/                       # Desktop files, shell registration
 ├── config.mk                   # Build configuration

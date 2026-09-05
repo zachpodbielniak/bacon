@@ -34,10 +34,13 @@
 #include "../src/interfaces/bacon-directory-hook.h"
 #include "../src/interfaces/bacon-job-hook.h"
 #include "../src/interfaces/bacon-pipeline-observer.h"
+#include "../src/interfaces/bacon-output-filter.h"
 #include "../src/core/bacon-builtins.h"
 #include "../src/core/bacon-job-manager.h"
 #include "../src/core/bacon-environment.h"
 #include <glib/gstdio.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include "../src/core/bacon-pipeline.h"
 #include "../src/core/bacon-pipeline-stage.h"
 
@@ -824,6 +827,78 @@ test_obs_module_new(ObsRecord *record)
     return BACON_MODULE(self);
 }
 
+
+/* ---- Output-filter test module ---- */
+
+typedef struct {
+    gboolean called;
+    gchar   *last_text;
+} OutRecord;
+
+#define TEST_TYPE_OUT_MODULE (test_out_module_get_type())
+G_DECLARE_FINAL_TYPE(TestOutModule, test_out_module, TEST, OUT_MODULE,
+                     BaconModule)
+
+struct _TestOutModule
+{
+    BaconModule parent_instance;
+    OutRecord  *record;
+};
+
+static gboolean
+test_out_module_activate(BaconModule *m) { (void)m; return TRUE; }
+
+static const gchar *
+test_out_module_get_name(BaconModule *m) { (void)m; return "test-out-module"; }
+
+static gchar *
+test_out_module_filter_output(BaconOutputFilter *self, const gchar *text,
+                              gsize len, gsize *out_len)
+{
+    TestOutModule *mod = TEST_OUT_MODULE(self);
+    gchar *up;
+
+    mod->record->called = TRUE;
+    g_free(mod->record->last_text);
+    mod->record->last_text = g_strndup(text, len);
+
+    up = g_ascii_strup(text, (gssize)len);
+    *out_len = strlen(up);
+    return up;
+}
+
+static void
+test_out_module_iface_init(BaconOutputFilterInterface *iface)
+{
+    iface->filter_output = test_out_module_filter_output;
+}
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(TestOutModule, test_out_module,
+    BACON_TYPE_MODULE,
+    G_IMPLEMENT_INTERFACE(BACON_TYPE_OUTPUT_FILTER,
+                          test_out_module_iface_init))
+
+static void
+test_out_module_class_init(TestOutModuleClass *klass)
+{
+    BaconModuleClass *mc = BACON_MODULE_CLASS(klass);
+
+    mc->activate = test_out_module_activate;
+    mc->get_name = test_out_module_get_name;
+}
+
+static void
+test_out_module_init(TestOutModule *self) { self->record = NULL; }
+
+static BaconModule *
+test_out_module_new(OutRecord *record)
+{
+    TestOutModule *self = g_object_new(TEST_TYPE_OUT_MODULE, NULL);
+
+    self->record = record;
+    return BACON_MODULE(self);
+}
+
 static BaconShell *
 make_shell(void)
 {
@@ -1161,6 +1236,50 @@ test_pipeline_observer_is_registered(void)
     g_object_unref(mod);
 }
 
+
+/*
+ * Output filtering needs the shell to route command output through a
+ * pipe; with no filter module loaded it must leave stdout alone, so the
+ * capture is gated on an active BaconOutputFilter existing at all.
+ */
+static void
+test_core_fires_output_filter(void)
+{
+    g_autoptr(BaconShell) shell = make_shell();
+    BaconModuleManager *mm = bacon_shell_get_module_manager(shell);
+    OutRecord rec = { FALSE, NULL };
+    BaconModule *mod = test_out_module_new(&rec);
+    int devnull;
+    int saved_stdout;
+
+    bacon_shell_register_default_builtins(shell);
+
+    /* Before any filter is registered the manager reports none. */
+    g_assert_false(bacon_module_manager_has_output_filter(mm));
+
+    activate_module(mm, mod);
+    g_assert_true(bacon_module_manager_has_output_filter(mm));
+
+    /* Keep the transformed output out of the TAP stream. */
+    saved_stdout = dup(STDOUT_FILENO);
+    devnull = open("/dev/null", O_WRONLY);
+    g_assert_cmpint(devnull, >=, 0);
+    dup2(devnull, STDOUT_FILENO);
+
+    bacon_shell_execute_line(shell, "echo filtered-me");
+
+    dup2(saved_stdout, STDOUT_FILENO);
+    close(saved_stdout);
+    close(devnull);
+
+    g_assert_true(rec.called);
+    g_assert_nonnull(rec.last_text);
+    g_assert_nonnull(strstr(rec.last_text, "filtered-me"));
+
+    g_free(rec.last_text);
+    g_object_unref(mod);
+}
+
 static void
 test_priority_order(void)
 {
@@ -1327,6 +1446,8 @@ main(int argc, char **argv)
                     test_core_fires_input_filter);
     g_test_add_func("/module/core/pipeline-observer-registered",
                     test_pipeline_observer_is_registered);
+    g_test_add_func("/module/core/output-filter",
+                    test_core_fires_output_filter);
     g_test_add_func("/module/dispatch/interceptor-beats-claiming-error-handler",
                     test_interceptor_beats_claiming_error_handler);
     g_test_add_func("/module/dispatch/error-handler-fires-when-unintercepted",

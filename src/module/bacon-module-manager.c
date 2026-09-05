@@ -843,6 +843,28 @@ bacon_module_manager_dispatch_command_interceptor(
  * BaconOutputFilter is declared but never fired, and docs/modules.org
  * says so.
  */
+gboolean
+bacon_module_manager_has_output_filter(
+    BaconModuleManager *self
+){
+    GPtrArray *list;
+    guint i;
+
+    g_return_val_if_fail(BACON_IS_MODULE_MANAGER(self), FALSE);
+
+    list = self->hook_lists[BACON_HOOK_OUTPUT_FILTER];
+    for (i = 0; i < list->len; i++)
+    {
+        BaconHookEntry *entry;
+
+        entry = (BaconHookEntry *)g_ptr_array_index(list, i);
+        if (bacon_module_is_active(entry->module))
+            return TRUE;
+    }
+
+    return FALSE;
+}
+
 gchar *
 bacon_module_manager_dispatch_output_filter(
     BaconModuleManager *self,

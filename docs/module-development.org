@@ -298,9 +298,8 @@ invoked. See the bug list at the end.
 
 * Hook status at a glance
 
-All but one of the thirteen interfaces are dispatched by the core. This
-table is the authoritative status; the sections below give the vtables
-and semantics.
+All thirteen interfaces are dispatched by the core. This table is the
+authoritative status; the sections below give the vtables and semantics.
 
 | Interface | Fires from |
 |---------------------------+--------------------------------------------------------|
@@ -316,15 +315,24 @@ and semantics.
 | ~BaconVariableHook~       | bridged from ~BaconEnvironment::variable-changed~       |
 | ~BaconJobHook~            | bridged from ~BaconJobManager::job-{started,finished,stopped}~ |
 | ~BaconPipelineObserver~   | around ~bacon_pipeline_execute()~                       |
-| ~BaconOutputFilter~       | *never* --- deliberately, see below                     |
+| ~BaconOutputFilter~       | around ~bacon_pipeline_execute()~, when a filter is active |
 
-~BaconOutputFilter~ is declared but not dispatched. Filtering output would
-mean routing every child's stdout back through the shell rather than to
-the inherited descriptor: a pipe and a copy per command, broken tty
-semantics for interactive programs, and a change to what redirections
-mean. No first-party module implements it. The dispatcher is kept so the
-capability can be added if the execution model ever gains an
-output-capture path.
+~BaconOutputFilter~ needs the pipeline to capture output, which it does
+by pointing stdout at a pipe, draining it in the parent, running the
+filter chain and writing the result on to the real stdout. That is gated
+on ~bacon_module_manager_has_output_filter()~: with no active filter the
+descriptor is untouched and behaviour is exactly what it was.
+
+Two consequences worth knowing before you write one. Children see a pipe
+rather than a tty, so programs that probe ~isatty()~ drop colour and
+switch to block buffering, and full-screen programs should not be run
+under a filter. A stage that redirects its own stdout (~cmd > file~)
+replaces fd 1 after the fork and is therefore not captured, so the file
+gets raw output --- which is the behaviour you want.
+
+The pipe is drained *before* the children are reaped, so a command
+producing more than a pipe buffer's worth of output cannot block on
+~write()~ while the shell blocks in ~waitpid()~.
 
 A note for anyone adding a hook: it is not enough for the dispatcher to
 exist and be unit-tested. ~BaconPipelineObserver~ was dead three ways at

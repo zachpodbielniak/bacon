@@ -52,7 +52,7 @@ one call to =bacon_shell_run()=. This means:
 
 - =tests/test-*.c= link directly against =libbacon-1.0= and drive
   =BaconShell=, =BaconParser=, etc. as a library, with no subprocess spawning
-  needed for most of the 689 tests.
+  needed for most of the 690 tests.
 - A module (=modules/*.so=) also links against the library and gets the full
   public API through the umbrella header =src/bacon.h= (=src/main.c= and
   every module both =#include <bacon.h>=, never individual headers directly
@@ -1109,15 +1109,21 @@ for the remainder of that call; a re-entrancy guard
 (~priv->in_input_filter~) means a filter cannot rewrite its own output
 forever.
 
-=BaconOutputFilter= remains *declared but never dispatched*, and this one
-is a deliberate gap rather than an oversight. Filtering output would mean
-routing every child process's stdout back through the shell; today it goes
-straight to the inherited file descriptor. Capturing it would cost a pipe
-and a copy per command, break interactive programs that expect a tty, and
-change what redirections mean — an architectural change, not a missing
-call. No first-party module implements the interface. The dispatcher is
-kept, with a comment saying exactly this, so the capability can be wired
-if the execution model ever grows an output-capture path.
+=BaconOutputFilter= is dispatched from ~bacon_pipeline_execute()=. It
+needs output the shell can actually see, so when an active module
+implements the interface the pipeline points stdout at a pipe, drains it
+in the parent, runs the filter chain, and writes the result on to the
+real stdout. The capture is gated on
+~bacon_module_manager_has_output_filter()~ — with no filter loaded the
+descriptor is untouched and behaviour is unchanged.
+
+The pipe is drained before the children are reaped, so a command emitting
+more than a pipe buffer cannot block in ~write()~ while the shell blocks
+in ~waitpid()~. Both ends carry ~FD_CLOEXEC~: ~dup2()~ clears the flag on
+fd 1 so it survives ~exec~, while the stray descriptors close in every
+child that execs, letting the parent's read see EOF. A stage that
+redirects its own stdout replaces fd 1 after the fork, so ~cmd > file~
+writes raw output to the file rather than filtered output.
 
 * Environment and Variables
 
