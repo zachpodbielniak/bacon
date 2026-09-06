@@ -14,6 +14,8 @@
 #include "bacon-timer-module.h"
 #include <interfaces/bacon-pipeline-observer.h>
 #include <interfaces/bacon-prompt-provider.h>
+#include <core/bacon-shell.h>
+#include <module/bacon-module-manager.h>
 #include <bacon-types.h>
 
 #include <gmodule.h>
@@ -151,14 +153,23 @@ bacon_timer_module_render_prompt(BaconPromptProvider *provider,
                                 gpointer            shell)
 {
 	BaconTimerModule *self = BACON_TIMER_MODULE(provider);
-
-	(void)shell;
+	BaconModuleManager *manager;
+	BaconModule *starship;
 
 	if (!self->has_duration)
 		return NULL;
 
 	/* clear for next round */
 	self->has_duration = FALSE;
+
+	/* Starship owns duration placement; still consume this one-shot value. */
+	if (shell != NULL)
+	{
+		manager = bacon_shell_get_module_manager(BACON_SHELL(shell));
+		starship = bacon_module_manager_get_module(manager, "starship");
+		if (starship != NULL && bacon_module_is_active(starship))
+			return NULL;
+	}
 
 	if (self->last_duration >= 60.0)
 	{

@@ -124,7 +124,7 @@ modules load. See the verification log at the end of this document.
 | pipelog              | Logs every pipeline run to JSONL + stats command            | PipelineObserver, CommandInterceptor, CompletionProvider          | json-glib                          | =pipelog=                          |
 | sandbox              | Run a command in isolated Linux namespaces                 | CommandInterceptor, CompletionProvider                          | Linux user namespaces (kernel)     | =sandbox=                          |
 | smart_paste          | Detects multi-line paste, offers to convert to =;=-joined  | InputFilter                                                     | none                                | no                                  |
-| starship             | Delegates prompt rendering to the =starship= binary         | PromptProvider                                                  | =starship=                         | no                                  |
+| starship             | Delegates prompt rendering to the =starship= binary         | PipelineObserver, PromptProvider                                | =starship=                         | no                                  |
 | structured_pipeline  | Typed, tabular data flowing through pipelines (JSON/GVariant)| CommandInterceptor, CompletionProvider                         | none (uses GIO for =ls --structured=)| =where=, =select=, =sort-by=, =from-json=, =to-json=, =to-table=, =builtins=, =ls --structured= |
 | sudo_bang            | Esc,Esc toggles a =sudo = prefix on the current line        | StartupShutdown                                                 | readline                           | no                                  |
 | syntax_highlight     | Colors the command word as you type (color/builtin/alias/unknown)| InputFilter                                                | none                                | no                                  |
@@ -536,19 +536,19 @@ commands.
 Delegates prompt rendering entirely to the external
 [[https://starship.rs][starship]] binary.
 
-- *Implements:* =BaconPromptProvider= only.
+- *Implements:* =BaconPipelineObserver=, =BaconPromptProvider=.
 - *Priority:* =BACON_MODULE_PRIORITY_HIGH=, set explicitly in
-  =bacon_starship_module_init()= so starship's prompt wins over other
-  prompt providers (e.g. =git=, =timer=) that run at normal priority.
+  =bacon_starship_module_init()= so starship renders before normal-priority prompt providers. Priority controls ordering, not exclusivity; =timer= explicitly suppresses its segment when Starship is active.
 - *Requirements:* the =starship= binary on =$PATH=
   (=g_find_program_in_path("starship")=). If missing, activation logs
   =starship module: 'starship' binary not found in PATH= and =activate()=
   returns =FALSE= — the module does not load, and prompt rendering falls
   back to whatever the shell/other modules provide.
 - *Behavior:* sets =STARSHIP_SHELL=bacon= in the environment and invokes
-  =starship prompt --status=EXIT_CODE --jobs=N_JOBS= on every prompt
+  =starship prompt --status=EXIT_CODE --jobs=N_JOBS --cmd-duration=MILLISECONDS= on every prompt
   render, wrapping the ANSI escape sequences in readline's =\001=/=\002=
   invisible-region markers so line-length calculation stays correct.
+- *Duration:* monotonic elapsed milliseconds from the first pipeline stage start through each stage completion, independent of the =timer= module. The value is zero before any pipeline, resets on the next first-stage start, and is updated even for sub-millisecond commands (zero after truncation), so short commands cannot retain an earlier long duration. Starship's own =cmd_duration= configuration controls visibility and placement; prompt redraws retain the latest value. Activation and deactivation clear timing state.
 - *Usage:* set =prompt_format=""= in your bacon config so nothing else
   (e.g. the =git= module) also renders a prompt segment — starship then
   owns the whole prompt line, as documented in the module's own header
@@ -684,6 +684,7 @@ Shows elapsed wall-clock time as a prompt suffix after a slow command.
   recomputed on every stage-completed event, capturing roughly the total
   time from first stage start to last stage completion. Once shown, the
   duration is cleared for the next command.
+- *Interaction with =starship=:* when the shell's module manager contains an active =starship= module, timer consumes its one-shot duration but returns no prompt segment. This avoids appending text after Starship's completed prompt; Starship receives timing independently. With Starship absent or inactive, timer's threshold, formatting and one-shot behavior are unchanged.
 - *Requirements:* none.
 - *Builtins / keybindings / variables:* none.
 

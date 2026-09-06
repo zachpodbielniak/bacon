@@ -7,7 +7,7 @@
  *
  * This module implements BaconPromptProvider to render prompts via
  * the starship binary (https://starship.rs).  It sets STARSHIP_SHELL=bacon
- * and passes --status and --jobs flags so starship can reflect shell state.
+ * and passes --status, --jobs and --cmd-duration to reflect shell state.
  *
  * ANSI escape sequences in the output are wrapped in readline's
  * \001/\002 markers so that line length calculation works correctly.
@@ -20,6 +20,7 @@
 #define BACON_COMPILATION
 #include "bacon-starship-module.h"
 #include <interfaces/bacon-prompt-provider.h>
+#include <interfaces/bacon-pipeline-observer.h>
 #include <core/bacon-shell.h>
 #include <core/bacon-job-manager.h>
 #include <bacon-types.h>
@@ -36,15 +37,20 @@ struct _BaconStarshipModule
 
     gchar       *starship_path;    /* resolved path to starship binary */
     gboolean     available;        /* TRUE if starship was found       */
+	gint64       start_time;       /* monotonic pipeline start (us) */
+	gint64       last_duration;    /* elapsed milliseconds */
 };
 
 /* ── forward declarations for interface methods ────────────────────── */
 
 static void bacon_starship_module_prompt_provider_init(BaconPromptProviderInterface *iface);
+static void bacon_starship_module_pipeline_observer_init(BaconPipelineObserverInterface *iface);
 
 /* ── type registration ─────────────────────────────────────────────── */
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(BaconStarshipModule, bacon_starship_module, BACON_TYPE_MODULE,
+    G_IMPLEMENT_INTERFACE(BACON_TYPE_PIPELINE_OBSERVER,
+                          bacon_starship_module_pipeline_observer_init)
     G_IMPLEMENT_INTERFACE(BACON_TYPE_PROMPT_PROVIDER,
                           bacon_starship_module_prompt_provider_init))
 
@@ -173,6 +179,8 @@ bacon_starship_module_activate(BaconModule *module)
 {
     BaconStarshipModule *self = BACON_STARSHIP_MODULE(module);
 
+	self->start_time = 0;
+	self->last_duration = 0;
     self->starship_path = g_find_program_in_path("starship");
     self->available     = (self->starship_path != NULL);
 
@@ -192,6 +200,8 @@ bacon_starship_module_deactivate(BaconModule *module)
 
     g_clear_pointer(&self->starship_path, g_free);
     self->available = FALSE;
+	self->start_time = 0;
+	self->last_duration = 0;
 }
 
 static const gchar *
@@ -229,8 +239,9 @@ bacon_starship_module_render_prompt(BaconPromptProvider *provider,
     exit_code = bacon_shell_get_last_exit_code(BACON_SHELL(shell));
     n_jobs    = count_active_jobs(BACON_SHELL(shell));
 
-    cmdline = g_strdup_printf("%s prompt --status=%d --jobs=%u",
-                              self->starship_path, exit_code, n_jobs);
+    cmdline = g_strdup_printf("%s prompt --status=%d --jobs=%u --cmd-duration=%" G_GINT64_FORMAT,
+                              self->starship_path, exit_code, n_jobs,
+                              self->last_duration);
 
     if (!g_spawn_command_line_sync(cmdline, &raw_output, NULL, &status, NULL))
     {
@@ -266,6 +277,46 @@ static void
 bacon_starship_module_prompt_provider_init(BaconPromptProviderInterface *iface)
 {
     iface->render_prompt = bacon_starship_module_render_prompt;
+}
+
+/* Track the same pipeline interval as timer, without its display threshold. */
+static void
+bacon_starship_module_on_stage_started(BaconPipelineObserver *observer,
+                                     gpointer               pipeline,
+                                     guint                  stage_index)
+{
+	BaconStarshipModule *self = BACON_STARSHIP_MODULE(observer);
+
+	(void)pipeline;
+	if (stage_index == 0)
+	{
+		self->start_time = g_get_monotonic_time();
+		self->last_duration = 0;
+	}
+}
+
+/* Each completion extends the duration from the first stage's start. */
+static void
+bacon_starship_module_on_stage_completed(BaconPipelineObserver *observer,
+                                       gpointer               pipeline,
+                                       guint                  stage_index,
+                                       gint                   exit_code)
+{
+	BaconStarshipModule *self = BACON_STARSHIP_MODULE(observer);
+
+	(void)pipeline;
+	(void)stage_index;
+	(void)exit_code;
+	if (self->start_time > 0)
+		self->last_duration = (g_get_monotonic_time() - self->start_time) / 1000;
+}
+
+/* Register both ends of the pipeline timing interval. */
+static void
+bacon_starship_module_pipeline_observer_init(BaconPipelineObserverInterface *iface)
+{
+	iface->on_stage_started = bacon_starship_module_on_stage_started;
+	iface->on_stage_completed = bacon_starship_module_on_stage_completed;
 }
 
 /* ── GObject lifecycle ─────────────────────────────────────────────── */
