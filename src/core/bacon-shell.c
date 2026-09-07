@@ -1549,7 +1549,10 @@ try_variable_assignment(BaconShellPrivate *priv, const gchar *text,
             is_prefix = (*after != '\0');
         }
 
-        /* Remember the old value so a prefix assignment can be undone. */
+        /* Remember the old value so a prefix assignment can be undone.
+         * Stride is name, old-value, was-exported ("1" or NULL).  A
+         * prefix is exported to the command (POSIX) even if the
+         * variable was not previously marked for export. */
         if (is_prefix && saved != NULL) {
             const gchar *old_value;
 
@@ -1557,12 +1560,17 @@ try_variable_assignment(BaconShellPrivate *priv, const gchar *text,
             g_ptr_array_add(saved, g_strdup(name));
             g_ptr_array_add(saved, old_value != NULL
                             ? g_strdup(old_value) : NULL);
+            g_ptr_array_add(saved,
+                            bacon_environment_is_exported(priv->env, name)
+                            ? g_strdup("1") : NULL);
         }
 
         bacon_environment_set(priv->env, name, value);
 
-        /* allexport (set -a): auto-export every variable assignment */
-        if (priv->flags & BACON_FLAG_ALLEXPORT)
+        /* allexport (set -a): auto-export every variable assignment.
+         * A prefix assignment is exported for the duration of the
+         * command even without -a, so fork/execve sees it. */
+        if (is_prefix || (priv->flags & BACON_FLAG_ALLEXPORT))
             bacon_environment_export(priv->env, name);
 
         g_free(name);
@@ -6274,23 +6282,33 @@ bacon_shell_execute_line(BaconShell   *self,
             }
 
             /*
-             * Undo a prefix assignment.  `saved` holds name/old-value
-             * pairs; a NULL old value means the variable did not exist.
+             * Undo a prefix assignment.  `saved` holds name / old-value
+             * / was-exported triples; a NULL old value means the
+             * variable did not exist.
              */
             {
                 guint si;
 
-                for (si = 0; si + 1 < saved->len; si += 2) {
+                for (si = 0; si + 2 < saved->len; si += 3) {
                     const gchar *sname;
                     const gchar *sval;
+                    const gchar *was_exported;
 
                     sname = g_ptr_array_index(saved, si);
                     sval = g_ptr_array_index(saved, si + 1);
+                    was_exported = g_ptr_array_index(saved, si + 2);
 
                     if (sval != NULL)
                         bacon_environment_set(priv->env, sname, sval);
                     else
                         bacon_environment_unset(priv->env, sname);
+
+                    if (sval != NULL) {
+                        if (was_exported != NULL)
+                            bacon_environment_export(priv->env, sname);
+                        else
+                            bacon_environment_unexport(priv->env, sname);
+                    }
                 }
             }
 

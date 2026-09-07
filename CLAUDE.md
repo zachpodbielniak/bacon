@@ -3,7 +3,7 @@
 ## Build
 
 - `make` for release, `make DEBUG=1` for debug
-- `make test` to run tests (828 tests across 37 suites)
+- `make test` to run tests (830 tests across 37 suites)
 - `make modules` to build plugins
 - `make clean` to clean
 - `make install-deps` to install system dependencies
@@ -258,9 +258,6 @@ needs the close-escape-reopen dance.
 - Bare `$10` is `$1` + literal `0`; use `${10}` for the tenth positional parameter (supported).
 - Ctrl+C discards the current line in interactive mode (expected behavior)
 - Module CFLAGS must use single-quoted paths in Makefiles to avoid make variable expansion
-- `FOO=bar cmd` is misread as a plain assignment whose value is the rest
-  of the line, so the command never runs and `$FOO` holds `bar cmd`.
-  `PATH=... make` and `DEBUG=1 ./run.sh` are silent no-ops with exit 0
 - `make -j` can race the shared library against `bacon-language-server`,
   which links against it: `file format not recognized`, or undefined
   `bacon_c_detect_*`. Re-running succeeds; the LSP target is missing a

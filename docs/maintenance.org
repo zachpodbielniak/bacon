@@ -351,7 +351,7 @@ the =test= target's recipe in the =Makefile= (not a separate script):
   any suite failed, a second line with the failure counts plus a non-zero
   exit from =make=.
 
-As of this writing the suite runs *828 cases across 37 suites*
+As of this writing the suite runs *830 cases across 37 suites*
 (including =test-hotpath=). CLAUDE.md and README.org should match.
 
 ** =make test VERBOSE=1=
@@ -611,7 +611,7 @@ the diff — follow that pattern; see any of the commits above with
 Not a formally documented process in the repo, but derivable from what the
 build actually requires to produce a self-consistent release:
 
-1. Confirm =make test= passes cleanly (828/828 cases, 37/37 suites as of
+1. Confirm =make test= passes cleanly (830/830 cases, 37/37 suites as of
    this writing — see [[*The test system]]).
 2. Bump =VERSION_MAJOR=/=MINOR=/=MICRO= in =config.mk= as appropriate (see
    [[*Bumping the version]]); this is the *only* place version numbers live —

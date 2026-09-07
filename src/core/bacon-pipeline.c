@@ -34,6 +34,8 @@
 #include <string.h>
 #include <termios.h>
 
+extern char **environ;
+
 /**
  * SECTION:bacon-pipeline
  * @title: BaconPipeline
@@ -752,20 +754,35 @@ bacon_pipeline_execute(BaconPipeline  *self,
                     _exit(1);
 
                 /* Exec.  If lookup already resolved a full path, use
-                 * execv so the child does not walk PATH a second time.
-                 * argv[0] stays as typed (bash does this).  Fall back
-                 * to execvp if the hashed file vanished between lookup
-                 * and exec. */
+                 * execve so the child does not walk PATH a second time.
+                 * argv[0] stays as typed (bash does this).  Pass the
+                 * shell's exported environment — prefix assignments
+                 * and updates to exported vars live there, not in the
+                 * process environ fork would inherit.  Fall back to
+                 * execvpe/execvp if the hashed file vanished. */
                 argv_strv = build_argv_strv(stage);
-                if (BACON_IS_EXTERNAL_COMMAND(exec)) {
-                    const gchar *resolved;
+                {
+                    gchar **envp;
 
-                    resolved = bacon_external_command_get_path(
-                        BACON_EXTERNAL_COMMAND(exec));
-                    if (resolved != NULL && strchr(resolved, '/') != NULL)
-                        execv(resolved, argv_strv);
+                    envp = NULL;
+                    if (shell != NULL)
+                        envp = bacon_environment_get_environ(
+                            bacon_shell_get_environment(shell));
+
+                    if (BACON_IS_EXTERNAL_COMMAND(exec)) {
+                        const gchar *resolved;
+
+                        resolved = bacon_external_command_get_path(
+                            BACON_EXTERNAL_COMMAND(exec));
+                        if (resolved != NULL &&
+                            strchr(resolved, '/') != NULL)
+                            execve(resolved, argv_strv,
+                                   envp != NULL ? envp : environ);
+                    }
+                    if (envp != NULL && strchr(argv_strv[0], '/') != NULL)
+                        execve(argv_strv[0], argv_strv, envp);
+                    execvp(argv_strv[0], argv_strv);
                 }
-                execvp(argv_strv[0], argv_strv);
 
                 /* If exec fails */
                 _exit(BACON_EXIT_NOT_FOUND);

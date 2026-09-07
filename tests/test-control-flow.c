@@ -14,6 +14,7 @@
 #define BACON_COMPILATION
 
 #include <glib.h>
+#include <glib/gstdio.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -1089,6 +1090,78 @@ test_assignment_prefix_runs_command_and_restores(void)
 }
 
 /*
+ * POSIX: a prefix assignment is exported to that command only.
+ * bacon_environment_set() never touched the process environment, and
+ * fork/execvp inherited the process env, so `FOO=bar printenv FOO`
+ * printed nothing and `export FOO=old; FOO=new; printenv FOO` still
+ * showed old.
+ */
+static gchar *
+run_printenv(BaconShell *shell, const gchar *prefix, const gchar *var)
+{
+	gchar *printenv;
+	gchar *tmp;
+	gchar *cmd;
+	gchar *contents;
+	gint fd;
+
+	printenv = g_find_program_in_path("printenv");
+	g_assert_nonnull(printenv);
+
+	fd = g_file_open_tmp("bacon-printenv-XXXXXX", &tmp, NULL);
+	g_assert_cmpint(fd, >=, 0);
+	close(fd);
+
+	cmd = g_strdup_printf("%s%s %s > %s", prefix, printenv, var, tmp);
+	(void)bacon_shell_execute_line(shell, cmd);
+	g_free(cmd);
+	g_free(printenv);
+
+	contents = NULL;
+	g_file_get_contents(tmp, &contents, NULL, NULL);
+	g_unlink(tmp);
+	g_free(tmp);
+	g_assert_nonnull(contents);
+	return g_strstrip(contents);
+}
+
+static void
+test_assignment_prefix_visible_to_external(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gchar *out;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	out = run_printenv(shell, "BACON_EXT_PREFIX=secret ",
+	                   "BACON_EXT_PREFIX");
+	g_assert_cmpstr(out, ==, "secret");
+	g_free(out);
+	g_assert_null(bacon_environment_get(env, "BACON_EXT_PREFIX"));
+
+	g_object_unref(shell);
+}
+
+static void
+test_exported_assignment_visible_to_external(void)
+{
+	BaconShell *shell;
+	gchar *out;
+
+	shell = make_shell();
+
+	bacon_shell_execute_line(shell, "export BACON_EXT_EXPORTED=old");
+	bacon_shell_execute_line(shell, "BACON_EXT_EXPORTED=new");
+	out = run_printenv(shell, "", "BACON_EXT_EXPORTED");
+	g_assert_cmpstr(out, ==, "new");
+	g_free(out);
+
+	g_object_unref(shell);
+}
+
+/*
  * Compound commands are detected before variable expansion, so the case
  * subject arrived unexpanded: `case $V in` compared the literal "$V"
  * and matched nothing, not even *).
@@ -1680,6 +1753,10 @@ main(int argc, char **argv)
 	                test_assignment_visible_to_following_command);
 	g_test_add_func("/control/assign/prefix-runs-and-restores",
 	                test_assignment_prefix_runs_command_and_restores);
+	g_test_add_func("/control/assign/prefix-visible-to-external",
+	                test_assignment_prefix_visible_to_external);
+	g_test_add_func("/control/assign/exported-visible-to-external",
+	                test_exported_assignment_visible_to_external);
 	g_test_add_func("/control/case/variable-subject-matches",
 	                test_case_matches_variable_subject);
 	g_test_add_func("/control/case/variable-subject-falls-through",
