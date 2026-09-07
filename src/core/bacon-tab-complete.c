@@ -521,6 +521,9 @@ complete_files(GPtrArray   *results,
 
         while ((ent = readdir(dir)) != NULL) {
             gchar *completion;
+            g_autofree gchar *full = NULL;
+            struct stat st;
+            const gchar *suffix;
 
             /* Skip . and .. unless user typed a dot */
             if (ent->d_name[0] == '.' && file_part[0] != '.')
@@ -530,16 +533,11 @@ complete_files(GPtrArray   *results,
                 strncmp(ent->d_name, file_part, file_part_len) != 0)
                 continue;
 
-            if (slash != NULL) {
-                completion = g_strconcat(dir_part, ent->d_name, NULL);
-            } else {
-                completion = g_strdup(ent->d_name);
-            }
-
-            /*
-             * Don't append / for directories here — readline
-             * handles that via rl_filename_completion_desired.
-             */
+            /* Classify the resolved path, following directory symlinks. */
+            full = g_build_filename(expanded_dir, ent->d_name, NULL);
+            suffix = stat(full, &st) == 0 && S_ISDIR(st.st_mode) ? "/" : "";
+            completion = g_strconcat(slash != NULL ? dir_part : "",
+                                     ent->d_name, suffix, NULL);
             g_ptr_array_add(results, completion);
         }
 
@@ -831,13 +829,13 @@ complete_directories_only(GPtrArray   *results,
                 gchar *completion;
 
                 /*
-                 * Don't append / here — readline handles that
-                 * via rl_filename_completion_desired.
+                 * Match CDPATH's spelling before deduplication, or
+                 * name and name/ leave a slashless common prefix.
                  */
                 if (slash != NULL)
-                    completion = g_strconcat(dir_part, ent->d_name, NULL);
+                    completion = g_strconcat(dir_part, ent->d_name, "/", NULL);
                 else
-                    completion = g_strdup(ent->d_name);
+                    completion = g_strconcat(ent->d_name, "/", NULL);
                 g_ptr_array_add(results, completion);
             }
             g_free(full);
@@ -1228,9 +1226,9 @@ readline_generator(const char *text,
         switch (_gen_source) {
         case COMPLETE_SOURCE_FILES:
             /*
-             * File completions: tell readline these are filenames
-             * so it appends / for directories.  Suppress the
-             * automatic space so paths can be continued.
+             * Keep filename handling, but candidates already mark
+             * directories (including paths only resolvable via CDPATH).
+             * Suppress the automatic space so paths can be continued.
              */
             rl_filename_completion_desired = 1;
             rl_completion_suppress_append = 1;

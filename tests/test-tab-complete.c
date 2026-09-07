@@ -240,7 +240,7 @@ test_complete_type_like_arguments(void)
 		results = bacon_tab_complete_generate(lines[i], strlen(lines[i]), shell);
 		g_assert_nonnull(results);
 		g_assert_true(results_contain(results, i == 1 ? "integer.txt" :
-		    i == 2 ? "GARDEN" : "GATES.md"));
+		    i == 2 ? "GARDEN/" : "GATES.md"));
 		g_assert_false(results_contain(results, "GArray"));
 		g_assert_false(results_contain(results, "GAsyncResult"));
 	}
@@ -524,44 +524,6 @@ test_complete_file_relative(void)
         g_assert_cmpuint(results->len, >, 0);
         g_ptr_array_unref(results);
     }
-
-    g_object_unref(shell);
-}
-
-static void
-test_complete_dir_appends_slash(void)
-{
-    BaconShell *shell;
-    GPtrArray *results;
-    gboolean found_dir;
-    guint i;
-
-    shell = make_shell();
-
-    results = bacon_tab_complete_generate("ls /", 4, shell);
-    g_assert_nonnull(results);
-
-    /*
-     * At least one result should be a known directory name.
-     * Readline adds the trailing / via rl_filename_completion_desired,
-     * so the raw generator output won't have it.
-     */
-    found_dir = FALSE;
-    for (i = 0; i < results->len; i++) {
-        const gchar *s;
-        gchar *path;
-        struct stat st;
-
-        s = g_ptr_array_index(results, i);
-        path = g_build_filename("/", s, NULL);
-        if (stat(path, &st) == 0 && S_ISDIR(st.st_mode))
-            found_dir = TRUE;
-        g_free(path);
-        if (found_dir)
-            break;
-    }
-    g_assert_true(found_dir);
-    g_ptr_array_unref(results);
 
     g_object_unref(shell);
 }
@@ -931,8 +893,6 @@ main(int   argc,
                     test_complete_file_tilde);
     g_test_add_func("/tab-complete/file/relative",
                     test_complete_file_relative);
-    g_test_add_func("/tab-complete/file/dir-appends-slash",
-                    test_complete_dir_appends_slash);
 
     /* C completion */
     g_test_add_func("/tab-complete/c/type-keyword",

@@ -1,5 +1,13 @@
 #+title: Tab Completion
 
+* Directory Suffixes
+
+Native path completion appends a trailing =/= to directories, including symbolic links to directories. This applies to relative names, =./= and =../= paths, nested paths, and absolute paths. Regular files and symbolic links to files do not receive a slash. Directory completions do not append a space, so you can immediately continue typing a child path.
+
+For =cd=, completion searches local directories and =$CDPATH= directories, including nested paths such as =cd project/s<Tab>= completing to =cd project/src/=. Matches retain the relative spelling you typed rather than inserting the CDPATH root. A directory found both locally and through CDPATH is offered once with its trailing slash, even when CDPATH contains =.=, empty entries, or repeated roots.
+
+The =test-completion-slash= suite checks exact native candidates and the resulting Readline buffer after Tab, covering relative and absolute paths, directory/file symlinks, nested CDPATH matches, and overlapping CDPATH roots. Run it with the full suite using =make test=.
+
 * Shell Arguments and C Types
 
 Shell argument completion uses command-specific Bash completion when available and otherwise falls back to filenames. A filename prefix that resembles a C type does not switch a shell argument into C completion: =rm GA<Tab>= completes matching files such as =GATES.md=, and =cd GA<Tab>= completes matching directories. This also applies to redirection targets and arguments after pipeline or command separators.
