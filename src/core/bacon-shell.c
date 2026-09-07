@@ -27,6 +27,7 @@
 #include "../commands/bacon-return-command.h"
 #include "../commands/bacon-trap-command.h"
 #include "../bacon-types.h"
+#include <crispy.h>
 
 #include <stdio.h>
 #include <readline/readline.h>
@@ -64,6 +65,7 @@ struct _BaconShellPrivate
     BaconModuleManager *module_manager;
     BaconParser        *parser;
     BaconConfig        *config;
+    CrispyRepl         *c_repl;
     GMainLoop         *main_loop;
 
     GHashTable        *aliases;       /* gchar* -> gchar* */
@@ -196,6 +198,7 @@ bacon_shell_dispose(GObject *object)
     g_clear_object(&priv->module_manager);
     g_clear_object(&priv->parser);
     g_clear_object(&priv->config);
+    g_clear_object(&priv->c_repl);
 
     if (priv->main_loop != NULL) {
         g_main_loop_unref(priv->main_loop);
@@ -6521,7 +6524,6 @@ pipeline_done:
 
 /* ---- Forward declarations for C block support ---- */
 
-static gboolean is_c_block_start(const gchar *line);
 static void flush_c_region(BaconShell *self, GString *c_accum);
 
 /* ---- SIGINT handler for Ctrl+C ---- */
@@ -6725,6 +6727,95 @@ bacon_shell_dispatch_pending_signals(BaconShell *self)
 
 /* ---- REPL ---- */
 
+/* Only prompt input uses the persistent evaluator. Script regions retain
+ * their standalone-process semantics, including pipelines and return codes. */
+static gboolean
+is_repl_c_input(BaconShell *self, const gchar *text)
+{
+	BaconShellPrivate *priv;
+	const gchar *p;
+	const gchar *end;
+	const gchar *after;
+	g_autofree gchar *name = NULL;
+	gboolean prefix;
+
+	priv = bacon_shell_get_instance_private(self);
+	p = text;
+	while (g_ascii_isspace(*p))
+		p++;
+	if (*p == '#')
+		return g_regex_match_simple(
+			"^#\\s*(include|define|undef|if|ifdef|ifndef|else|elif|endif|pragma)\\b",
+			p, 0, 0);
+
+	prefix = g_str_has_prefix(p, "++") || g_str_has_prefix(p, "--");
+	if (prefix)
+		p += 2;
+	end = p;
+	while (g_ascii_isalnum(*end) || *end == '_')
+		end++;
+	name = g_strndup(p, (gsize)(end - p));
+	after = end;
+	while (g_ascii_isspace(*after))
+		after++;
+
+	/* Keep shell functions and builtins in the shell language. C calls have
+	 * parentheses attached to the name, e.g. printf("..."). */
+	if (!prefix && *end != '(' &&
+		(g_hash_table_contains(priv->builtins, name) ||
+		 g_hash_table_contains(priv->shell_funcs, name)) &&
+		!((*after == '(') &&
+		  (g_str_equal(name, "if") || g_str_equal(name, "for") ||
+		   g_str_equal(name, "while") || g_str_equal(name, "switch"))))
+		return FALSE;
+	if (g_str_has_prefix(after, "()")) {
+		const gchar *body = after + 2;
+		while (g_ascii_isspace(*body))
+			body++;
+		if (*body == '{')
+			return FALSE;
+	}
+	if (priv->c_repl != NULL && crispy_repl_has_variable(priv->c_repl, name)) {
+		if (prefix || *after == '\0' || strchr(";=+[.-*/%&|^", *after) != NULL)
+			return TRUE;
+	}
+	return looks_like_c(text);
+}
+
+/* Delegate storage, compilation and lifetime entirely to Crispy. Never retry
+ * failed native input as a shell command (or replay prior initializers). */
+static void
+execute_repl_c(BaconShell *self, const gchar *code)
+{
+	BaconShellPrivate *priv;
+	g_autoptr(GError) error = NULL;
+
+	priv = bacon_shell_get_instance_private(self);
+	if (priv->flags & BACON_FLAG_NOEXEC)
+		return;
+	if (priv->c_repl == NULL) {
+		g_autoptr(CrispyGccCompiler) compiler = NULL;
+		g_autoptr(CrispyFileCache) cache = NULL;
+		g_autofree gchar *cache_dir = NULL;
+
+		compiler = crispy_gcc_compiler_new(&error);
+		if (compiler == NULL) {
+			g_printerr("bacon: C compiler unavailable: %s\n", error->message);
+			priv->last_exit_code = 1;
+			return;
+		}
+		cache_dir = g_build_filename(g_get_user_cache_dir(), "bacon", "c-repl", NULL);
+		cache = crispy_file_cache_new_with_dir(cache_dir);
+		priv->c_repl = crispy_repl_new(CRISPY_COMPILER(compiler),
+			CRISPY_CACHE_PROVIDER(cache));
+	}
+	priv->last_exit_code = crispy_repl_eval(priv->c_repl, code, &error);
+	if (error != NULL) {
+		g_printerr("bacon: C evaluation failed: %s\n", error->message);
+		priv->last_exit_code = 1;
+	}
+}
+
 void
 bacon_shell_run(BaconShell *self)
 {
@@ -6732,7 +6823,6 @@ bacon_shell_run(BaconShell *self)
     char *line;
     GString *repl_c_accum;
     GString *repl_shell_accum;
-    int repl_brace_depth;
 
     g_return_if_fail(BACON_IS_SHELL(self));
 
@@ -6740,7 +6830,6 @@ bacon_shell_run(BaconShell *self)
     priv->running = TRUE;
     repl_c_accum = NULL;
     repl_shell_accum = NULL;
-    repl_brace_depth = 0;
 
     /* Use readline for interactive input */
     rl_initialize();
@@ -6991,7 +7080,6 @@ bacon_shell_run(BaconShell *self)
             if (repl_c_accum != NULL) {
                 g_string_free(repl_c_accum, TRUE);
                 repl_c_accum = NULL;
-                repl_brace_depth = 0;
             }
             if (repl_shell_accum != NULL) {
                 g_string_free(repl_shell_accum, TRUE);
@@ -7017,7 +7105,7 @@ bacon_shell_run(BaconShell *self)
                 repl_shell_accum = NULL;
             }
             if (repl_c_accum != NULL) {
-                flush_c_region(self, repl_c_accum);
+                execute_repl_c(self, repl_c_accum->str);
                 g_string_free(repl_c_accum, TRUE);
                 repl_c_accum = NULL;
             }
@@ -7035,44 +7123,12 @@ bacon_shell_run(BaconShell *self)
             stripped = g_strstrip(g_strdup(line));
 
             if (repl_c_accum != NULL) {
-                /*
-                 * Currently accumulating C. If inside braces,
-                 * always accumulate.  If previous line ended with
-                 * , or ( or \, it's a continuation.  Otherwise,
-                 * C lines extend the region, non-C lines flush.
-                 */
-                gboolean is_continuation = FALSE;
-
-                if (repl_c_accum->len > 1) {
-                    gsize ci = repl_c_accum->len - 1;
-
-                    while (ci > 0 && (repl_c_accum->str[ci] == '\n' ||
-                                      repl_c_accum->str[ci] == ' ' ||
-                                      repl_c_accum->str[ci] == '\t'))
-                        ci--;
-                    if (repl_c_accum->str[ci] == ',' ||
-                        repl_c_accum->str[ci] == '(' ||
-                        repl_c_accum->str[ci] == '\\')
-                        is_continuation = TRUE;
-                }
-
-                if (repl_brace_depth > 0 || is_continuation) {
-                    /* Inside braces or continuation — accumulate */
-                    g_string_append(repl_c_accum, stripped);
-                    g_string_append_c(repl_c_accum, '\n');
-                    count_braces(stripped, &repl_brace_depth);
-                } else if (looks_like_c(stripped)) {
-                    /* More C code — extend the region */
-                    g_string_append(repl_c_accum, stripped);
-                    g_string_append_c(repl_c_accum, '\n');
-                    count_braces(stripped, &repl_brace_depth);
-                } else {
-                    /* Shell line — flush C, then run shell */
-                    flush_c_region(self, repl_c_accum);
+                g_string_append(repl_c_accum, stripped);
+                g_string_append_c(repl_c_accum, '\n');
+                if (!crispy_repl_needs_continuation(repl_c_accum->str)) {
+                    execute_repl_c(self, repl_c_accum->str);
                     g_string_free(repl_c_accum, TRUE);
                     repl_c_accum = NULL;
-                    repl_brace_depth = 0;
-                    bacon_shell_execute_line(self, stripped);
                 }
             } else if (repl_shell_accum != NULL) {
                 /*
@@ -7089,17 +7145,17 @@ bacon_shell_run(BaconShell *self)
                 }
             } else {
                 /*
-                 * Not accumulating. Type declarations and { blocks
-                 * start C accumulation.  Compound commands start shell
-                 * accumulation.  Everything else executes immediately.
+                 * Complete C inputs execute immediately. Crispy owns both
+                 * continuation detection and session variable storage.
                  */
-                if (is_c_type_start(stripped) ||
-                    is_c_block_start(stripped))
+                if (is_repl_c_input(self, stripped))
                 {
-                    repl_c_accum = g_string_new(stripped);
-                    g_string_append_c(repl_c_accum, '\n');
-                    repl_brace_depth = 0;
-                    count_braces(stripped, &repl_brace_depth);
+                    if (crispy_repl_needs_continuation(stripped)) {
+                        repl_c_accum = g_string_new(stripped);
+                        g_string_append_c(repl_c_accum, '\n');
+                    } else {
+                        execute_repl_c(self, stripped);
+                    }
                 } else if (needs_compound_continuation(stripped)) {
                     repl_shell_accum = g_string_new(stripped);
                 } else {
@@ -7186,10 +7242,9 @@ bacon_shell_run(BaconShell *self)
             g_string_append_c(repl_shell_accum, '\n');
         } else if (repl_c_accum != NULL) {
             /* Empty line while accumulating — flush C region */
-            flush_c_region(self, repl_c_accum);
+            execute_repl_c(self, repl_c_accum->str);
             g_string_free(repl_c_accum, TRUE);
             repl_c_accum = NULL;
-            repl_brace_depth = 0;
         }
 
         free(line);
@@ -7353,25 +7408,6 @@ bacon_shell_execute_c_block(BaconShell   *self,
 }
 
 /* ---- Execute lines with C region accumulation ---- */
-
-/**
- * is_c_block_start:
- *
- * Returns %TRUE if the (stripped) line is a bare opening brace.
- */
-static gboolean
-is_c_block_start(const gchar *line)
-{
-    const gchar *p;
-
-    p = line;
-    while (*p == ' ' || *p == '\t')
-        p++;
-
-    return (*p == '{' &&
-            (p[1] == '\0' || p[1] == ' ' || p[1] == '\t' ||
-             p[1] == '\n'));
-}
 
 /*
  * TRUE if @text opens a multi-line shell compound command (if/for/

@@ -1,21 +1,14 @@
 #+title: Writing C Shell Functions in bacon
 #+options: toc:3 num:nil ^:nil
 
-This document covers bacon's headline feature: writing shell commands
-in C, compiled on the fly and cached by content hash. Everything below
-was verified against the source in this tree (commit 2998dd0 and
-earlier) and, where marked, by actually running the binary at
-=build/release/bacon=.
+This document covers writing shell commands in C, compiled on the fly. Interactive readline input now uses a persistent in-process Crispy session; scripts retain separate compiled-program execution. Measurements and historical source line references below describe the older script and standalone-file paths, not the new interactive evaluator.
 
 * The model
 
-bacon embeds two independent C-compilation paths, both built on the
-same idea (hash the source, cache the compiled artifact, shell out to
-=gcc=), but they are *not* the same code and currently cover different
-use cases:
+bacon has three C-compilation paths with different state and execution boundaries:
 
-1. *Inline C detection* — the interactive/script path. As bacon reads
-   script lines (or REPL input), a heuristic classifier
+1. *Inline C detection* — the script path. As bacon reads
+   script lines, a heuristic classifier
    (=looks_like_c()= in =src/core/bacon-shell.c=, a near-duplicate of
    =bacon_c_detect_looks_like_c()= in =src/core/bacon-c-detect.c= — see
    [[*Two copies of the detector][the note below]]) decides whether each line is C or shell. Consecutive
@@ -24,7 +17,7 @@ use cases:
    =main()=, compiled, and the resulting binary is executed as if it
    were a shell command. This is what powers the =data/examples/21-*=
    through =33-*= scripts and is the mechanism actually reachable
-   from ordinary bacon scripts and the REPL.
+   from ordinary bacon scripts, not persistent prompt evaluation.
 
 2. *=BaconCrispyCommand=* (=src/executables/bacon-crispy-command.c=) — a
    =BaconExecutable= wrapper around a *standalone* C source file (one
@@ -38,24 +31,13 @@ use cases:
    this commit it is not wired into normal command lookup** — see
    [[*Bug: named function files are not actually invokable by name][the bug section below]].
 
-The crispy submodule at =deps/crispy/= (a separate GLib-native C
-scripting tool/library, bundled as a git submodule) is *not* currently
-called from bacon's C code at all — no file in =src/= references
-=CrispyScript=, =crispy_file_cache_*=, or any other crispy symbol.
-=grep -rln crispy src/= turns up only =src/bacon.h=, =src/main.c=,
-=src/commands/bacon-source-command.c=, and the =bacon-crispy-command.*=
-pair, none of which actually invoke crispy's API. (Re-verified against
-crispy =9c781a0=.) crispy ships its own documentation under
-=deps/crispy/docs/= --- =api.org=, =cli.org=, =scripting.org=,
-=architecture.org=, =config.org=, =plugins.org= and =lsp.org= --- which is
-the reference to read if you want the library bacon *could* be
-delegating to. bacon's own inline-C
-and =BaconCrispyCommand= paths reimplement "compile with gcc, cache by
-hash" independently rather than delegating to =libcrispy=. Despite the
-name, "crispy" in bacon today is a design lineage and a submodule
-dependency declared in the build, not (yet) a runtime dependency.
+3. *Interactive C session* — only C input dispatched by =bacon_shell_run()='s readline loop uses =CrispyRepl= from =deps/crispy/=. The shell lazily creates and owns one evaluator, backed by =CrispyGccCompiler= and =CrispyFileCache=. Compiled code runs inside the shell process, with live session storage instead of replaying earlier input. See [[*Interactive C session][Interactive C session]] below and =deps/crispy/src/core/crispy-repl.h= for the evaluator contract.
+
+The first two paths still implement their own compilation rather than delegating to the session evaluator. Crispy is now a runtime dependency for interactive C, not merely a design lineage or bundled build dependency.
 
 ** Caching: what's real
+
+The cache details and timings in this section concern script regions and standalone files. Interactive C artifacts use =$XDG_CACHE_HOME/bacon/c-repl/= (default =~/.cache/bacon/c-repl/=); cached artifacts do not restore live variables in a new shell.
 
 The inline-C path (path 1 above) *does* cache, and it does use a
 SHA256 content hash. From =compile_c_source_full()= in
@@ -168,8 +150,8 @@ SHA256 cache measured above) and *false* for a =.c= file dropped in
 the functions directory and executed through =BaconCrispyCommand=
 (path 2, measured directly above — no caching, ~145ms every single
 call). Since named-function invocation doesn't even work yet (see the
-bug below), the only caching-relevant path a bacon user can currently
-reach is the inline one — but if/when named functions are wired up
+bug below), the caching-relevant paths a bacon user can currently
+reach are script inline C and interactive Crispy evaluation — but if/when named functions are wired up
 through =BaconCrispyCommand= as it exists today, the "cached by
 content hash" claim would *not* hold for them without further work.
 
@@ -324,7 +306,55 @@ Here the file *is* expected to be a standalone C program with its own
 =#include=/=main()= are required, not forbidden. It has no cache (see
 above), so every call recompiles.
 
-* Inline C in the shell
+* Interactive C session
+
+At a readline prompt, a complete declaration evaluates immediately and returns to the normal prompt, without waiting for a blank line or another command. For example, type these lines separately (=$= represents the prompt):
+
+#+begin_example
+$ gchar *name="hello";
+$ g_print("%s\n", name);
+hello
+$ echo shell command
+shell command
+$ g_print("%s\n", name);
+hello
+$ echo another shell command
+another shell command
+$ g_print("%s\n", name);
+hello
+#+end_example
+
+The pointer and its string literal stay valid across subsequent evaluations and intervening shell commands. Prior declarations and statements are not re-executed to reconstruct state. Runtime initializers such as =gchar *owned = g_strdup("hello");= execute once, not once per later prompt.
+
+** Dispatch and completion
+
+The readline-only =is_repl_c_input()= classifier uses Crispy's variable registry as well as the ordinary C heuristics: after =gint count=0;=, both =count++;= and =count=2;= update the C variable, including the no-space assignment form normally associated with shell assignments. Ordinary shell commands, builtins and shell functions still use shell execution.
+
+An incomplete declaration, open call or unfinished block produces the =  ... = continuation prompt. Once complete, it evaluates without needing an extra blank line. A failed C evaluation reports =bacon: C evaluation failed:= and sets =$?= to 1; it never retries that input as a shell command or emits command-name suggestions. Later valid input can continue using previously established session state.
+
+** Storage and lifetime
+
+Use one simple scalar or pointer declaration per evaluation. Multiple declarators, arrays, function pointers and more complex declarators are not a general persistent-storage interface; block-local variables are not session variables. Keep declarations separate from subsequent statements rather than treating the prompt as an arbitrary translation-unit editor.
+
+The shell owns the evaluator until shell destruction. Crispy retains compiled modules so string literals, functions and stored addresses can remain valid between evaluations. Reset or finalization invalidates addresses into unloaded modules and session storage; there is no promise of persistence across shell instances. Disk caching is not a session checkpoint.
+
+Pointer targets remain caller-owned: release heap allocations explicitly with =g_free()= or the appropriate object/container release function before abandoning them or ending the session. For example, after using =owned=, evaluate =g_free(owned);= and then =owned=NULL;=. Never free =name= from the example above: it points to a string literal, not a heap allocation. Evaluator teardown does not infer ownership or free pointees.
+
+*This is native code in the shell process, not a sandbox.* Invalid pointers, memory corruption, assertions and crashes can terminate or corrupt bacon itself; =exit()= exits the shell process. Use a separate executable or script when process isolation is required.
+
+** Scripts and pipelines are separate
+
+Scripts, =-c=, =source=, piped stdin and C promotion retain their existing separate-executable semantics. They neither share nor create the interactive C session. Consecutive script C lines can share one generated program, but a shell-command boundary ends that region; its C variables do not survive into a later region. Sourcing a file at a prompt does not import its C variables into Crispy.
+
+Interactive C pipes and shell redirection are currently unsupported. Input such as =g_print("hello\n"); | cat= or =g_print("hello\n"); > output= reaches the C compiler and fails, rather than running a pipeline with session variables. Use script/separate-executable execution for shell pipelines; the script pipeline descriptions below do not apply to the in-process session. Even =bacon -i= with piped stdin currently takes the script-input branch rather than the readline loop.
+
+** Regression tests
+
+=tests/test-c-repl.c= exercises real readline dispatch through =bacon_shell_run()= in timed GTest subprocesses, with private HOME/XDG directories, isolated inputrc/history and no loaded modules. It covers the literal-pointer reproduction, immediate completion, shell interleaving, mutation without replay, runtime pointer initialization, compile-error recovery, multiline completion and the script-region boundary. The Makefile discovers the suite automatically for =make test=.
+
+Fedora build dependencies: =gcc make pkgconf-pkg-config glib2-devel readline-devel json-glib-devel libyaml-devel=.
+
+* Inline C in scripts
 
 The C/shell discriminator lives in two places that must be read
 together: =src/core/bacon-c-detect.c= (the standalone, testable
@@ -389,7 +419,7 @@ do=), and — importantly — anything that looks like a C construct only
 after the =(= check fails, e.g. a shell function call syntax such as
 =myfunc arg1 arg2= (no parens) is always shell.
 
-** Consecutive C lines and blocks compile together
+** Consecutive script C lines and blocks compile together
 
 =bacon_shell_execute_lines()= (=src/core/bacon-shell.c:6289-...=)
 accumulates runs of consecutive C-looking lines (tracking brace depth
@@ -466,6 +496,8 @@ desync completion behavior from execution behavior.
 
 * Using GLib from a C function
 
+The generated-header and example details here describe the separate script compiler. Interactive C obtains its compilation environment from Crispy instead.
+
 Because =BACON_C_HEADERS= (=src/core/bacon-shell.c:1279-1289=)
 prepends =glib.h=, =glib-object.h=, =gio/gio.h=, =stdio.h=,
 =stdlib.h=, =string.h=, =math.h= and =unistd.h= to every generated
@@ -498,7 +530,7 @@ in-script comments (e.g. 07: =uppercase: BACON=, =reversed: nocab=;
 
 * Mixing C, external commands, and bash
 
-Bacon pipelines can freely interleave a compiled C stage, an external
+Bacon's separate-executable pipelines can interleave a compiled C stage, an external
 binary, and a bash snippet — each stage is just something implementing
 =BaconExecutable=, and the pipeline machinery doesn't care which kind
 produced or consumes a given file descriptor.
@@ -528,7 +560,7 @@ operator, not a bash-invocation shorthand.
 
 ** GLib from C, external commands, and shell in one pipeline
 
-Nothing structurally stops a pipeline like
+This describes separate-executable stages, not the interactive Crispy session. Nothing structurally stops a pipeline like
 =some_c_function() | grep foo | some_other_c_function()= — each stage
 resolves independently through =bacon_shell_lookup_command()= /
 inline-C compilation and the pipeline wires their stdio together the
@@ -537,6 +569,8 @@ and =25-mixed-c-bash.strip= are the bundled demonstrations of this
 (25 was run above; its only issue was the unrelated awk-quoting bug).
 
 * Argument passing, exit status, stdin/stdout
+
+This section describes generated standalone programs, not interactive Crispy evaluation. In-process C has no separate child exit status or shell-managed pipeline descriptors; calling =exit()= there terminates bacon.
 
 ** Arguments
 
@@ -680,6 +714,8 @@ GNU gdb (Fedora Linux) 17.2-2.fc44
 
 ** Compile errors
 
+The behavior below is the historical script compiler behavior. Interactive evaluation instead reports failure, sets =$?= to 1 and returns to the prompt without shell fallback.
+
 As shown above, a real compile/link failure prints raw =gcc=/=ld=
 output straight to stderr (bacon does not reformat or summarize
 compiler diagnostics), and the offending block is simply skipped —
@@ -703,8 +739,8 @@ compile).
   under =~/.cache/bacon/c-eval/= indefinitely; clear it by hand
   (=rm -rf ~/.cache/bacon/c-eval=) to force a full rebuild or reclaim
   space. There is no bacon-side purge command analogous to crispy's
-  own =CrispyFileCache= purge interface (which exists in the bundled
-  submodule but, per the section above, isn't invoked from bacon).
+  own =CrispyFileCache= purge interface. The interactive evaluator uses
+  =CrispyFileCache=, but that does not add a shell command for purging the script cache.
 - =BaconCrispyCommand= (the standalone-function path) has *no* cache
   at all — every execution recompiles to a =/tmp= binary and deletes
   it. If/when the =TODO= in =bacon_shell_lookup_command()= is filled
@@ -725,7 +761,7 @@ compile).
   =~/.config/bacon/functions/=; the real, primary directory is
   =~/.bacon/functions/=. The XDG path is only a fallback used by
   =--generate-c=/=--gdb=, not by normal command lookup.
-- *=#include= lines inside inline/sourced C are shell comments, not
+- *=#include= lines inside script inline/sourced C are shell comments, not
   preprocessor directives* — they're silently dropped by bacon's =#=
   comment rule before the text ever reaches the compiler. Since
   =BACON_C_HEADERS= already covers GLib/GObject/GIO/stdio/stdlib/
@@ -736,7 +772,7 @@ compile).
   always synthesizes one around your accumulated statements; an
   explicit =main()= collides with it (confirmed =gcc= "redefinition of
   'main'" error above).
-- *A failed compile doesn't touch =$?=.* See the exit-status section
+- *A failed script-region compile doesn't touch =$?=.* See the exit-status section
   above — a =set -e= script will not stop on a broken C block.
 - *Two independent copies of the C/shell classifier exist*
   (=bacon-c-detect.c= vs. static functions in =bacon-shell.c=) with no
