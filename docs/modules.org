@@ -95,6 +95,8 @@ still scanned too, so this does not exclude system modules), so a true
 "only these modules" setup means removing the unwanted =.so= from
 =$MODULEDIR= itself, or building/installing without them.
 
+Individual modules can gate their own behavior: =notify= remains loaded but sends nothing unless =notify_enabled=true= is set in the config file (see [[*notify][notify]]).
+
 There is one piece of dead configuration worth flagging: =bacon-config.c=
 defines a =module_path= config key (parsed at
 =src/core/bacon-config.c:176-177= and exposed via
@@ -434,21 +436,25 @@ under the hood, but the module never calls inotify syscalls directly).
 
 ** notify
 
-Fires a desktop notification (via =notify-send=) for slow foreground
-commands and for background jobs finishing.
+Optionally fires a desktop notification (via =notify-send=) for slow foreground commands and background jobs finishing. Notifications are *off by default*, even when the module is loaded.
+
+Enable notifications in =~/.config/bacon/config= (or =$XDG_CONFIG_HOME/bacon/config= when set):
+
+#+begin_example
+notify_enabled=true
+notify_threshold_seconds=30
+#+end_example
+
+The module independently reads this file at activation; restart bacon after editing it. These are config keys, not shell environment variables. Missing keys use =notify_enabled=false= and =notify_threshold_seconds=30=. A config read error prints a diagnostic to stderr and leaves notifications disabled.
+
+=notify_enabled= accepts =true/yes/1= and =false/no/0= (words are case-insensitive). =notify_threshold_seconds= accepts decimal digits only, from =0= through =9223372036854775807= seconds; signs, fractions, suffixes, empty values, and overflow are invalid. Invalid values print a diagnostic to stderr and use that key's default. A threshold of =0= notifies for every tracked completion when enabled.
 
 - *Implements:* =BaconPipelineObserver=, =BaconJobHook=.
 - *Requirements:* =notify-send= on =$PATH=. There is no check for its
   presence — if it's missing, the async spawn just fails with its return
   value unchecked, so you get no notification and no error either.
-- *Behavior:* a foreground pipeline's *first stage only* (stage index 0)
-  is timed; if it runs =>= 30 seconds (hardcoded threshold, not
-  configurable), a notification fires when it completes. Background jobs
-  notify on finish (with exit status and command text, but no duration —
-  the module deliberately doesn't track background start time). Stopped
-  (not finished) jobs never notify.
-- *Gotchas:* only the first stage of a multi-stage pipeline (=cmd1 |
-  cmd2=) is timed/notified — later stages are untracked.
+- *Behavior:* both foreground pipelines and background jobs require notifications enabled and monotonic elapsed time greater than or equal to the configured threshold. Pipeline timing begins at stage 0 and is consumed by the first completion callback; the shell currently emits completions after the whole pipeline runs. Background jobs have separate start-time tracking and retain their existing notification text (job ID, command, and exit status). Finished jobs without a recorded start never notify. Stopped jobs do not notify; their elapsed time includes time spent stopped if they later finish.
+- *Lifecycle:* completion removes tracking even below the threshold; deactivation clears all pipeline and job tracking. Re-activation reloads configuration with fresh defaults and empty tracking.
 - *Builtins / keybindings / variables:* none.
 
 ** pipelog
