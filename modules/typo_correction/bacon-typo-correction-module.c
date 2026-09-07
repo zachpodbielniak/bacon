@@ -34,7 +34,6 @@
 #include <string.h>
 #include <unistd.h>
 #include <stdio.h>
-#include <readline/readline.h>
 
 /* ── constants ─────────────────────────────────────────────────────── */
 
@@ -241,51 +240,34 @@ check_builtin_cb(gpointer key, gpointer value, gpointer user_data)
 /*
  * scan_path_commands:
  *
- * Scans each directory in $PATH for executables, computing
- * Damerau-Levenshtein distance against the target command name.
+ * Scores executable names on the *shell's* PATH against the mistyped
+ * command.  Uses bacon_shell_list_path_commands() so this is the same
+ * cached listing tab completion uses, not a process-PATH readdir
+ * (and not g_getenv("PATH"), which ignored the shell environment).
  */
 static void
-scan_path_commands(MatchContext *ctx)
+scan_path_commands(MatchContext *ctx, BaconShell *shell)
 {
-	const gchar *path_env;
-	gchar **dirs;
-	gchar **dir_iter;
+	GPtrArray *names;
+	guint i;
 
-	path_env = g_getenv("PATH");
-	if (path_env == NULL)
+	if (shell == NULL)
 		return;
 
-	dirs = g_strsplit(path_env, ":", -1);
+	names = bacon_shell_list_path_commands(shell);
+	if (names == NULL)
+		return;
 
-	for (dir_iter = dirs; *dir_iter != NULL; dir_iter++)
+	for (i = 0; i < names->len; i++)
 	{
-		GDir *dir;
 		const gchar *entry;
+		guint dist;
 
-		dir = g_dir_open(*dir_iter, 0, NULL);
-		if (dir == NULL)
-			continue;
-
-		while ((entry = g_dir_read_name(dir)) != NULL)
-		{
-			guint dist;
-
-			dist = damerau_levenshtein_distance(ctx->target, entry);
-			if (dist < MAX_DISTANCE)
-			{
-				gchar *full_path;
-
-				full_path = g_build_filename(*dir_iter, entry, NULL);
-				if (g_file_test(full_path, G_FILE_TEST_IS_EXECUTABLE))
-					insert_candidate(ctx, entry, dist);
-				g_free(full_path);
-			}
-		}
-
-		g_dir_close(dir);
+		entry = g_ptr_array_index(names, i);
+		dist = damerau_levenshtein_distance(ctx->target, entry);
+		if (dist < MAX_DISTANCE)
+			insert_candidate(ctx, entry, dist);
 	}
-
-	g_strfreev(dirs);
 }
 
 /*
@@ -323,7 +305,7 @@ find_candidates(BaconTypoCorrectionModule *mod, const gchar *cmd)
 		bacon_shell_foreach_builtin(mod->shell, check_builtin_cb, &ctx);
 
 	/* scan PATH directories */
-	scan_path_commands(&ctx);
+	scan_path_commands(&ctx, mod->shell);
 
 	/* extract names for the result and cache */
 	names = g_ptr_array_new_with_free_func(g_free);
@@ -452,6 +434,39 @@ failing_stage(GPtrArray *stages)
 	return g_ptr_array_index(stages, 0);
 }
 
+/*
+ * read_correction_answer:
+ *
+ * Read a one-line Y/n answer from the terminal.  This used to call
+ * readline() while the REPL already owns readline: Ctrl+C set
+ * rl_done, the event hook replaced the line with "", and empty was
+ * treated as the default Yes — so the suggested command ran anyway.
+ *
+ * fgets() does not share that state.  SIGINT makes it return NULL
+ * (EINTR); we consume the interrupt so the next prompt does not
+ * also think it was cancelled.
+ */
+static gchar *
+read_correction_answer(const gchar *prompt)
+{
+	gchar buf[128];
+	gchar *nl;
+
+	fputs(prompt, stderr);
+	fflush(stderr);
+
+	if (fgets(buf, sizeof(buf), stdin) == NULL) {
+		(void)bacon_shell_consume_interrupt();
+		return NULL;
+	}
+
+	nl = strchr(buf, '\n');
+	if (nl != NULL)
+		*nl = '\0';
+
+	return g_strdup(buf);
+}
+
 static gboolean
 bacon_typo_correction_module_handle_error(BaconErrorHandler *self,
                                           gpointer          pipeline,
@@ -474,12 +489,11 @@ bacon_typo_correction_module_handle_error(BaconErrorHandler *self,
 		return FALSE;
 
 	/*
-	 * The correction prompt is a readline() call, so it needs a real
-	 * terminal on both ends.  Under `bacon -c`, a script, or piped
-	 * stdin there is nobody to answer it: the prompt was printed into
-	 * the output and the shell blocked on a read that never returned,
-	 * hanging any script that mistyped a command.  Decline instead, so
-	 * the shell reports "command not found" and moves on.
+	 * The correction prompt reads the terminal.  Under `bacon -c`, a
+	 * script, or piped stdin there is nobody to answer it: the prompt
+	 * was printed into the output and the shell blocked on a read that
+	 * never returned, hanging any script that mistyped a command.
+	 * Decline instead, so the shell reports "command not found".
 	 */
 	if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO))
 		return FALSE;
@@ -520,12 +534,12 @@ bacon_typo_correction_module_handle_error(BaconErrorHandler *self,
 
 		prompt = g_strdup_printf("Did you mean '%s'? [Y/n/a] ",
 		                         suggestion);
-		answer = readline(prompt);
+		answer = read_correction_answer(prompt);
 		g_free(prompt);
 
 		if (answer == NULL)
 		{
-			/* EOF */
+			/* EOF or Ctrl+C — do not run the suggestion */
 			g_ptr_array_unref(candidates);
 			return TRUE;
 		}
@@ -576,7 +590,7 @@ bacon_typo_correction_module_handle_error(BaconErrorHandler *self,
 		}
 		/* else 'n' — do nothing */
 
-		free(answer);
+		g_free(answer);
 	}
 	else
 	{
@@ -597,7 +611,7 @@ bacon_typo_correction_module_handle_error(BaconErrorHandler *self,
 		best = g_ptr_array_index(candidates, 0);
 
 		prompt = g_strdup_printf("Run '%s'? [Y/n/a/2/3] ", best);
-		answer = readline(prompt);
+		answer = read_correction_answer(prompt);
 		g_free(prompt);
 
 		if (answer == NULL)
@@ -634,7 +648,7 @@ bacon_typo_correction_module_handle_error(BaconErrorHandler *self,
 			         answer[0] != 'y' && answer[0] != 'Y')
 			{
 				/* unrecognised input, skip */
-				free(answer);
+				g_free(answer);
 				g_ptr_array_unref(candidates);
 				return TRUE;
 			}
@@ -665,7 +679,7 @@ bacon_typo_correction_module_handle_error(BaconErrorHandler *self,
 			}
 		}
 
-		free(answer);
+		g_free(answer);
 	}
 
 	g_ptr_array_unref(candidates);

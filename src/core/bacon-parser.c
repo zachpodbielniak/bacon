@@ -1347,9 +1347,31 @@ bacon_parser_expand_variables(BaconParser      *self,
     g_return_val_if_fail(text != NULL, NULL);
     g_return_val_if_fail(BACON_IS_ENVIRONMENT(env), NULL);
 
-    result = g_string_new(NULL);
+    /*
+     * Fast path: if the line cannot expand, do not walk it character
+     * by character building a GString.  `$` covers $VAR, ${}, $(),
+     * $(( )), ` covers backticks, and <( / >( is process substitution
+     * which this expander also rewrites.  A `$` or backtick inside
+     * quotes still takes the slow path so quote tracking stays correct.
+     */
+    {
+        const gchar *scan;
+
+        scan = text;
+        while (*scan != '\0') {
+            if (*scan == '$' || *scan == '`')
+                break;
+            if ((*scan == '<' || *scan == '>') && scan[1] == '(')
+                break;
+            scan++;
+        }
+        if (*scan == '\0')
+            return g_strdup(text);
+    }
+
     p = text;
     end_ptr = text + strlen(text);
+    result = g_string_sized_new((gsize)(end_ptr - text));
     in_single_quote = FALSE;
     in_double_quote = FALSE;
 
@@ -2547,7 +2569,7 @@ bacon_parser_expand_tilde(BaconParser  *self,
     if (strchr(text, '~') == NULL)
         return g_strdup(text);
 
-    result = g_string_new(NULL);
+    result = g_string_sized_new(strlen(text));
     p = text;
     in_single_quote = FALSE;
     in_double_quote = FALSE;
@@ -2757,9 +2779,9 @@ bacon_parser_expand_braces(BaconParser  *self,
     if (strchr(text, '{') == NULL)
         return g_strdup(text);
 
-    result = g_string_new(NULL);
     p = text;
     end = text + strlen(text);
+    result = g_string_sized_new((gsize)(end - text));
     in_single_quote = FALSE;
     in_double_quote = FALSE;
 
@@ -3017,9 +3039,9 @@ bacon_parser_expand_history(BaconParser  *self,
     if (text[0] == '\0' || strchr(text, '!') == NULL)
         return g_strdup(text);
 
-    result = g_string_new(NULL);
     p = text;
     end = text + strlen(text);
+    result = g_string_sized_new((gsize)(end - text));
 
     while (p < end) {
         /* Skip escaped ! */

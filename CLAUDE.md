@@ -3,7 +3,7 @@
 ## Build
 
 - `make` for release, `make DEBUG=1` for debug
-- `make test` to run tests (718 tests across 29 suites)
+- `make test` to run tests (828 tests across 37 suites)
 - `make modules` to build plugins
 - `make clean` to clean
 - `make install-deps` to install system dependencies
@@ -69,6 +69,14 @@ The documented set is kept in sync with the code by `tests/test-docs-consistency
 - Status 0 means all names found, 1 means at least one missing, and 2 means invalid arguments; `-h`/`--help` includes examples, and `--license` prints AGPL licensing.
 - C REPL symbols and the unimplemented function-directory resolver are not reported as shell commands.
 - Bash alias import skips Fedora's exact `which2.sh` Bash wrapper so the native builtin remains available; custom aliases are preserved and `/etc` is not modified.
+
+### `hash` specifics
+
+- `hash [-r] [name ...]`: list, remember, or forget resolved PATH locations. Lookup hashes automatically on first search.
+- The table lives on the shell (shared with `bacon_shell_lookup_command`); assigning PATH flushes it, as does `hash -r`.
+- A hashed path that is no longer an executable regular file is forgotten and PATH is walked again.
+- Names containing `/` are not hashed. Empty PATH entries mean the current directory; unset PATH has no fallback.
+- `hash NAME` searches the shell PATH, not the process PATH. Without a shell (unit tests) the command keeps a private cache and uses `g_find_program_in_path`.
 
 ### `cd` specifics
 
@@ -187,6 +195,7 @@ Test files:
 - `test-structured-data.c` — structured data (YAML/JSON) boxing
 - `test-module.c` — module loading and interfaces
 - `test-module-dispatch.c` — hook dispatch to implementing modules (error, signal, input filter, prompt, variable; first-claim and priority order)
+- `test-hotpath.c` — command-path hash (auto-hash, PATH flush, stale re-search, slash names, shell PATH), expansion fast-path identity, env set-same no-op
 - `test-docs-consistency.c` — guards CLAUDE.md builtin list against code drift
 - `test-lsp-analysis.c`, `test-lsp-document.c`, `test-lsp-region.c`, `test-lsp-region-analyzer.c` — language server analysis
 

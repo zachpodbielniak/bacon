@@ -13,6 +13,7 @@
 #define BACON_COMPILATION
 #include "bacon-hash-command.h"
 #include "../bacon-types.h"
+#include "../core/bacon-shell.h"
 
 #include <string.h>
 
@@ -67,11 +68,12 @@ bacon_hash_command_run(BaconCommand  *cmd,
                        GError      **error)
 {
 	BaconHashCommand *self;
+	BaconShell *bsh;
 	gint i;
 
-	(void)shell;
-
 	self = BACON_HASH_COMMAND(cmd);
+	bsh = (shell != NULL && BACON_IS_SHELL(shell))
+	    ? BACON_SHELL(shell) : NULL;
 
 	/* Parse options */
 	i = 1;
@@ -86,7 +88,10 @@ bacon_hash_command_run(BaconCommand  *cmd,
 		for (p = argv[i] + 1; *p != '\0'; p++) {
 			switch (*p) {
 			case 'r':
-				g_hash_table_remove_all(self->cache);
+				if (bsh != NULL)
+					bacon_shell_hash_clear(bsh);
+				else
+					g_hash_table_remove_all(self->cache);
 				break;
 			default:
 				g_set_error(error, BACON_ERROR, BACON_ERROR_EXEC,
@@ -99,21 +104,37 @@ bacon_hash_command_run(BaconCommand  *cmd,
 
 	if (i >= argc) {
 		/* No arguments: list the cache */
+		if (bsh != NULL) {
+			if (bacon_shell_hash_size(bsh) == 0)
+				return 0;
+			bacon_shell_hash_foreach(bsh, print_entry, NULL);
+			return 0;
+		}
 		if (g_hash_table_size(self->cache) == 0)
 			return 0;
 		g_hash_table_foreach(self->cache, print_entry, NULL);
 		return 0;
 	}
 
-	/* Hash the specified names */
+	/* Hash the specified names.  With a shell, search that shell's
+	 * PATH (and remember in the table lookup already uses).  Without
+	 * one — unit tests construct the command alone — keep the local
+	 * cache and the process PATH. */
 	for (; i < argc; i++) {
 		gchar *path;
 
-		path = g_find_program_in_path(argv[i]);
+		if (bsh != NULL)
+			path = bacon_shell_find_in_path(bsh, argv[i]);
+		else
+			path = g_find_program_in_path(argv[i]);
+
 		if (path != NULL) {
-			g_hash_table_replace(self->cache,
-			                     g_strdup(argv[i]),
-			                     path);
+			if (bsh == NULL)
+				g_hash_table_replace(self->cache,
+				                     g_strdup(argv[i]),
+				                     path);
+			else
+				g_free(path);
 		} else {
 			g_set_error(error, BACON_ERROR, BACON_ERROR_NOT_FOUND,
 			            "hash: %s: not found", argv[i]);

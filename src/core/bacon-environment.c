@@ -181,9 +181,13 @@ bacon_environment_get(BaconEnvironment *self,
      * (and any further namerefs) until a non-nameref variable is reached.
      * A cycle (r->s, s->r) is bounded by a hard iteration cap so it
      * cannot loop forever; the last reachable name is looked up.
+     *
+     * Most lookups are not namerefs.  The table is empty until someone
+     * runs `declare -n`, and skipping the hop loop avoids a hash probe
+     * on every $VAR in a tight loop.
      */
     resolved = name;
-    {
+    if (g_hash_table_size(priv->namerefs) > 0) {
         gint hops;
         const gchar *target;
 
@@ -215,7 +219,7 @@ bacon_environment_set(BaconEnvironment *self,
 
     /* Writes through a nameref redirect to the target variable. */
     resolved = name;
-    {
+    if (g_hash_table_size(priv->namerefs) > 0) {
         gint hops;
         const gchar *target;
 
@@ -227,7 +231,15 @@ bacon_environment_set(BaconEnvironment *self,
         }
     }
 
-    old_value = g_strdup(g_hash_table_lookup(priv->vars, resolved));
+    old_value = g_hash_table_lookup(priv->vars, resolved);
+
+    /* Same value is a no-op: skip the two strdup's, the table replace,
+     * and the variable-changed signal.  Loops that rewrite $i to the
+     * same string used to pay this on every iteration. */
+    if (old_value != NULL && strcmp(old_value, value) == 0)
+        return;
+
+    old_value = g_strdup(old_value);
     g_hash_table_replace(priv->vars, g_strdup(resolved), g_strdup(value));
 
     g_signal_emit(self, signals[SIGNAL_VARIABLE_CHANGED], 0,

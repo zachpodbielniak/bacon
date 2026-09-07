@@ -17,9 +17,8 @@ worth knowing before you adopt it:
 
 - The core interactive/scripting language (expansions, control flow,
   quoting, redirection, job control, 40+ builtins) is exercised by an
-  automated GTest suite: 718 test cases across 29 suites, run with
-  =make test=. (=CLAUDE.md= and =README.org= both still say "652 tests
-  across 28 suites"; that figure is stale.)
+  automated GTest suite: 828 test cases across 37 suites, run with
+  =make test=.
 - A few flags are wired into option parsing but not yet consulted anywhere
   in the shell's execution path. =--posix= is the clearest example: it sets
   an internal =BACON_FLAG_POSIX= bit (=src/bacon-types.h=) that is never

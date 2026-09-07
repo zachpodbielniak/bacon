@@ -43,6 +43,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <errno.h>
+#include <dirent.h>
 
 /**
  * SECTION:bacon-shell
@@ -72,6 +73,10 @@ struct _BaconShellPrivate
     GHashTable        *builtins;      /* gchar* -> BaconCommand* */
     GHashTable        *shell_funcs;   /* gchar* -> gchar* (body) */
     GPtrArray         *function_dirs; /* (element-type gchar*) */
+    GHashTable        *command_hash;  /* name -> resolved PATH (gchar*) */
+    gchar            **path_dirs;     /* cached split of PATH */
+    gchar             *path_dirs_value; /* PATH string path_dirs was built from */
+    GPtrArray         *path_command_names; /* cached PATH executable basenames */
 
     BaconFlags          flags;
     gint               last_exit_code;
@@ -218,7 +223,12 @@ bacon_shell_finalize(GObject *object)
     g_hash_table_destroy(priv->aliases);
     g_hash_table_destroy(priv->builtins);
     g_hash_table_destroy(priv->shell_funcs);
+    g_hash_table_destroy(priv->command_hash);
     g_ptr_array_unref(priv->function_dirs);
+    g_strfreev(priv->path_dirs);
+    g_free(priv->path_dirs_value);
+    if (priv->path_command_names != NULL)
+        g_ptr_array_unref(priv->path_command_names);
 
     if (priv->sig_pipe[0] != -1)
         close(priv->sig_pipe[0]);
@@ -406,7 +416,12 @@ bacon_shell_init(BaconShell *self)
                                             g_free, g_object_unref);
     priv->shell_funcs = g_hash_table_new_full(g_str_hash, g_str_equal,
                                                g_free, g_free);
+    priv->command_hash = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                               g_free, g_free);
     priv->function_dirs = g_ptr_array_new_with_free_func(g_free);
+    priv->path_dirs = NULL;
+    priv->path_dirs_value = NULL;
+    priv->path_command_names = NULL;
 
     priv->flags = BACON_FLAG_NONE;
     priv->last_exit_code = 0;
@@ -439,6 +454,23 @@ on_env_variable_changed(BaconEnvironment *env,
     BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
 
     (void)env;
+
+    /*
+     * bash flushes the command hash when PATH is assigned.  The
+     * split-PATH cache has to go with it, or a later lookup would
+     * walk the old directories.
+     */
+    if (g_strcmp0(name, "PATH") == 0) {
+        g_hash_table_remove_all(priv->command_hash);
+        g_strfreev(priv->path_dirs);
+        priv->path_dirs = NULL;
+        g_free(priv->path_dirs_value);
+        priv->path_dirs_value = NULL;
+        if (priv->path_command_names != NULL) {
+            g_ptr_array_unref(priv->path_command_names);
+            priv->path_command_names = NULL;
+        }
+    }
 
     if (priv->module_manager != NULL)
         bacon_module_manager_dispatch_variable_changed(
@@ -738,50 +770,196 @@ bacon_shell_has_function(BaconShell *self, const gchar *name)
 }
 
 /**
- * find_in_path:
- * @name: a command name
- * @env: the shell environment
+ * is_runnable_file:
+ * @path: a filesystem path
  *
- * Searches for @name in the PATH environment variable.
- *
- * Returns: (transfer full) (nullable): the full path to the
- *     executable, or %NULL if not found.  Free with g_free().
+ * True for an executable regular file.  Directories are executable
+ * (searchable) so G_FILE_TEST_IS_EXECUTABLE alone is not enough —
+ * matching `which` and bash, a directory on PATH must not shadow a
+ * later binary of the same name.
  */
-static gchar *
-find_in_path(const gchar     *name,
-             BaconEnvironment *env)
+static gboolean
+is_runnable_file(const gchar *path)
+{
+    return g_file_test(path, G_FILE_TEST_IS_EXECUTABLE)
+        && g_file_test(path, G_FILE_TEST_IS_REGULAR);
+}
+
+/**
+ * ensure_path_dirs:
+ * @priv: shell private data
+ *
+ * Rebuilds the cached PATH split if PATH has changed.  Splitting on
+ * every lookup was the cost of an uncached search; the command hash
+ * sits on top of this so a hit never walks the directories at all.
+ */
+static void
+ensure_path_dirs(BaconShellPrivate *priv)
 {
     const gchar *path_env;
-    gchar **dirs;
+
+    path_env = bacon_environment_get(priv->env, "PATH");
+    if (path_env == NULL) {
+        g_strfreev(priv->path_dirs);
+        priv->path_dirs = NULL;
+        g_free(priv->path_dirs_value);
+        priv->path_dirs_value = NULL;
+        return;
+    }
+
+    if (priv->path_dirs != NULL
+        && priv->path_dirs_value != NULL
+        && strcmp(priv->path_dirs_value, path_env) == 0)
+        return;
+
+    g_strfreev(priv->path_dirs);
+    g_free(priv->path_dirs_value);
+    priv->path_dirs_value = g_strdup(path_env);
+    priv->path_dirs = g_strsplit(path_env, ":", -1);
+}
+
+/**
+ * ensure_path_command_names:
+ * @priv: shell private data
+ *
+ * Builds the cached list of executable basenames on PATH.  Tab
+ * completion used to readdir+stat every PATH directory on every Tab;
+ * this walk happens once per PATH value.
+ */
+static void
+ensure_path_command_names(BaconShellPrivate *priv)
+{
+    GHashTable *seen;
+    gchar **p;
+
+    if (priv->path_command_names != NULL)
+        return;
+
+    ensure_path_dirs(priv);
+    priv->path_command_names = g_ptr_array_new_with_free_func(g_free);
+    if (priv->path_dirs == NULL)
+        return;
+
+    seen = g_hash_table_new(g_str_hash, g_str_equal);
+
+    for (p = priv->path_dirs; *p != NULL; p++) {
+        DIR *dir;
+        const gchar *dir_name;
+
+        if (**p == '\0')
+            continue;
+
+        dir_name = *p;
+        dir = opendir(dir_name);
+        if (dir == NULL)
+            continue;
+
+        for (;;) {
+            struct dirent *ent;
+            gchar *full;
+            gchar *name;
+
+            ent = readdir(dir);
+            if (ent == NULL)
+                break;
+
+            if (ent->d_name[0] == '.')
+                continue;
+
+#ifdef DT_DIR
+            /* Skip types that cannot be a runnable command without a
+             * stat.  DT_LNK and DT_UNKNOWN still need is_runnable_file. */
+            if (ent->d_type == DT_DIR || ent->d_type == DT_FIFO ||
+                ent->d_type == DT_SOCK || ent->d_type == DT_CHR ||
+                ent->d_type == DT_BLK)
+                continue;
+#endif
+
+            if (g_hash_table_contains(seen, ent->d_name))
+                continue;
+
+            full = g_build_filename(dir_name, ent->d_name, NULL);
+            if (!is_runnable_file(full)) {
+                g_free(full);
+                continue;
+            }
+            g_free(full);
+
+            name = g_strdup(ent->d_name);
+            g_hash_table_add(seen, name);
+            g_ptr_array_add(priv->path_command_names, name);
+        }
+
+        closedir(dir);
+    }
+
+    g_hash_table_destroy(seen);
+}
+
+/**
+ * find_in_path:
+ * @self: the shell (owns the command hash and PATH cache)
+ * @name: a command name
+ *
+ * Searches for @name on PATH, using and updating the command hash.
+ * Names containing `/` are checked directly and never hashed.
+ *
+ * Returns: (transfer full) (nullable): the full path, or %NULL.
+ */
+static gchar *
+find_in_path(BaconShell   *self,
+             const gchar *name)
+{
+    BaconShellPrivate *priv;
+    const gchar *cached;
     gchar **p;
     gchar *result;
 
-    /* If name contains a /, treat it as a path */
+    priv = bacon_shell_get_instance_private(self);
+
+    /* If name contains a /, treat it as a path.  bash does not hash
+     * these; hashing `/bin/ls` as `ls` would lie about how it was
+     * spelled, and hashing it under the full string is pointless. */
     if (strchr(name, '/') != NULL) {
-        if (g_file_test(name, G_FILE_TEST_IS_EXECUTABLE))
+        if (is_runnable_file(name))
             return g_strdup(name);
         return NULL;
     }
 
-    path_env = bacon_environment_get(env, "PATH");
-    if (path_env == NULL)
+    cached = g_hash_table_lookup(priv->command_hash, name);
+    if (cached != NULL) {
+        /* The hashed file may have been deleted; forget it and
+         * fall through to a real PATH walk. */
+        if (is_runnable_file(cached))
+            return g_strdup(cached);
+        g_hash_table_remove(priv->command_hash, name);
+    }
+
+    ensure_path_dirs(priv);
+    if (priv->path_dirs == NULL)
         return NULL;
 
-    dirs = g_strsplit(path_env, ":", -1);
     result = NULL;
-
-    for (p = dirs; *p != NULL; p++) {
+    for (p = priv->path_dirs; *p != NULL; p++) {
+        const gchar *dir;
         gchar *full;
 
-        full = g_build_filename(*p, name, NULL);
-        if (g_file_test(full, G_FILE_TEST_IS_EXECUTABLE)) {
+        /* Empty PATH entries mean the current directory, matching
+         * the `which` builtin and bash.  g_build_filename("", name)
+         * would produce /name. */
+        dir = (**p != '\0') ? *p : ".";
+        full = g_build_filename(dir, name, NULL);
+        if (is_runnable_file(full)) {
             result = full;
             break;
         }
         g_free(full);
     }
 
-    g_strfreev(dirs);
+    if (result != NULL)
+        g_hash_table_replace(priv->command_hash,
+                             g_strdup(name),
+                             g_strdup(result));
 
     return result;
 }
@@ -805,28 +983,16 @@ bacon_shell_lookup_command(BaconShell   *self,
         return BACON_EXECUTABLE(g_object_ref(builtin));
     }
 
-    /* 2. Check function directories (look for .bacon scripts) */
-    {
-        guint i;
+    /*
+     * Function-directory lookup is not implemented.  The directory
+     * list is still populated (~/.bacon/functions) so a future
+     * resolver can use it, but stating every name there on every
+     * lookup was a syscall that never produced a command.  `which`
+     * already documents that this resolver is not reported.
+     */
 
-        for (i = 0; i < priv->function_dirs->len; i++) {
-            const gchar *dir;
-            gchar *func_path;
-
-            dir = g_ptr_array_index(priv->function_dirs, i);
-            func_path = g_build_filename(dir, name, NULL);
-
-            if (g_file_test(func_path, G_FILE_TEST_IS_REGULAR)) {
-                /* TODO: return a BaconCrispyCommand for the function file */
-                g_free(func_path);
-                break;
-            }
-            g_free(func_path);
-        }
-    }
-
-    /* 3. Search PATH for external command */
-    path = find_in_path(name, priv->env);
+    /* 2. Search PATH for external command (hashed after the first hit) */
+    path = find_in_path(self, name);
     if (path != NULL) {
         BaconExternalCommand *ext;
 
@@ -837,6 +1003,77 @@ bacon_shell_lookup_command(BaconShell   *self,
     }
 
     return NULL;
+}
+
+gchar *
+bacon_shell_find_in_path(BaconShell   *self,
+                         const gchar *name)
+{
+    g_return_val_if_fail(BACON_IS_SHELL(self), NULL);
+    g_return_val_if_fail(name != NULL, NULL);
+
+    return find_in_path(self, name);
+}
+
+const gchar *
+bacon_shell_hash_lookup(BaconShell   *self,
+                        const gchar *name)
+{
+    BaconShellPrivate *priv;
+
+    g_return_val_if_fail(BACON_IS_SHELL(self), NULL);
+    g_return_val_if_fail(name != NULL, NULL);
+
+    priv = bacon_shell_get_instance_private(self);
+    return g_hash_table_lookup(priv->command_hash, name);
+}
+
+void
+bacon_shell_hash_clear(BaconShell *self)
+{
+    BaconShellPrivate *priv;
+
+    g_return_if_fail(BACON_IS_SHELL(self));
+
+    priv = bacon_shell_get_instance_private(self);
+    g_hash_table_remove_all(priv->command_hash);
+}
+
+guint
+bacon_shell_hash_size(BaconShell *self)
+{
+    BaconShellPrivate *priv;
+
+    g_return_val_if_fail(BACON_IS_SHELL(self), 0);
+
+    priv = bacon_shell_get_instance_private(self);
+    return g_hash_table_size(priv->command_hash);
+}
+
+void
+bacon_shell_hash_foreach(BaconShell *self,
+                         GHFunc      func,
+                         gpointer    user_data)
+{
+    BaconShellPrivate *priv;
+
+    g_return_if_fail(BACON_IS_SHELL(self));
+    g_return_if_fail(func != NULL);
+
+    priv = bacon_shell_get_instance_private(self);
+    g_hash_table_foreach(priv->command_hash, func, user_data);
+}
+
+GPtrArray *
+bacon_shell_list_path_commands(BaconShell *self)
+{
+    BaconShellPrivate *priv;
+
+    g_return_val_if_fail(BACON_IS_SHELL(self), NULL);
+
+    priv = bacon_shell_get_instance_private(self);
+    ensure_path_command_names(priv);
+    return priv->path_command_names;
 }
 
 /* ---- Line execution ---- */
@@ -866,7 +1103,12 @@ expand_alias(BaconShellPrivate *priv, const gchar *text)
     if (*text == '\0')
         return g_strdup(text);
 
-    out = g_string_new(NULL);
+    /* No aliases defined: the scan cannot rewrite anything.  Keep the
+     * leading-whitespace strip above so this matches the slow path. */
+    if (g_hash_table_size(priv->aliases) == 0)
+        return g_strdup(text);
+
+    out = g_string_sized_new(strlen(text));
     p = text;
     in_single_quote = FALSE;
     in_double_quote = FALSE;
@@ -4533,8 +4775,14 @@ split_top_level_statements(const gchar *line)
     gboolean in_squote = FALSE;
     gboolean in_dquote = FALSE;
 
+    /* A line with none of the statement separators cannot split.  `|`
+     * and `&` also start pipes and background jobs, so this is only a
+     * rejection of the split, not a claim that the line is simple. */
+    if (strpbrk(line, ";&|") == NULL)
+        return NULL;
+
     parts = g_array_new(FALSE, TRUE, sizeof(Statement));
-    cur = g_string_new(NULL);
+    cur = g_string_sized_new(strlen(line));
     pending = STMT_OP_SEQ;
 
     p = line;
@@ -6540,6 +6788,16 @@ static void flush_c_region(BaconShell *self, GString *c_accum);
 /* ---- SIGINT handler for Ctrl+C ---- */
 
 static volatile sig_atomic_t _sigint_received = 0;
+
+gboolean
+bacon_shell_consume_interrupt(void)
+{
+    if (_sigint_received) {
+        _sigint_received = 0;
+        return TRUE;
+    }
+    return FALSE;
+}
 
 /*
  * Forward declarations for the module-signal self-pipe (defined below

@@ -349,56 +349,18 @@ complete_commands(GPtrArray  *results,
     for (i = 0; bash_keywords[i] != NULL; i++)
         add_if_prefix(results, bash_keywords[i], prefix, prefix_len);
 
-    /* PATH executables */
+    /* PATH executables — from the shell's cached listing, not a
+     * readdir/stat of every PATH directory on each Tab. */
     {
-        BaconEnvironment *env;
-        const gchar *path_val;
+        GPtrArray *names;
+        guint n;
 
-        env = bacon_shell_get_environment(shell);
-        path_val = bacon_environment_get(env, "PATH");
-
-        if (path_val != NULL) {
-            gchar **dirs;
-            gchar **d;
-
-            dirs = g_strsplit(path_val, ":", -1);
-
-            for (d = dirs; *d != NULL; d++) {
-                DIR *dir;
-
-                if ((*d)[0] == '\0')
-                    continue;
-
-                dir = opendir(*d);
-                if (dir != NULL) {
-                    struct dirent *ent;
-
-                    while ((ent = readdir(dir)) != NULL) {
-                        if (ent->d_name[0] == '.')
-                            continue;
-                        if (prefix_len == 0 ||
-                            strncmp(ent->d_name, prefix, prefix_len) == 0)
-                        {
-                            /* Check executable bit */
-                            gchar *full_path;
-                            struct stat st;
-
-                            full_path = g_build_filename(*d, ent->d_name, NULL);
-                            if (stat(full_path, &st) == 0 &&
-                                S_ISREG(st.st_mode) &&
-                                (st.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)))
-                            {
-                                add_if_prefix(results, ent->d_name,
-                                              prefix, prefix_len);
-                            }
-                            g_free(full_path);
-                        }
-                    }
-                    closedir(dir);
-                }
-            }
-
-            g_strfreev(dirs);
+        names = bacon_shell_list_path_commands(shell);
+        if (names != NULL) {
+            for (n = 0; n < names->len; n++)
+                add_if_prefix(results,
+                              g_ptr_array_index(names, n),
+                              prefix, prefix_len);
         }
     }
 

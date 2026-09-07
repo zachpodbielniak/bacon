@@ -50,7 +50,8 @@ const gchar *bacon_environment_get (BaconEnvironment *self,
  * @value: the value to set
  *
  * Sets the environment variable @name to @value.  The
- * #BaconEnvironment::variable-changed signal is emitted.
+ * #BaconEnvironment::variable-changed signal is emitted, unless
+ * @value is already the current value.
  */
 void bacon_environment_set (BaconEnvironment *self,
                             const gchar     *name,

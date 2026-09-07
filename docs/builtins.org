@@ -1226,12 +1226,19 @@ isn't a registered builtin, or no shell context is available.
 *Synopsis:* =hash [-r] [name ...]=
 (=src/commands/bacon-hash-command.c:38=)
 
-*Description:* Maintains its own name→resolved-path cache for the
-life of the command object. =-r= clears it. With names given, resolves
-each via =g_find_program_in_path()= and caches it (stopping at the
-first unresolved name). With no names, lists the cache as
-=name=path=; an empty cache with no operands just prints nothing and
-returns 0 (bash instead prints "hash table empty").
+*Description:* Reports and manages the shell's command-path hash — the
+same table =bacon_shell_lookup_command()= fills on the first PATH
+search for a name. =-r= clears it. Assigning =PATH= also flushes it
+(bash behaviour). With names given, resolves each on the *shell's*
+PATH (not the process PATH) and remembers the result, stopping at the
+first unresolved name. Names containing =/= are checked as-is and are
+not hashed. A hashed path that is no longer an executable regular file
+is forgotten and PATH is searched again. With no names, lists the
+cache as =name=path=; an empty cache with no operands just prints
+nothing and returns 0 (bash instead prints "hash table empty").
+
+When the builtin is constructed without a shell (unit tests), it keeps
+a private cache and uses =g_find_program_in_path()= as before.
 
 *Exit status:* 0 success/list/clear; 1 on a bad flag or an unresolved
 name.

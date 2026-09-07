@@ -475,11 +475,11 @@ apply_redirections_child(BaconPipelineStage *stage)
  * build_argv_strv:
  * @stage: a #BaconPipelineStage
  *
- * Constructs a NULL-terminated string array from the stage's argv
- * suitable for execvp().
+ * Constructs a NULL-terminated pointer array aliasing the stage's
+ * argv.  The strings are owned by @stage; free only the array with
+ * g_free(), not g_strfreev().
  *
- * Returns: (transfer full): a newly-allocated string array.
- *     Free with g_strfreev().
+ * Returns: (transfer container): a newly-allocated pointer array.
  */
 static gchar **
 build_argv_strv(BaconPipelineStage *stage)
@@ -489,11 +489,10 @@ build_argv_strv(BaconPipelineStage *stage)
     guint i;
 
     argv = bacon_pipeline_stage_get_argv(stage);
-    result = g_new0(gchar *, argv->len + 1);
+    result = g_new(gchar *, argv->len + 1);
 
-    for (i = 0; i < argv->len; i++) {
-        result[i] = g_strdup(g_ptr_array_index(argv, i));
-    }
+    for (i = 0; i < argv->len; i++)
+        result[i] = g_ptr_array_index(argv, i);
     result[argv->len] = NULL;
 
     return result;
@@ -655,7 +654,7 @@ bacon_pipeline_execute(BaconPipeline  *self,
 
             /* Apply redirections in-process (save/restore fds) */
             if (!apply_redirections_inprocess(stage, &saved_fds, &n_saved)) {
-                g_strfreev(argv_strv);
+                g_free(argv_strv);
                 ret = 1;
             } else {
                 /*
@@ -673,7 +672,7 @@ bacon_pipeline_execute(BaconPipeline  *self,
                                                    NULL, NULL, NULL, error);
                 }
 
-                g_strfreev(argv_strv);
+                g_free(argv_strv);
 
                 /* Restore original fds */
                 if (n_saved > 0)
@@ -752,8 +751,20 @@ bacon_pipeline_execute(BaconPipeline  *self,
                 if (!apply_redirections_child(stage))
                     _exit(1);
 
-                /* Exec */
+                /* Exec.  If lookup already resolved a full path, use
+                 * execv so the child does not walk PATH a second time.
+                 * argv[0] stays as typed (bash does this).  Fall back
+                 * to execvp if the hashed file vanished between lookup
+                 * and exec. */
                 argv_strv = build_argv_strv(stage);
+                if (BACON_IS_EXTERNAL_COMMAND(exec)) {
+                    const gchar *resolved;
+
+                    resolved = bacon_external_command_get_path(
+                        BACON_EXTERNAL_COMMAND(exec));
+                    if (resolved != NULL && strchr(resolved, '/') != NULL)
+                        execv(resolved, argv_strv);
+                }
                 execvp(argv_strv[0], argv_strv);
 
                 /* If exec fails */

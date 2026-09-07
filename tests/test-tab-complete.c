@@ -336,6 +336,61 @@ test_complete_builtins(void)
     g_object_unref(shell);
 }
 
+/* PATH command completion uses the shell's cached listing. */
+static void
+test_complete_path_cache(void)
+{
+    BaconShell *shell;
+    BaconEnvironment *env;
+    gchar *tmp;
+    gchar *probe;
+    gchar *old_cwd;
+    GPtrArray *results;
+    GPtrArray *names;
+
+    tmp = g_dir_make_tmp("bacon-pathcomp-XXXXXX", NULL);
+    g_assert_nonnull(tmp);
+    old_cwd = g_get_current_dir();
+    probe = g_build_filename(tmp, "zzbaconpathprobe", NULL);
+    g_assert_true(g_file_set_contents(probe, "#!/bin/sh\nexit 0\n", -1, NULL));
+    g_assert_cmpint(g_chmod(probe, 0700), ==, 0);
+
+    shell = make_shell();
+    env = bacon_shell_get_environment(shell);
+    bacon_environment_set(env, "PATH", tmp);
+
+    names = bacon_shell_list_path_commands(shell);
+    g_assert_nonnull(names);
+    g_assert_true(results_contain(names, "zzbaconpathprobe"));
+
+    results = bacon_tab_complete_generate("zzbaconpath",
+                                          (guint)strlen("zzbaconpath"),
+                                          shell);
+    g_assert_nonnull(results);
+    g_assert_true(results_contain(results, "zzbaconpathprobe"));
+    g_ptr_array_unref(results);
+
+    /* A second Tab must not need to readdir PATH again, and must
+     * still see the same name. */
+    results = bacon_tab_complete_generate("zzbaconpath",
+                                          (guint)strlen("zzbaconpath"),
+                                          shell);
+    g_assert_true(results_contain(results, "zzbaconpathprobe"));
+    g_ptr_array_unref(results);
+
+    bacon_environment_set(env, "PATH", "/no/such/bacon-path-dir");
+    names = bacon_shell_list_path_commands(shell);
+    g_assert_false(results_contain(names, "zzbaconpathprobe"));
+
+    g_object_unref(shell);
+    g_assert_cmpint(g_unlink(probe), ==, 0);
+    g_assert_cmpint(g_chdir(old_cwd), ==, 0);
+    g_assert_cmpint(g_rmdir(tmp), ==, 0);
+    g_free(probe);
+    g_free(tmp);
+    g_free(old_cwd);
+}
+
 static void
 test_complete_aliases(void)
 {
@@ -867,6 +922,8 @@ main(int   argc,
     /* Command completion */
     g_test_add_func("/tab-complete/command/builtins",
                     test_complete_builtins);
+    g_test_add_func("/tab-complete/command/path-cache",
+                    test_complete_path_cache);
     g_test_add_func("/tab-complete/command/aliases",
                     test_complete_aliases);
     g_test_add_func("/tab-complete/command/shell-keywords",

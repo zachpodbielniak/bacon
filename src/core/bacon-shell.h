@@ -101,6 +101,90 @@ BaconExecutable *bacon_shell_lookup_command (BaconShell   *self,
                                              const gchar *name);
 
 /**
+ * bacon_shell_find_in_path:
+ * @self: a #BaconShell
+ * @name: a command name
+ *
+ * Searches @name on the shell's PATH and remembers the result in the
+ * command hash (the table `hash` lists).  Names containing `/` are
+ * checked as-is and are not hashed.  Empty PATH entries mean the
+ * current directory; an unset PATH has no fallback.
+ *
+ * Returns: (transfer full) (nullable): the resolved path, or %NULL
+ *     if @name is not an executable regular file.  Free with g_free().
+ */
+gchar *bacon_shell_find_in_path (BaconShell   *self,
+                                 const gchar *name);
+
+/**
+ * bacon_shell_hash_lookup:
+ * @self: a #BaconShell
+ * @name: a command name
+ *
+ * Returns the hashed path for @name, if any.  Does not search PATH
+ * and does not verify that the file still exists.
+ *
+ * Returns: (transfer none) (nullable): the cached path, or %NULL
+ */
+const gchar *bacon_shell_hash_lookup (BaconShell   *self,
+                                      const gchar *name);
+
+/**
+ * bacon_shell_hash_clear:
+ * @self: a #BaconShell
+ *
+ * Forgets every remembered command path (`hash -r`).  Assigning PATH
+ * also clears this table.
+ */
+void bacon_shell_hash_clear (BaconShell *self);
+
+/**
+ * bacon_shell_hash_size:
+ * @self: a #BaconShell
+ *
+ * Returns: the number of remembered command paths
+ */
+guint bacon_shell_hash_size (BaconShell *self);
+
+/**
+ * bacon_shell_hash_foreach:
+ * @self: a #BaconShell
+ * @func: callback invoked for each entry (key=name, value=path)
+ * @user_data: data passed to @func
+ *
+ * Iterates the command hash in table order.
+ */
+void bacon_shell_hash_foreach (BaconShell *self,
+                               GHFunc      func,
+                               gpointer    user_data);
+
+/**
+ * bacon_shell_list_path_commands:
+ * @self: a #BaconShell
+ *
+ * Returns the executable basenames currently on the shell's PATH.
+ * Built lazily on first use and discarded when PATH is assigned, so
+ * tab completion and "did you mean?" do not readdir/stat the whole
+ * PATH on every keystroke.
+ *
+ * Returns: (transfer none) (element-type utf8): the cached names.
+ *     Do not modify or free the array.
+ */
+GPtrArray *bacon_shell_list_path_commands (BaconShell *self);
+
+/**
+ * bacon_shell_consume_interrupt:
+ *
+ * Returns %TRUE if SIGINT (Ctrl+C) arrived since the last consume
+ * and clears the flag.  Nested prompts (the typo-correction
+ * "Did you mean?" question) use this so an interrupt is not treated
+ * as the default Yes.
+ *
+ * Returns: %TRUE if an interrupt was pending
+ */
+gboolean bacon_shell_consume_interrupt (void);
+
+/**
  * bacon_shell_has_function:
  * @self: a #BaconShell
  * @name: the shell function name
