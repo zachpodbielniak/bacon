@@ -1,0 +1,7 @@
+#+title: Tab Completion
+
+* Shell Arguments and C Types
+
+Shell argument completion uses command-specific Bash completion when available and otherwise falls back to filenames. A filename prefix that resembles a C type does not switch a shell argument into C completion: =rm GA<Tab>= completes matching files such as =GATES.md=, and =cd GA<Tab>= completes matching directories. This also applies to redirection targets and arguments after pipeline or command separators.
+
+C type prefixes at command position, such as =GA<Tab>=, still offer C types. Inside an already detected C expression, such as =int x = GA<Tab>=, completion continues to use C symbols.

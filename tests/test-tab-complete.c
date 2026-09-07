@@ -7,6 +7,7 @@
 
 #define BACON_COMPILATION
 #include <glib.h>
+#include <glib/gstdio.h>
 #include <sys/stat.h>
 #include "src/core/bacon-tab-complete.h"
 #include "src/core/bacon-shell.h"
@@ -207,6 +208,53 @@ test_context_argument_space(void)
     ctx = bacon_tab_complete_detect_context("ls ", 3, &word_start);
     g_assert_cmpint(ctx, ==, BACON_COMPLETE_ARGUMENT);
     g_assert_cmpuint(word_start, ==, 3);
+}
+
+/* Type-like filenames must not change shell argument completion to C. */
+static void
+test_complete_type_like_arguments(void)
+{
+	const gchar *lines[] = { "rm GA", "rm int", "cd GA", "cat > GA",
+	                        "true | rm GA", "true; rm GA", "ls GA",
+	                        "cat GA", "cp GA", "mv GA", "echo GA",
+	                        "ll GA", "custom-command GA", "rm -f GA",
+	                        "cp integer.txt GA", "true && cat GA",
+	                        "false || cat GA" };
+	g_autoptr(BaconShell) shell = make_shell();
+	g_autofree gchar *old_cwd = g_get_current_dir();
+	g_autofree gchar *tmp = g_dir_make_tmp("bacon-completion-XXXXXX", NULL);
+	guint i;
+	guint word_start;
+
+	g_assert_nonnull(tmp);
+	g_assert_cmpint(g_chdir(tmp), ==, 0);
+	g_assert_true(g_file_set_contents("GATES.md", "", 0, NULL));
+	g_assert_true(g_file_set_contents("integer.txt", "", 0, NULL));
+	g_assert_cmpint(g_mkdir("GARDEN", 0700), ==, 0);
+
+	for (i = 0; i < G_N_ELEMENTS(lines); i++) {
+		g_autoptr(GPtrArray) results = NULL;
+
+		g_assert_cmpint(bacon_tab_complete_detect_context(lines[i],
+		    strlen(lines[i]), &word_start), ==, BACON_COMPLETE_ARGUMENT);
+		results = bacon_tab_complete_generate(lines[i], strlen(lines[i]), shell);
+		g_assert_nonnull(results);
+		g_assert_true(results_contain(results, i == 1 ? "integer.txt" :
+		    i == 2 ? "GARDEN" : "GATES.md"));
+		g_assert_false(results_contain(results, "GArray"));
+		g_assert_false(results_contain(results, "GAsyncResult"));
+	}
+
+	/* Bare type prefixes and actual C expressions retain C completion. */
+	g_assert_cmpint(bacon_tab_complete_detect_context("GA", 2,
+	    &word_start), ==, BACON_COMPLETE_C_TYPE);
+	g_assert_cmpint(bacon_tab_complete_detect_context("int x = GA", 10,
+	    &word_start), ==, BACON_COMPLETE_C_FUNC);
+	g_assert_cmpint(g_remove("GATES.md"), ==, 0);
+	g_assert_cmpint(g_remove("integer.txt"), ==, 0);
+	g_assert_cmpint(g_rmdir("GARDEN"), ==, 0);
+	g_assert_cmpint(g_chdir(old_cwd), ==, 0);
+	g_assert_cmpint(g_rmdir(tmp), ==, 0);
 }
 
 static void
@@ -875,6 +923,8 @@ main(int   argc,
                     test_complete_variable_no_match);
 
     /* File completion */
+    g_test_add_func("/tab-complete/file/type-like-arguments",
+                    test_complete_type_like_arguments);
     g_test_add_func("/tab-complete/file/slash-tmp",
                     test_complete_file_slash_tmp);
     g_test_add_func("/tab-complete/file/tilde",

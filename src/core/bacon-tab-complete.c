@@ -215,6 +215,13 @@ bacon_tab_complete_detect_context(const gchar *line,
         g_free(prefix);
     }
 
+    /* Outside C code, arguments remain filenames even when their names
+     * resemble C types (for example, rm GATES.md or rm int). */
+    if (!is_at_command_position(line, *word_start)) {
+        g_free(word);
+        return BACON_COMPLETE_ARGUMENT;
+    }
+
     /* Check if this word looks like a C type start */
     if (bacon_c_detect_is_type_start(word)) {
         ctx = BACON_COMPLETE_C_TYPE;
