@@ -1,4 +1,5 @@
 build/
+trees/
 compile_commands.json
 test.strip
 src/bacon-version.h
