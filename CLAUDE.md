@@ -58,9 +58,17 @@ All builtins are GObject subclasses of BaconCommand with `run()`, `get_name()`, 
 `echo`, `printf`, `read`, `test`/`[`, `eval`, `trap`, `wait`, `umask`, `pwd`, `pushd`, `popd`,
 `dirs`, `unset`, `command`, `true`/`:`, `false`, `shift`, `exec`, `hash`, `let`, `help`, `bg`,
 `fg`, `kill`, `disown`, `declare`/`typeset`, `readonly`, `local`, `return`, `break`, `continue`,
-`bind`, `builtin`, `getopts`, `mapfile`/`readarray`
+`bind`, `builtin`, `getopts`, `mapfile`/`readarray`, `which`
 
 The documented set is kept in sync with the code by `tests/test-docs-consistency.c` (`/docs/builtins-registered`).
+
+### `which` specifics
+
+- `which [-a|--all] [--] name ...`: alias, shell function, builtin, then executable regular files on the shell's PATH; `-a` reports every match in order, including repeated PATH entries.
+- Names containing `/` are checked directly; empty PATH entries mean the current directory, and unset PATH has no fallback (matching the shell resolver).
+- Status 0 means all names found, 1 means at least one missing, and 2 means invalid arguments; `-h`/`--help` includes examples, and `--license` prints AGPL licensing.
+- C REPL symbols and the unimplemented function-directory resolver are not reported as shell commands.
+- Bash alias import skips Fedora's exact `which2.sh` Bash wrapper so the native builtin remains available; custom aliases are preserved and `/etc` is not modified.
 
 ### `cd` specifics
 
@@ -156,6 +164,7 @@ the failing `not ok /case/path` lines indented underneath, then a final
 dumps the full per-case TAP output for every suite.
 
 Test files:
+- `test-which.c` — which output, namespace precedence, all PATH matches, explicit paths, empty/unset PATH, and argument errors
 - `test-parser.c` — tokenizer, tilde/variable expansion basics
 - `test-parser-expansion.c` — brace expansion, history expansion, ANSI-C quoting, variable string manipulation, glob-based `${var/pat/rep}` with `#`/`%` anchors
 - `test-builtins.c` — cd, export, alias

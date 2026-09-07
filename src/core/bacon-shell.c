@@ -726,6 +726,17 @@ bacon_shell_register_builtin(BaconShell   *self,
 
 /* ---- Command lookup ---- */
 
+gboolean
+bacon_shell_has_function(BaconShell *self, const gchar *name)
+{
+	BaconShellPrivate *priv;
+
+	g_return_val_if_fail(BACON_IS_SHELL(self), FALSE);
+	g_return_val_if_fail(name != NULL, FALSE);
+	priv = bacon_shell_get_instance_private(self);
+	return g_hash_table_contains(priv->shell_funcs, name);
+}
+
 /**
  * find_in_path:
  * @name: a command name

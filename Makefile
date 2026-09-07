@@ -67,6 +67,7 @@ LIB_SRCS := \
 	src/commands/bacon-history-command.c \
 	src/commands/bacon-jobs-command.c \
 	src/commands/bacon-type-command.c \
+	src/commands/bacon-which-command.c \
 	src/commands/bacon-set-command.c \
 	src/commands/bacon-exit-command.c \
 	src/commands/bacon-echo-command.c \
@@ -227,6 +228,8 @@ $(OUTDIR)/test-lsp-%: $(OBJDIR)/tests/test-lsp-%.o $(LSP_LIB_OBJS) $(OUTDIR)/$(L
 	$(CC) -o $@ $< $(LSP_LIB_OBJS) $(TEST_LDFLAGS)
 
 # Core test binaries
+$(OBJDIR)/tests/test-bashrc-aliases.o: src/main.c src/bacon-version.h deps/crispy/src/crispy-version.h
+
 $(OUTDIR)/test-%: $(OBJDIR)/tests/test-%.o $(OUTDIR)/$(LIB_SHARED_FULL)
 	$(CC) -o $@ $< $(TEST_LDFLAGS)
 

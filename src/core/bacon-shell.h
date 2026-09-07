@@ -101,6 +101,18 @@ BaconExecutable *bacon_shell_lookup_command (BaconShell   *self,
                                              const gchar *name);
 
 /**
+ * bacon_shell_has_function:
+ * @self: a #BaconShell
+ * @name: the shell function name
+ *
+ * Checks functions defined in this shell, without executing their bodies.
+ * This does not inspect C REPL symbols or function directories.
+ *
+ * Returns: %TRUE if @name is a defined shell function
+ */
+gboolean bacon_shell_has_function (BaconShell *self, const gchar *name);
+
+/**
  * bacon_shell_get_alias:
  * @self: a #BaconShell
  * @name: the alias name

@@ -90,8 +90,10 @@ aliaspwd                         # alias beats both function and builtin
 
 ** Bypassing or querying dispatch
 
-Three builtins exist specifically to step around (or report on) the
+Four builtins exist specifically to step around (or report on) the
 precedence chain above:
+
+- =which [-a] [--] NAME ...= reports aliases, shell functions, builtins, and shell-PATH executables in that order; =-a= includes all matches rather than stopping at the first. See the =which= reference below for path handling and C limitations.
 
 - =builtin NAME [args...]= (=src/commands/bacon-builtin-command.c=)
   looks =NAME= up directly in the registered-builtins table
@@ -1122,6 +1124,31 @@ alias ll
 $ bacon --norc a.strip
 alias ll='ls -la'
 #+end_src
+
+** which
+
+*Synopsis:* =which [-a|--all] [--] name [name ...]=
+
+*Description:* Reports the first match for each name, in order: alias, shell function, registered builtin, then executable regular file on the shell's =PATH=. Aliases print =NAME is aliased to 'VALUE'=, functions print =NAME is a shell function=, builtins print =NAME is a shell builtin=, and programs print their path alone. Lookup does not execute aliases, functions, or programs.
+
+*Options:* =-a= / =--all= prints every match in that order, including every matching PATH entry (duplicate entries are not removed). =-h= / =--help= prints usage and examples; =--license= prints AGPL-3.0-or-later licensing. Options precede names; =--= ends option parsing so names beginning with a dash can be queried.
+
+*Paths:* The shell's current =PATH= is used, not the host process's PATH or command hash. An unset PATH has no fallback, matching the shell resolver. An empty PATH, or any empty colon-separated entry, means the current directory and prints =./NAME=. Relative PATH entries remain relative. A name containing =/= bypasses shell namespaces and PATH and is checked directly, preserving its spelling. Symlinks to executable regular files qualify; directories, non-executable files, FIFOs, and dangling symlinks do not.
+
+*C limitations:* C REPL functions are called through C syntax, not the shell command resolver. This builtin does not guess at C symbols or list files from the currently unimplemented function-directory resolver. Executable C/crispy scripts on PATH are reported normally as programs. Module interception and command-not-found hooks are not invoked by lookup.
+
+*Bash alias import:* With =source_bashrc=true=, Bacon skips the exact Bash-specific =which= wrapper supplied by Fedora's =/etc/profile.d/which2.sh= so it cannot shadow this builtin. That wrapper uses =(alias; declare -f)=, which Bacon does not support. Other imported aliases, including custom =which= definitions, are preserved; no system configuration is modified.
+
+*Exit status:* 0 if every requested name was found; 1 if any name was missing (remaining names are still processed, with missing-name diagnostics on stderr); 2 for missing operands or invalid options. Help and license requests return 0.
+
+#+begin_src sh
+which ls cd
+which -a printf
+which -- -program
+which ./deploy.strip
+#+end_src
+
+Regression coverage: =tests/test-which.c= and =tests/test-bashrc-aliases.c=.
 
 ** type
 
