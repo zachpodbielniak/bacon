@@ -17,6 +17,8 @@
 #include <glib/gstdio.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 
 #include "../src/bacon-types.h"
 #include "../src/core/bacon-shell.h"
@@ -29,6 +31,8 @@
 #include "../src/commands/bacon-exit-command.h"
 #include "../src/commands/bacon-test-command.h"
 #include "../src/commands/bacon-set-command.h"
+#include "../src/commands/bacon-command-command.h"
+#include "../src/commands/bacon-exec-command.h"
 
 /* ---- Helpers ---- */
 
@@ -54,6 +58,10 @@ make_shell(void)
 		BACON_COMMAND(bacon_test_command_new()));
 	bacon_shell_register_builtin(shell, "set",
 		BACON_COMMAND(g_object_new(BACON_TYPE_SET_COMMAND, NULL)));
+	bacon_shell_register_builtin(shell, "command",
+		BACON_COMMAND(bacon_command_command_new()));
+	bacon_shell_register_builtin(shell, "exec",
+		BACON_COMMAND(bacon_exec_command_new()));
 
 	return shell;
 }
@@ -1161,6 +1169,112 @@ test_exported_assignment_visible_to_external(void)
 	g_object_unref(shell);
 }
 
+static void
+test_command_prefix_visible_to_external(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+	gchar *out;
+
+	shell = make_shell();
+	env = bacon_shell_get_environment(shell);
+
+	out = run_printenv(shell, "BACON_CMD_PREFIX=secret command ",
+	                   "BACON_CMD_PREFIX");
+	g_assert_cmpstr(out, ==, "secret");
+	g_free(out);
+	g_assert_null(bacon_environment_get(env, "BACON_CMD_PREFIX"));
+
+	g_object_unref(shell);
+}
+
+/* `command` must search the shell PATH, not the process PATH. */
+static void
+test_command_uses_shell_path(void)
+{
+	BaconShell *shell;
+	gchar *tmp;
+	gchar *probe;
+	gint ret;
+
+	tmp = g_dir_make_tmp("bacon-command-path-XXXXXX", NULL);
+	g_assert_nonnull(tmp);
+	probe = g_build_filename(tmp, "zzbaconcmdprobe", NULL);
+	g_assert_true(g_file_set_contents(probe, "#!/bin/sh\nexit 0\n",
+	                                  -1, NULL));
+	g_assert_cmpint(g_chmod(probe, 0700), ==, 0);
+	g_assert_null(g_find_program_in_path("zzbaconcmdprobe"));
+
+	shell = make_shell();
+	bacon_environment_set(bacon_shell_get_environment(shell),
+	                      "PATH", tmp);
+	ret = bacon_shell_execute_line(shell, "command zzbaconcmdprobe");
+	g_assert_cmpint(ret, ==, 0);
+
+	g_object_unref(shell);
+	g_assert_cmpint(g_unlink(probe), ==, 0);
+	g_assert_cmpint(g_rmdir(tmp), ==, 0);
+	g_free(probe);
+	g_free(tmp);
+}
+
+/*
+ * exec replaces this process, so the test forks: the child runs
+ * `FOO=bar exec printenv FOO` and the parent reads stdout.
+ */
+static gchar *
+run_exec_printenv(BaconShell *shell, const gchar *prefix, const gchar *var)
+{
+	gchar *printenv;
+	gchar *line;
+	int pipefd[2];
+	pid_t pid;
+	GString *buf;
+	gchar chunk[256];
+	gssize n;
+	int status;
+
+	printenv = g_find_program_in_path("printenv");
+	g_assert_nonnull(printenv);
+	line = g_strdup_printf("%sexec %s %s", prefix, printenv, var);
+	g_free(printenv);
+
+	g_assert_cmpint(pipe(pipefd), ==, 0);
+	pid = fork();
+	g_assert_cmpint(pid, >=, 0);
+	if (pid == 0) {
+		close(pipefd[0]);
+		dup2(pipefd[1], STDOUT_FILENO);
+		close(pipefd[1]);
+		bacon_shell_execute_line(shell, line);
+		_exit(127);
+	}
+
+	close(pipefd[1]);
+	g_free(line);
+	buf = g_string_new(NULL);
+	while ((n = read(pipefd[0], chunk, sizeof(chunk))) > 0)
+		g_string_append_len(buf, chunk, n);
+	close(pipefd[0]);
+	g_assert_cmpint(waitpid(pid, &status, 0), ==, pid);
+
+	return g_strstrip(g_string_free(buf, FALSE));
+}
+
+static void
+test_exec_prefix_visible_to_external(void)
+{
+	BaconShell *shell;
+	gchar *out;
+
+	shell = make_shell();
+	out = run_exec_printenv(shell, "BACON_EXEC_PREFIX=secret ",
+	                        "BACON_EXEC_PREFIX");
+	g_assert_cmpstr(out, ==, "secret");
+	g_free(out);
+	g_object_unref(shell);
+}
+
 /*
  * Compound commands are detected before variable expansion, so the case
  * subject arrived unexpanded: `case $V in` compared the literal "$V"
@@ -1757,6 +1871,12 @@ main(int argc, char **argv)
 	                test_assignment_prefix_visible_to_external);
 	g_test_add_func("/control/assign/exported-visible-to-external",
 	                test_exported_assignment_visible_to_external);
+	g_test_add_func("/control/assign/command-prefix-visible-to-external",
+	                test_command_prefix_visible_to_external);
+	g_test_add_func("/control/assign/command-uses-shell-path",
+	                test_command_uses_shell_path);
+	g_test_add_func("/control/assign/exec-prefix-visible-to-external",
+	                test_exec_prefix_visible_to_external);
 	g_test_add_func("/control/case/variable-subject-matches",
 	                test_case_matches_variable_subject);
 	g_test_add_func("/control/case/variable-subject-falls-through",

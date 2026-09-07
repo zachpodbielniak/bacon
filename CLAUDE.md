@@ -3,7 +3,7 @@
 ## Build
 
 - `make` for release, `make DEBUG=1` for debug
-- `make test` to run tests (830 tests across 37 suites)
+- `make test` to run tests (834 tests across 37 suites)
 - `make modules` to build plugins
 - `make clean` to clean
 - `make install-deps` to install system dependencies

@@ -14,6 +14,7 @@
 #define BACON_COMPILATION
 #include "bacon-command-command.h"
 #include "../core/bacon-shell.h"
+#include "../core/bacon-environment.h"
 #include "../bacon-types.h"
 
 #include <string.h>
@@ -21,6 +22,35 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <errno.h>
+
+extern char **environ;
+
+/*
+ * Resolve @name on the shell PATH when a shell is present, otherwise
+ * the process PATH (unit tests construct the builtin alone).
+ */
+static gchar *
+resolve_command_path(gpointer shell_ptr, const gchar *name)
+{
+	if (shell_ptr != NULL && BACON_IS_SHELL(shell_ptr))
+		return bacon_shell_find_in_path(BACON_SHELL(shell_ptr), name);
+	return g_find_program_in_path(name);
+}
+
+static void
+exec_with_shell_env(gpointer shell_ptr, const gchar *path, gchar **argv)
+{
+	gchar **envp;
+
+	envp = NULL;
+	if (shell_ptr != NULL && BACON_IS_SHELL(shell_ptr))
+		envp = bacon_environment_get_environ(
+		    bacon_shell_get_environment(BACON_SHELL(shell_ptr)));
+
+	if (path != NULL && strchr(path, '/') != NULL)
+		execve(path, argv, envp != NULL ? envp : environ);
+	execvp(argv[0], argv);
+}
 
 struct _BaconCommandCommand
 {
@@ -65,7 +95,6 @@ bacon_command_command_run(BaconCommand  *cmd,
 	gint status;
 
 	(void)cmd;
-	(void)shell_ptr;
 
 	/* Parse options */
 	i = 1;
@@ -122,7 +151,7 @@ bacon_command_command_run(BaconCommand  *cmd,
 				continue;
 			}
 
-			path = g_find_program_in_path(argv[j]);
+			path = resolve_command_path(shell_ptr, argv[j]);
 			if (path != NULL) {
 				if (verbose)
 					g_print("%s is %s\n", argv[j], path);
@@ -156,8 +185,8 @@ bacon_command_command_run(BaconCommand  *cmd,
 			                         shell_ptr, error);
 	}
 
-	/* Resolve command in PATH */
-	path = g_find_program_in_path(argv[i]);
+	/* Resolve command on the shell PATH, not the process PATH. */
+	path = resolve_command_path(shell_ptr, argv[i]);
 	if (path == NULL) {
 		g_set_error(error, BACON_ERROR, BACON_ERROR_NOT_FOUND,
 		            "command: %s: not found", argv[i]);
@@ -174,9 +203,7 @@ bacon_command_command_run(BaconCommand  *cmd,
 	}
 
 	if (pid == 0) {
-		/* Child process */
-		execvp(path, &argv[i]);
-		/* If we get here, exec failed */
+		exec_with_shell_env(shell_ptr, path, &argv[i]);
 		_exit(errno == ENOENT ? 127 : 126);
 	}
 

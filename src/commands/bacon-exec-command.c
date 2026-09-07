@@ -11,11 +11,15 @@
 
 #define BACON_COMPILATION
 #include "bacon-exec-command.h"
+#include "../core/bacon-shell.h"
+#include "../core/bacon-environment.h"
 #include "../bacon-types.h"
 
 #include <unistd.h>
 #include <errno.h>
 #include <string.h>
+
+extern char **environ;
 
 struct _BaconExecCommand
 {
@@ -52,8 +56,10 @@ bacon_exec_command_run(BaconCommand  *cmd,
                        gpointer      shell,
                        GError      **error)
 {
+	gchar *path;
+	gchar **envp;
+
 	(void)cmd;
-	(void)shell;
 
 	if (argc < 2) {
 		/*
@@ -63,12 +69,24 @@ bacon_exec_command_run(BaconCommand  *cmd,
 		return 0;
 	}
 
-	/* Replace the process */
+	path = NULL;
+	envp = NULL;
+	if (shell != NULL && BACON_IS_SHELL(shell)) {
+		path = bacon_shell_find_in_path(BACON_SHELL(shell), argv[1]);
+		envp = bacon_environment_get_environ(
+		    bacon_shell_get_environment(BACON_SHELL(shell)));
+	} else {
+		path = g_find_program_in_path(argv[1]);
+	}
+
+	if (path != NULL && strchr(path, '/') != NULL)
+		execve(path, &argv[1], envp != NULL ? envp : environ);
 	execvp(argv[1], &argv[1]);
 
-	/* If we get here, execvp failed */
 	g_set_error(error, BACON_ERROR, BACON_ERROR_EXEC,
 	            "exec: %s: %s", argv[1], g_strerror(errno));
+	g_free(path);
+	g_strfreev(envp);
 
 	return (errno == ENOENT) ? 127 : 126;
 }
