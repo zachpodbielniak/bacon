@@ -81,6 +81,7 @@ teardown(HotpathFixture *fixture, gconstpointer data)
 	g_unlink("a/probe");
 	g_unlink("b/probe");
 	g_unlink("b/other");
+	g_unlink("cwd-tool");
 	g_rmdir("a/probe");
 	g_rmdir("a");
 	g_rmdir("b");
@@ -491,6 +492,23 @@ test_path_command_names(HotpathFixture *fixture, gconstpointer data)
 	g_assert_true(names_contain(names, "other"));
 }
 
+/* Empty PATH entries are cwd for lookup; the Tab listing must agree. */
+static void
+test_empty_path_entry_in_command_list(HotpathFixture *fixture,
+                                      gconstpointer data)
+{
+	GPtrArray *names;
+
+	(void)data;
+
+	write_exec("cwd-tool");
+	bacon_environment_set(bacon_shell_get_environment(fixture->shell),
+	                      "PATH", ":b");
+	names = bacon_shell_list_path_commands(fixture->shell);
+	g_assert_true(names_contain(names, "cwd-tool"));
+	g_assert_cmpint(g_unlink("cwd-tool"), ==, 0);
+}
+
 static void
 test_consume_interrupt_idle(void)
 {
@@ -522,6 +540,9 @@ main(int argc, char **argv)
 	           setup, test_hash_uses_shell_path, teardown);
 	g_test_add("/hotpath/hash/empty-path-entry", HotpathFixture, NULL,
 	           setup, test_empty_path_entry, teardown);
+	g_test_add("/hotpath/hash/empty-path-entry-in-command-list",
+	           HotpathFixture, NULL,
+	           setup, test_empty_path_entry_in_command_list, teardown);
 	g_test_add("/hotpath/hash/skips-directory", HotpathFixture, NULL,
 	           setup, test_skips_directory, teardown);
 	g_test_add("/hotpath/hash/execute-line-populates", HotpathFixture, NULL,

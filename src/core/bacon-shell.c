@@ -846,10 +846,10 @@ ensure_path_command_names(BaconShellPrivate *priv)
         DIR *dir;
         const gchar *dir_name;
 
-        if (**p == '\0')
-            continue;
-
-        dir_name = *p;
+        /* Empty PATH entries mean the current directory, matching
+         * find_in_path() and `which`.  Skipping them dropped cwd
+         * executables from Tab / "did you mean?". */
+        dir_name = (**p != '\0') ? *p : ".";
         dir = opendir(dir_name);
         if (dir == NULL)
             continue;
