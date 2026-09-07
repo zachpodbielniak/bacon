@@ -111,7 +111,7 @@ modules load. See the verification log at the end of this document.
 
 | Module               | What it does                                             | Hooks implemented                                              | Extra runtime deps                | Adds builtins?                    |
 |----------------------+-----------------------------------------------------------+------------------------------------------------------------------+------------------------------------+-------------------------------------|
-| autosuggestions      | Fish-style ghost-text suggestions from history            | InputFilter, CompletionProvider                                 | none                                | no                                  |
+| autosuggestions      | History suggestions for the completion provider           | InputFilter, CompletionProvider                                 | none                                | no                                  |
 | bookmarks            | Named directory bookmarks                                 | CommandInterceptor, CompletionProvider                          | none                                | =bookmark=                         |
 | clipboard            | Pipe stdin to/from the system clipboard                   | CommandInterceptor, CompletionProvider                          | =wl-copy=/=wl-paste= or =xclip=    | =clip=                             |
 | command_not_found    | Suggests the package that provides a missing command      | ErrorHandler                                                    | =dnf= (Fedora/RHEL only)           | no                                  |
@@ -143,22 +143,15 @@ subject to the shadowing gotcha described in [[*Command interceptors used to be 
 
 ** autosuggestions
 
-Renders the rest of the most recent matching history entry as dim gray
-"ghost text" after your cursor, fish-shell style
-(=modules/autosuggestions/bacon-autosuggestions-module.c=).
+Caches the most recent matching history entry for the completion provider (=modules/autosuggestions/bacon-autosuggestions-module.c=). Display-only ghost text is not currently implemented; it needs a readline redisplay hook.
 
 - *Implements:* =BaconInputFilter= and =BaconCompletionProvider=.
-- *How it works:* on each keystroke, =filter_input()= searches history
-  for the most recent entry that has the current input as a proper
-  prefix (must be strictly longer) and renders the remainder wrapped in
-  =\033[38;5;240m= ... =\033[0m=. The completion provider offers the same
-  suggestion as a completion candidate if it's still a prefix match.
+- *How it works:* before execution, =filter_input()= caches the most recent history entry with the submitted input as a proper prefix (must be strictly longer), returning the input unchanged. The completion provider offers the cached suggestion if it still matches the current line.
 - *Requirements:* none — pure GLib/history logic, no external process.
 - *Builtins / keybindings / variables:* none. There is no dedicated
   "accept suggestion" keybinding installed by this module; acceptance
   goes through the normal completion-provider/readline path.
-- *Gotchas:* degrades silently to a no-op filter (returns input
-  unchanged) if there's no shell reference, no history, or no match.
+- *Safety:* input filters transform executable shell text, not terminal display. The old ghost-text implementation appended =ESC[38;5;240m= and an unaccepted history suffix, corrupting arguments and executing the ANSI semicolon fragments as commands (=5= and =240m=). The filter now always preserves input, including when history contains a longer matching command. Restart with a rebuilt module to fix an already-running session; loaded modules are not hot-reloaded.
 
 ** bookmarks
 

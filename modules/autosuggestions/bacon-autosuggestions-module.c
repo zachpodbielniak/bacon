@@ -6,12 +6,12 @@
 /* bacon-autosuggestions-module.c - Fish-style autosuggestions
  *
  * This module extends BaconModule and implements two interfaces:
- *   - BaconInputFilter:        appends gray ghost text from history
+ *   - BaconInputFilter:        caches a history suggestion without changing input
  *   - BaconCompletionProvider:  offers the current suggestion as a completion
  *
  * On each input, the module searches history for the most recent
- * command starting with the current input and renders the remainder
- * as dim gray text (ANSI 38;5;240).
+ * command starting with the current input. Display-only ghost text
+ * requires a readline redisplay hook, not an executable input filter.
  */
 
 #define BACON_COMPILATION
@@ -26,11 +26,6 @@
 
 #include <gmodule.h>
 #include <string.h>
-
-/* ── ANSI escape codes for suggestion rendering ────────────────────── */
-
-#define SUGGEST_COLOR_ON  "\033[38;5;240m"
-#define SUGGEST_COLOR_OFF "\033[0m"
 
 /* ── private instance data ─────────────────────────────────────────── */
 
@@ -130,8 +125,9 @@ bacon_autosuggestions_module_get_description(BaconModule *module)
  * filter_input:
  *
  * Searches history for the most recent command matching the current
- * input as a prefix.  If found, appends the remainder as gray ghost
- * text so the user sees what would be completed.
+ * input as a prefix and caches it for the completion provider. The
+ * returned text is executed by the shell, so it must remain unchanged:
+ * neither ANSI rendering codes nor unaccepted history belong here.
  */
 static gchar *
 bacon_autosuggestions_module_filter_input(BaconInputFilter *filter,
@@ -144,14 +140,15 @@ bacon_autosuggestions_module_filter_input(BaconInputFilter *filter,
 	GPtrArray *matches;
 	const gchar *match;
 	gsize text_len;
-	gchar *result;
 
 	g_clear_pointer(&self->last_suggestion, g_free);
 
+	text_len = (text == NULL) ? 0 : ((len > 0) ? len : strlen(text));
+	if (out_len != NULL)
+		*out_len = text_len;
+
 	if (text == NULL || text[0] == '\0')
 		return g_strdup("");
-
-	text_len = (len > 0) ? len : strlen(text);
 
 	if (self->shell == NULL)
 		return g_strndup(text, text_len);
@@ -182,17 +179,9 @@ bacon_autosuggestions_module_filter_input(BaconInputFilter *filter,
 	/* save full suggestion for completion provider */
 	self->last_suggestion = g_strdup(match);
 
-	/* build: input + gray(remainder) + reset */
-	result = g_strdup_printf("%.*s" SUGGEST_COLOR_ON "%s" SUGGEST_COLOR_OFF,
-	                         (int)text_len, text,
-	                         match + text_len);
-
 	g_ptr_array_unref(matches);
 
-	if (out_len != NULL)
-		*out_len = strlen(result);
-
-	return result;
+	return g_strndup(text, text_len);
 }
 
 static void

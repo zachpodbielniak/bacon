@@ -38,6 +38,7 @@
 #include "../src/core/bacon-builtins.h"
 #include "../src/core/bacon-job-manager.h"
 #include "../src/core/bacon-environment.h"
+#include "../src/core/bacon-history.h"
 #include <glib/gstdio.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -1327,6 +1328,49 @@ test_shipped_modules_do_not_break_commands(void)
     g_assert_cmpint(ret, ==, 127);
 }
 
+/* History suggestions must never become executable input, even when
+ * completion has left a trailing space on the submitted command. */
+static void
+test_autosuggestions_preserves_input(void)
+{
+	g_autoptr(BaconShell) shell = make_shell();
+	BaconModuleManager *mm = bacon_shell_get_module_manager(shell);
+	BaconHistory *history = bacon_shell_get_history(shell);
+	BaconEnvironment *env = bacon_shell_get_environment(shell);
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *filtered = NULL;
+	const gchar *command = "git submodule update --init --recursive";
+	const gchar *path = BACON_DEV_MODULE_DIR "/autosuggestions.so";
+	gsize out_len = 0;
+	gint ret;
+
+	if (!g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+		g_test_skip("autosuggestions module not built; run make modules");
+		return;
+	}
+
+	g_assert_nonnull(bacon_module_manager_load_module(mm, path, &error));
+	g_assert_no_error(error);
+	bacon_module_manager_activate_all(mm);
+	bacon_module_manager_dispatch_startup(mm, shell);
+	bacon_shell_register_default_builtins(shell);
+
+	/* Check exact argv text without performing a real submodule update. */
+	bacon_history_add(history, "git submodule update --init --recursive ");
+	filtered = bacon_module_manager_dispatch_input_filter(mm, command,
+	                                                     strlen(command), &out_len);
+	g_assert_cmpstr(filtered, ==, command);
+	g_assert_cmpuint(out_len, ==, strlen(command));
+
+	/* A history suffix may contain commands: none may run implicitly. */
+	bacon_history_add(history,
+	                  "export BACON_SUGGEST=ok; export BACON_UNACCEPTED=yes");
+	ret = bacon_shell_execute_line(shell, "export BACON_SUGGEST=ok ");
+	g_assert_cmpint(ret, ==, 0);
+	g_assert_cmpstr(bacon_environment_get(env, "BACON_SUGGEST"), ==, "ok");
+	g_assert_null(bacon_environment_get(env, "BACON_UNACCEPTED"));
+}
+
 static void
 test_priority_order(void)
 {
@@ -1497,6 +1541,8 @@ main(int argc, char **argv)
                     test_core_fires_output_filter);
     g_test_add_func("/module/core/shipped-modules-smoke",
                     test_shipped_modules_do_not_break_commands);
+    g_test_add_func("/module/core/autosuggestions-preserves-input",
+                    test_autosuggestions_preserves_input);
     g_test_add_func("/module/dispatch/interceptor-beats-claiming-error-handler",
                     test_interceptor_beats_claiming_error_handler);
     g_test_add_func("/module/dispatch/error-handler-fires-when-unintercepted",
