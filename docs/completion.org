@@ -1,5 +1,13 @@
 #+title: Tab Completion
 
+* Bash Programmable Completion
+
+For shell arguments other than =cd=, Bacon runs =bash -c=, sources =/usr/share/bash-completion/bash_completion=, loads the command's registered completion function, and invokes it with the current command line and cursor context. Candidates come from Bash's =COMPREPLY= array, not a hardcoded list of Git options. For example, =git submodule update --init --recu<Tab>= completes to =git submodule update --init --recursive =, including the space supplied by Git's completion script.
+
+On Fedora, this requires =bash=, =bash-completion=, and =git= with its completion script installed. Bash must be discoverable through the process =PATH=. The bridge loads the system completion framework rather than starting an interactive Bash session or sourcing =~/.bashrc=. If Bash or its completion provider is unavailable, or the provider returns no matching candidates, Bacon falls back to native filename completion. =cd= uses native directory and CDPATH completion instead.
+
+The =test-bash-completion= integration suite verifies the exact Git candidate and the resulting Readline buffer and cursor after completion. It runs under =make test= and explicitly skips when Bash, Git, or the system Git completion script is unavailable. It does not execute =git submodule update= or change submodules.
+
 * Directory Suffixes
 
 Native path completion appends a trailing =/= to directories, including symbolic links to directories. This applies to relative names, =./= and =../= paths, nested paths, and absolute paths. Regular files and symbolic links to files do not receive a slash. Directory completions do not append a space, so you can immediately continue typing a child path.
