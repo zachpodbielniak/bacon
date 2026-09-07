@@ -31,7 +31,7 @@ static const gchar *const DOCUMENTED_BUILTINS[] = {
     "unset", "command", "true", ":", "false", "shift", "exec", "hash",
     "let", "help", "bg", "fg", "kill", "disown", "declare", "typeset",
     "readonly", "local", "return", "break", "continue", "bind",
-    "builtin", "getopts", "mapfile", "readarray"
+    "builtin", "getopts", "mapfile", "readarray", "which"
 };
 
 static void

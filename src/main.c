@@ -477,7 +477,11 @@ import_bashrc_aliases(BaconShell *shell)
             }
         }
 
-        bacon_shell_set_alias(shell, name, value);
+        /* Fedora's Bash-only which wrapper dumps aliases and uses declare -f.
+         * Keep Bacon's native lookup instead, without discarding custom aliases. */
+        if (!(g_str_equal(name, "which") &&
+              g_str_equal(value, "(alias; declare -f) | /usr/bin/which --tty-only --read-alias --read-functions --show-tilde --show-dot")))
+            bacon_shell_set_alias(shell, name, value);
         g_free(name);
         g_free(value);
     }

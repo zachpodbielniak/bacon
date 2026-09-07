@@ -16,6 +16,7 @@
 #include "../commands/bacon-history-command.h"
 #include "../commands/bacon-jobs-command.h"
 #include "../commands/bacon-type-command.h"
+#include "../commands/bacon-which-command.h"
 #include "../commands/bacon-set-command.h"
 #include "../commands/bacon-exit-command.h"
 #include "../commands/bacon-echo-command.h"
@@ -88,6 +89,10 @@ bacon_shell_register_default_builtins (BaconShell *shell)
 
     cmd = BACON_COMMAND (bacon_type_command_new ());
     bacon_shell_register_builtin (shell, "type", cmd);
+    g_object_unref (cmd);
+
+    cmd = BACON_COMMAND (bacon_which_command_new ());
+    bacon_shell_register_builtin (shell, "which", cmd);
     g_object_unref (cmd);
 
     cmd = BACON_COMMAND (bacon_set_command_new ());
