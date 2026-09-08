@@ -3,7 +3,7 @@
 ## Build
 
 - `make` for release, `make DEBUG=1` for debug
-- `make test` to run tests (834 tests across 37 suites)
+- `make test` to run tests (839 tests across 37 suites)
 - `make modules` to build plugins
 - `make clean` to clean
 - `make install-deps` to install system dependencies
@@ -90,7 +90,7 @@ The documented set is kept in sync with the code by `tests/test-docs-consistency
 - Short flags: `-e` (errexit), `-x` (xtrace), `-u` (nounset), `-v` (verbose), `-n` (noexec)
 - Long options via `-o NAME`: pipefail, errexit, nounset, noexec, verbose, xtrace, vi, emacs
 - `+` prefix unsets: `set +e`, `set +o vi`
-- vi/emacs mode sets `rl_variable_bind("editing-mode", ...)` and reads `rl_editing_mode` (0=vi, 1=emacs)
+- vi/emacs mode is mutually exclusive: `set -o vi` sets `BACON_FLAG_VI` (clears `BACON_FLAG_EMACS`), binds `rl_variable_bind("editing-mode", ...)` and `rl_set_keymap_from_edit_mode()`, and is re-applied after `rl_initialize()` so an RC-file `set -o vi` survives REPL startup. Listing prefers the flags, else `rl_editing_mode` (0=vi, 1=emacs). `bacon -o vi` / `bacon -o emacs` set the same flags at construction.
 
 ### `wait` specifics
 

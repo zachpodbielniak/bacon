@@ -403,6 +403,21 @@ void bacon_shell_set_flags (BaconShell *self,
                              BaconFlags  flags);
 
 /**
+ * bacon_shell_apply_readline_editing_mode:
+ * @self: a #BaconShell
+ *
+ * Applies the shell's vi/emacs preference to GNU readline.
+ *
+ * Called from the interactive REPL after `rl_initialize()` and inputrc
+ * so that `set -o vi` / `set -o emacs` in an RC file (which runs before
+ * readline starts) still takes effect.  Explicit %BACON_FLAG_VI or
+ * %BACON_FLAG_EMACS wins over `$VISUAL`/`$EDITOR` auto-detection; if
+ * neither flag is set, a vi-like `$VISUAL` or `$EDITOR` selects vi
+ * mode, otherwise the current readline/inputrc mode is left alone.
+ */
+void bacon_shell_apply_readline_editing_mode (BaconShell *self);
+
+/**
  * bacon_shell_get_last_exit_code:
  * @self: a #BaconShell
  *

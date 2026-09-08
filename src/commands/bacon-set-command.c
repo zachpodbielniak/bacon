@@ -59,13 +59,46 @@ print_option(const gchar *name, gboolean on)
 	g_print("%-15s %s\n", name, on ? "on" : "off");
 }
 
+/**
+ * bind_editing_mode:
+ * @vi: %TRUE for vi mode, %FALSE for emacs mode
+ *
+ * Switches GNU readline's editing mode and active keymap.  Called both
+ * at `set -o` time (so a live REPL switches immediately) and after
+ * `rl_initialize()` via bacon_shell_apply_readline_editing_mode().
+ */
+static void
+bind_editing_mode(gboolean vi)
+{
+	rl_initialize();
+	rl_variable_bind("editing-mode", vi ? "vi" : "emacs");
+	rl_set_keymap_from_edit_mode();
+}
+
 static void
 list_all_options(BaconFlags flags)
 {
+	gboolean vi;
+	gboolean emacs;
+
+	/*
+	 * Prefer the persisted shell flags so `set -o` in an RC file
+	 * lists correctly even before readline has started.  Fall back
+	 * to the live readline mode when the user has set neither.
+	 */
+	vi = (flags & BACON_FLAG_VI) != 0;
+	emacs = (flags & BACON_FLAG_EMACS) != 0;
+	if (vi) {
+		emacs = FALSE;
+	} else if (!emacs) {
+		emacs = (rl_editing_mode != 0);
+		vi = !emacs;
+	}
+
 	print_option("allexport",  (flags & BACON_FLAG_ALLEXPORT) != 0);
 	print_option("checkjobs",  (flags & BACON_FLAG_CHECKJOBS) != 0);
 	print_option("dotglob",    (flags & BACON_FLAG_DOTGLOB) != 0);
-	print_option("emacs",       rl_editing_mode == 1);
+	print_option("emacs",      emacs);
 	print_option("errexit",    (flags & BACON_FLAG_ERREXIT) != 0);
 	print_option("extglob",    (flags & BACON_FLAG_EXTGLOB) != 0);
 	print_option("failglob",   (flags & BACON_FLAG_FAILGLOB) != 0);
@@ -85,7 +118,7 @@ list_all_options(BaconFlags flags)
 	print_option("physical",   (flags & BACON_FLAG_PHYSICAL) != 0);
 	print_option("pipefail",   (flags & BACON_FLAG_PIPEFAIL) != 0);
 	print_option("verbose",    (flags & BACON_FLAG_VERBOSE) != 0);
-	print_option("vi",          rl_editing_mode == 0);
+	print_option("vi",         vi);
 	print_option("xtrace",     (flags & BACON_FLAG_XTRACE) != 0);
 }
 
@@ -244,17 +277,32 @@ bacon_set_command_run(BaconCommand  *cmd,
 
 			opt = argv[i];
 
-			/* Handle vi/emacs specially */
+			/*
+			 * vi and emacs are mutually exclusive.  Persist the
+			 * choice on BaconFlags so bacon_shell_run() can
+			 * re-apply it after rl_initialize() wipes the
+			 * live readline mode (RC files source first).
+			 */
 			if (g_strcmp0(opt, "vi") == 0) {
-				if (enable)
-					rl_variable_bind("editing-mode", "vi");
-				else
-					rl_variable_bind("editing-mode", "emacs");
+				if (enable) {
+					flags |= BACON_FLAG_VI;
+					flags &= ~BACON_FLAG_EMACS;
+					bind_editing_mode(TRUE);
+				} else {
+					flags &= ~BACON_FLAG_VI;
+					flags |= BACON_FLAG_EMACS;
+					bind_editing_mode(FALSE);
+				}
 			} else if (g_strcmp0(opt, "emacs") == 0) {
-				if (enable)
-					rl_variable_bind("editing-mode", "emacs");
-				else
-					rl_variable_bind("editing-mode", "vi");
+				if (enable) {
+					flags |= BACON_FLAG_EMACS;
+					flags &= ~BACON_FLAG_VI;
+					bind_editing_mode(FALSE);
+				} else {
+					flags &= ~BACON_FLAG_EMACS;
+					flags |= BACON_FLAG_VI;
+					bind_editing_mode(TRUE);
+				}
 			} else {
 				BaconFlags bit;
 

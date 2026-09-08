@@ -1026,10 +1026,17 @@ main(int argc, char **argv)
     if (opt_nounset)
         flags |= BACON_FLAG_NOUNSET;
 
-    /* Handle -o option */
+    /* Handle -o option (pipefail, vi, emacs; others are set-builtin only) */
     if (opt_set_option != NULL) {
-        if (g_strcmp0(opt_set_option, "pipefail") == 0)
+        if (g_strcmp0(opt_set_option, "pipefail") == 0) {
             flags |= BACON_FLAG_PIPEFAIL;
+        } else if (g_strcmp0(opt_set_option, "vi") == 0) {
+            flags |= BACON_FLAG_VI;
+            flags &= ~BACON_FLAG_EMACS;
+        } else if (g_strcmp0(opt_set_option, "emacs") == 0) {
+            flags |= BACON_FLAG_EMACS;
+            flags &= ~BACON_FLAG_VI;
+        }
         g_free(opt_set_option);
     }
 

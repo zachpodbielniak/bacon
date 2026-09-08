@@ -15,6 +15,9 @@
 #include "../src/bacon-types.h"
 #include "../src/commands/bacon-command.h"
 #include "../src/commands/bacon-set-command.h"
+#include "../src/core/bacon-shell.h"
+#include "../src/core/bacon-builtins.h"
+#include "../src/core/bacon-environment.h"
 
 /* ---- Helpers ---- */
 
@@ -313,6 +316,117 @@ test_set_plus_o_emacs(void)
 	g_object_unref(set);
 }
 
+static BaconShell *
+make_shell_with_set(void)
+{
+	BaconShell *shell;
+
+	shell = bacon_shell_new(BACON_FLAG_NONE);
+	bacon_shell_register_default_builtins(shell);
+	return shell;
+}
+
+static void
+test_set_o_vi_persists_on_shell(void)
+{
+	BaconShell *shell;
+	BaconFlags flags;
+
+	shell = make_shell_with_set();
+
+	g_assert_cmpint(bacon_shell_execute_line(shell, "set -o vi"), ==, 0);
+	flags = bacon_shell_get_flags(shell);
+	g_assert_true((flags & BACON_FLAG_VI) != 0);
+	g_assert_true((flags & BACON_FLAG_EMACS) == 0);
+	g_assert_cmpint(rl_editing_mode, ==, 0);
+
+	g_object_unref(shell);
+}
+
+static void
+test_set_o_emacs_clears_vi_flag(void)
+{
+	BaconShell *shell;
+	BaconFlags flags;
+
+	shell = make_shell_with_set();
+
+	bacon_shell_execute_line(shell, "set -o vi");
+	g_assert_cmpint(bacon_shell_execute_line(shell, "set -o emacs"), ==, 0);
+
+	flags = bacon_shell_get_flags(shell);
+	g_assert_true((flags & BACON_FLAG_EMACS) != 0);
+	g_assert_true((flags & BACON_FLAG_VI) == 0);
+	g_assert_cmpint(rl_editing_mode, ==, 1);
+
+	g_object_unref(shell);
+}
+
+static void
+test_apply_survives_rl_initialize(void)
+{
+	BaconShell *shell;
+
+	shell = make_shell_with_set();
+	g_setenv("INPUTRC", "/dev/null", TRUE);
+
+	bacon_shell_execute_line(shell, "set -o vi");
+	g_assert_cmpint(rl_editing_mode, ==, 0);
+
+	/* REPL startup re-runs rl_initialize(), which resets to emacs. */
+	rl_initialize();
+	bacon_shell_apply_readline_editing_mode(shell);
+	g_assert_cmpint(rl_editing_mode, ==, 0);
+
+	bacon_shell_execute_line(shell, "set -o emacs");
+	rl_initialize();
+	bacon_shell_apply_readline_editing_mode(shell);
+	g_assert_cmpint(rl_editing_mode, ==, 1);
+
+	g_object_unref(shell);
+}
+
+static void
+test_explicit_emacs_beats_editor(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell_with_set();
+	env = bacon_shell_get_environment(shell);
+	g_setenv("INPUTRC", "/dev/null", TRUE);
+
+	bacon_environment_set(env, "VISUAL", "vim");
+	bacon_environment_set(env, "EDITOR", "nvim");
+	bacon_shell_execute_line(shell, "set -o emacs");
+
+	rl_initialize();
+	bacon_shell_apply_readline_editing_mode(shell);
+	g_assert_cmpint(rl_editing_mode, ==, 1);
+
+	g_object_unref(shell);
+}
+
+static void
+test_editor_fallback_vi(void)
+{
+	BaconShell *shell;
+	BaconEnvironment *env;
+
+	shell = make_shell_with_set();
+	env = bacon_shell_get_environment(shell);
+	g_setenv("INPUTRC", "/dev/null", TRUE);
+
+	bacon_environment_set(env, "EDITOR", "nvim");
+	bacon_environment_unset(env, "VISUAL");
+
+	rl_initialize();
+	bacon_shell_apply_readline_editing_mode(shell);
+	g_assert_cmpint(rl_editing_mode, ==, 0);
+
+	g_object_unref(shell);
+}
+
 /* ==== No args (list options) ==== */
 
 static void
@@ -392,6 +506,16 @@ main(int argc, char **argv)
 	g_test_add_func("/set/mode/emacs",       test_set_o_emacs);
 	g_test_add_func("/set/mode/plus-o-vi",   test_set_plus_o_vi);
 	g_test_add_func("/set/mode/plus-o-emacs", test_set_plus_o_emacs);
+	g_test_add_func("/set/mode/vi-persists-on-shell",
+	                test_set_o_vi_persists_on_shell);
+	g_test_add_func("/set/mode/emacs-clears-vi",
+	                test_set_o_emacs_clears_vi_flag);
+	g_test_add_func("/set/mode/survives-rl-initialize",
+	                test_apply_survives_rl_initialize);
+	g_test_add_func("/set/mode/explicit-emacs-beats-editor",
+	                test_explicit_emacs_beats_editor);
+	g_test_add_func("/set/mode/editor-fallback-vi",
+	                test_editor_fallback_vi);
 
 	/* Listing */
 	g_test_add_func("/set/no-args",          test_set_no_args);

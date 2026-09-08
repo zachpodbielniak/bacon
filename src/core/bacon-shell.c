@@ -7139,19 +7139,12 @@ bacon_shell_run(BaconShell *self)
         }
     }
 
-    /* Auto-detect vi mode from $EDITOR or $VISUAL like bash */
-    {
-        const gchar *editor;
-
-        editor = bacon_environment_get(priv->env, "VISUAL");
-        if (editor == NULL)
-            editor = bacon_environment_get(priv->env, "EDITOR");
-        if (editor != NULL &&
-            (strstr(editor, "vi") != NULL || strstr(editor, "nvim") != NULL))
-        {
-            rl_variable_bind("editing-mode", "vi");
-        }
-    }
+    /*
+     * Re-apply set -o vi/emacs from RC / CLI after rl_initialize(),
+     * which resets editing-mode to emacs.  Falls back to $VISUAL /
+     * $EDITOR only when the user has not set either option.
+     */
+    bacon_shell_apply_readline_editing_mode(self);
 
     bacon_tab_complete_init(self);
     install_sigint_handler();
@@ -8250,6 +8243,56 @@ bacon_shell_set_flags(BaconShell *self,
     if (priv->flags != flags) {
         priv->flags = flags;
         g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_FLAGS]);
+    }
+}
+
+/**
+ * bacon_shell_apply_readline_editing_mode:
+ * @self: a #BaconShell
+ *
+ * Applies the shell's vi/emacs preference to GNU readline.  See the
+ * header for the precedence (explicit set -o, then $VISUAL/$EDITOR).
+ */
+void
+bacon_shell_apply_readline_editing_mode(BaconShell *self)
+{
+    BaconShellPrivate *priv;
+    const gchar *editor;
+    gboolean bind_vi;
+    gboolean bind_emacs;
+
+    g_return_if_fail(BACON_IS_SHELL(self));
+
+    priv = bacon_shell_get_instance_private(self);
+    bind_vi = FALSE;
+    bind_emacs = FALSE;
+
+    /*
+     * readline may not have been initialised yet (RC files run before
+     * the REPL).  rl_initialize() is idempotent and does not touch
+     * the terminal.
+     */
+    rl_initialize();
+
+    if (priv->flags & BACON_FLAG_VI) {
+        bind_vi = TRUE;
+    } else if (priv->flags & BACON_FLAG_EMACS) {
+        bind_emacs = TRUE;
+    } else {
+        editor = bacon_environment_get(priv->env, "VISUAL");
+        if (editor == NULL)
+            editor = bacon_environment_get(priv->env, "EDITOR");
+        if (editor != NULL &&
+            (strstr(editor, "vi") != NULL || strstr(editor, "nvim") != NULL))
+            bind_vi = TRUE;
+    }
+
+    if (bind_vi) {
+        rl_variable_bind("editing-mode", "vi");
+        rl_set_keymap_from_edit_mode();
+    } else if (bind_emacs) {
+        rl_variable_bind("editing-mode", "emacs");
+        rl_set_keymap_from_edit_mode();
     }
 }
 

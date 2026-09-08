@@ -412,9 +412,11 @@ Standard readline troubleshooting applies (bacon uses it directly for
 line editing): a corrupted terminal state after a crash can usually be
 fixed with =reset= or =stty sane= from a different terminal or after the
 process exits. =set -o vi=/=set -o emacs= toggle readline's editing mode
-at runtime (=rl_variable_bind("editing-mode", ...)=, read back via
-=rl_editing_mode=, per CLAUDE.md) — if key bindings feel wrong, confirm
-which mode is active rather than assuming a bug.
+at runtime and persist it on =BACON_FLAG_VI=/=BACON_FLAG_EMACS= so a
+=~/.baconrc= =set -o vi= still wins after =rl_initialize()=. Put
+=set -o vi= in =~/.baconrc= (bacon does not source =~/.bashrc= for
+options). If key bindings feel wrong, run =set -o= and check which of
+=vi=/=emacs= is =on= rather than assuming a bug.
 
 * Recovering a broken login shell
 

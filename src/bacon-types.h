@@ -120,8 +120,13 @@ typedef struct _BaconStructuredData  BaconStructuredData;
  * @BACON_FLAG_EXTGLOB: Extended glob patterns.
  * @BACON_FLAG_LASTPIPE: Last pipe stage runs in current shell.
  * @BACON_FLAG_CHECKJOBS: Warn about running jobs on exit.
+ * @BACON_FLAG_VI: Readline vi editing mode (`set -o vi`).
+ * @BACON_FLAG_EMACS: Readline emacs editing mode (`set -o emacs`).
  *
- * Flags controlling shell behavior.
+ * Flags controlling shell behavior.  %BACON_FLAG_VI and
+ * %BACON_FLAG_EMACS are mutually exclusive; enabling one clears the
+ * other.  They persist the user's `set -o` choice across readline
+ * initialisation (RC files run before `rl_initialize()`).
  */
 typedef enum
 {
@@ -152,7 +157,9 @@ typedef enum
     BACON_FLAG_GLOBSTAR    = 1 << 23,  /* ** recursive glob */
     BACON_FLAG_EXTGLOB     = 1 << 24,  /* extended glob patterns */
     BACON_FLAG_LASTPIPE    = 1 << 25,  /* last pipe stage in current shell */
-    BACON_FLAG_CHECKJOBS   = 1 << 26   /* warn about running jobs on exit */
+    BACON_FLAG_CHECKJOBS   = 1 << 26,  /* warn about running jobs on exit */
+    BACON_FLAG_VI          = 1 << 27,  /* set -o vi: readline vi editing mode */
+    BACON_FLAG_EMACS       = 1 << 28   /* set -o emacs: readline emacs editing mode */
 } BaconFlags;
 
 /* ---- BaconExitCode ---- */

@@ -1366,13 +1366,21 @@ noglob notify nounset nullglob physical pipefail verbose xtrace=.
 =-o BOGUS= errors, exit 2. =-o=/=+o= with no following name falls
 back to listing all options (exit 0).
 
-*vi/emacs* are special-cased inside the =-o=/=+o= branch (not the
-flags bitmask): =-o vi= binds vi mode, =+o vi= binds *emacs* mode
-(i.e. =+o vi= means "turn off vi", which in a two-mode toggle means
-"turn on emacs"); =-o emacs=/=+o emacs= are the mirror image. Both
-directly call =rl_variable_bind("editing-mode", ...)=, and the
-no-argument listing reads the live mode back via =rl_editing_mode=
-(1=emacs, 0=vi) — this part of CLAUDE.md's description is accurate.
+*vi/emacs* are mutually exclusive and persist on =BACON_FLAG_VI= /
+=BACON_FLAG_EMACS= as well as the live readline keymap. =-o vi= sets
+vi (and clears emacs); =+o vi= turns vi off, which in a two-mode
+toggle means emacs. =-o emacs=/=+o emacs= are the mirror image.
+Both call =rl_variable_bind("editing-mode", ...)= plus
+=rl_set_keymap_from_edit_mode()=. RC files are sourced *before*
+=rl_initialize()=, which resets editing-mode to emacs, so the REPL
+re-applies the persisted flags via
+=bacon_shell_apply_readline_editing_mode()= after inputrc. An
+explicit =set -o= wins over =$VISUAL=/=$EDITOR= auto-detection. The
+no-argument listing prefers the flags, falling back to
+=rl_editing_mode= (1=emacs, 0=vi) when neither flag is set.
+
+CLI =bacon -o vi= / =bacon -o emacs= set the same flags at
+construction (alongside the existing =-o pipefail=).
 
 *=set -- args= sets the positional parameters.* It replaces =$1 $2 ...=
 with the given words, clearing any previous set first, and updates =$#=:
