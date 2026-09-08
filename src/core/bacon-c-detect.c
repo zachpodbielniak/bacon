@@ -384,8 +384,22 @@ bacon_c_detect_looks_like_c(const gchar *text)
                           g_strcmp0(word, "function") == 0 ||
                           g_strcmp0(word, "test") == 0);
             g_free(word);
-            if (!is_keyword)
+			if (!is_keyword) {
+				const gchar *tail = id_end + 1;
+
+				/* An empty parameter list followed by a shell body is
+				 * a function definition, not a C function call. */
+				while (g_ascii_isspace(*tail))
+					tail++;
+				if (*tail == ')') {
+					tail++;
+					while (g_ascii_isspace(*tail))
+						tail++;
+					if (*tail == '{')
+						return FALSE;
+				}
                 return TRUE;
+			}
         }
 
         /*
@@ -481,10 +495,10 @@ bacon_c_detect_looks_like_c(const gchar *text)
                 while (*q == ' ' || *q == '\t')
                     q++;
 
-                /* ident++ or ident-- */
-                if ((*q == '+' && q[1] == '+') ||
-                    (*q == '-' && q[1] == '-'))
-                    return TRUE;
+				/* Whitespace followed by ++/-- is a shell argument.
+				 * In particular, -- ends option processing; it must
+				 * never send an external command to GCC. Use compact
+				 * counter++/counter-- in the hybrid C REPL. */
 
                 /* ident = expr  (space before =, not ==) */
                 if (*q == '=' && q[1] != '=')

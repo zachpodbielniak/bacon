@@ -233,6 +233,9 @@ $(OBJDIR)/tests/test-bashrc-aliases.o: src/main.c src/bacon-version.h deps/crisp
 $(OUTDIR)/test-%: $(OBJDIR)/tests/test-%.o $(OUTDIR)/$(LIB_SHARED_FULL)
 	$(CC) -o $@ $< $(TEST_LDFLAGS)
 
+.PHONY: tests
+tests: test
+
 test: lib lsp $(TEST_BINS)
 	@echo "Running tests..."
 	@failed_suites=0; total_suites=0; passed_suites=0; \

@@ -2,6 +2,10 @@
 
 * Bash Programmable Completion
 
+Completion follows the simple command at the cursor. For example, =git pull; git comm<Tab>= inserts =git commit = after the semicolon. The same provider context applies after =&&=, =||=, =|=, =|&=, =&= and newlines, and within unfinished =$(...)= substitutions. Quoted and escaped separators do not split the command. Leading environment assignments are excluded from the provider's command words. Readline replacement offsets still refer to the original buffer.
+
+The Bash bridge receives a command-local =COMP_LINE=, =COMP_POINT=, =COMP_WORDS= and =COMP_CWORD=. Provider command names are shell-quoted before being embedded in the bridge script. Completion does not execute earlier commands in the input buffer.
+
 For shell arguments other than =cd=, Bacon runs =bash -c=, sources =/usr/share/bash-completion/bash_completion=, loads the command's registered completion function, and invokes it with the current command line and cursor context. Candidates come from Bash's =COMPREPLY= array, not a hardcoded list of Git options. For example, =git submodule update --init --recu<Tab>= completes to =git submodule update --init --recursive =, including the space supplied by Git's completion script.
 
 On Fedora, this requires =bash=, =bash-completion=, and =git= with its completion script installed. Bash must be discoverable through the process =PATH=. The bridge loads the system completion framework rather than starting an interactive Bash session or sourcing =~/.bashrc=. If Bash or its completion provider is unavailable, or the provider returns no matching candidates, Bacon falls back to native filename completion. =cd= uses native directory and CDPATH completion instead.
@@ -21,3 +25,5 @@ The =test-completion-slash= suite checks exact native candidates and the resulti
 Shell argument completion uses command-specific Bash completion when available and otherwise falls back to filenames. A filename prefix that resembles a C type does not switch a shell argument into C completion: =rm GA<Tab>= completes matching files such as =GATES.md=, and =cd GA<Tab>= completes matching directories. This also applies to redirection targets and arguments after pipeline or command separators.
 
 C type prefixes at command position, such as =GA<Tab>=, still offer C types. Inside an already detected C expression, such as =int x = GA<Tab>=, completion continues to use C symbols.
+
+Standalone =--= and long options such as =--show-ends= remain shell arguments. A command such as =cat -- /dev/null= no longer selects C completion or invokes GCC in script/interactive dispatch. See [[file:parser-audit.org][Parser audit]] for the remaining ambiguity and completion limitations.

@@ -110,13 +110,13 @@ test_tokenizer_2_redir_ampersand_1(void)
 	shell = make_shell();
 	tokens = tokenize(shell, "echo hello 2>&1");
 
-	/* WORD("echo"), WORD("hello"), REDIRECT_ERR("2>"), WORD("&1"), EOF */
+	/* WORD("echo"), WORD("hello"), REDIRECT_ERR("2>&"), WORD("&1"), EOF */
 	g_assert_cmpuint(tokens->len, ==, 5);
 
 	tok = g_ptr_array_index(tokens, 2);
 	g_assert_cmpint(bacon_token_get_token_type(tok), ==,
 	                 BACON_TOKEN_REDIRECT_ERR);
-	g_assert_cmpstr(bacon_token_get_text(tok), ==, "2>");
+	g_assert_cmpstr(bacon_token_get_text(tok), ==, "2>&");
 
 	tok = g_ptr_array_index(tokens, 3);
 	g_assert_cmpint(bacon_token_get_token_type(tok), ==,
@@ -172,7 +172,7 @@ test_tokenizer_2_redir_ampersand_0(void)
 	tok = g_ptr_array_index(tokens, 1);
 	g_assert_cmpint(bacon_token_get_token_type(tok), ==,
 	                 BACON_TOKEN_REDIRECT_ERR);
-	g_assert_cmpstr(bacon_token_get_text(tok), ==, "2>");
+	g_assert_cmpstr(bacon_token_get_text(tok), ==, "2>&");
 
 	tok = g_ptr_array_index(tokens, 2);
 	g_assert_cmpint(bacon_token_get_token_type(tok), ==,
@@ -220,7 +220,7 @@ test_tokenizer_combined_redir(void)
 	tokens = tokenize(shell, "cmd >/tmp/out 2>&1");
 
 	/* WORD("cmd"), REDIRECT_OUT(">"), WORD("/tmp/out"),
-	 * REDIRECT_ERR("2>"), WORD("&1"), EOF */
+	 * REDIRECT_ERR("2>&"), WORD("&1"), EOF */
 	g_assert_cmpuint(tokens->len, ==, 6);
 
 	tok = g_ptr_array_index(tokens, 1);

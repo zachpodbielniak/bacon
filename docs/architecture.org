@@ -265,9 +265,9 @@ as implemented in =src/core/bacon-shell.c= and =src/main.c=.
     │        → if/for/while/until/case/function: buffered & dispatched here,
     │          BEFORE variable expansion (needs_compound_continuation(),
     │          bacon-shell.c:4578, matches keywords/braces/parens across lines)
-    ├─ 7. variable expansion                     bacon_parser_expand_variables() bacon-shell.c:5120
-    ├─ 8. tilde expansion                        bacon_parser_expand_tilde()     bacon-shell.c:5128
-    ├─ 9. brace expansion                        bacon_parser_expand_braces()    bacon-shell.c:5137
+    ├─ 7. brace expansion                       bacon_parser_expand_braces()
+    ├─ 8. tilde expansion                       bacon_parser_expand_tilde()
+    ├─ 9. protected variable/substitution expansion bacon_parser_expand_shell_words()
     ├─10. `FOO=bar` assignment check              try_variable_assignment()      bacon-shell.c:5142
     ├─11. C-promotion operator `<-`               try_c_promotion()              bacon-shell.c:5148
     ├─12. C/crispy detection & compile            is_c_declaration()/is_c_expression()

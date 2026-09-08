@@ -17,11 +17,13 @@
 #include "bacon-io-context.h"
 #include "bacon-glob.h"
 #include "bacon-tab-complete.h"
+#include "bacon-c-detect.h"
 #include "../interfaces/bacon-executable.h"
 #include "../commands/bacon-command.h"
 #include "../executables/bacon-external-command.h"
 #include "../module/bacon-module-manager.h"
 #include "../boxed/bacon-pipeline-result.h"
+#include "../boxed/bacon-token.h"
 #include "../commands/bacon-break-command.h"
 #include "../commands/bacon-continue-command.h"
 #include "../commands/bacon-return-command.h"
@@ -60,6 +62,7 @@ typedef struct _BaconShellPrivate BaconShellPrivate;
 
 struct _BaconShellPrivate
 {
+	gboolean expanded_command; /* One recursive prefix command, already expanded. */
     BaconEnvironment   *env;
     BaconHistory       *history;
     BaconJobManager    *job_manager;
@@ -1546,7 +1549,8 @@ try_variable_assignment(BaconShellPrivate *priv, const gchar *text,
                 after++;
             is_prefix = FALSE;
         } else {
-            is_prefix = (*after != '\0');
+			const gchar *command = assignment_remainder(text);
+			is_prefix = command != NULL && *command != '\0';
         }
 
         /* Remember the old value so a prefix assignment can be undone.
@@ -2824,183 +2828,7 @@ bacon_shell_generate_c_source(const gchar *script)
 static gboolean
 looks_like_c(const gchar *text)
 {
-    const gchar *p;
-    const gchar *id_end;
-    gchar *word;
-    gboolean is_keyword;
-
-    p = text;
-    while (*p == ' ' || *p == '\t')
-        p++;
-
-    /* Block start or end */
-    if (*p == '{' || *p == '}')
-        return TRUE;
-
-    /* return statement */
-    if (strncmp(p, "return ", 7) == 0 || strncmp(p, "return;", 7) == 0)
-        return TRUE;
-
-    /* C else keyword (else, else {, else if) */
-    if (strncmp(p, "else", 4) == 0 &&
-        (p[4] == '\0' || p[4] == ' ' || p[4] == '\t' || p[4] == '{'))
-        return TRUE;
-
-    /* C do keyword (do { ... } while) */
-    if (strncmp(p, "do", 2) == 0 &&
-        (p[2] == '\0' || p[2] == ' ' || p[2] == '\t' || p[2] == '{'))
-        return TRUE;
-
-    /* Type keyword → declaration */
-    if (is_c_type_start(text))
-        return TRUE;
-
-    /* identifier-based checks */
-    if (g_ascii_isalpha(*p) || *p == '_') {
-        id_end = p;
-        while (g_ascii_isalnum(*id_end) || *id_end == '_')
-            id_end++;
-
-        /* identifier( → C function call (exclude shell keywords) */
-        if (*id_end == '(') {
-            word = g_strndup(p, (gsize)(id_end - p));
-            is_keyword = (g_strcmp0(word, "if") == 0 ||
-                          g_strcmp0(word, "then") == 0 ||
-                          g_strcmp0(word, "else") == 0 ||
-                          g_strcmp0(word, "elif") == 0 ||
-                          g_strcmp0(word, "fi") == 0 ||
-                          g_strcmp0(word, "while") == 0 ||
-                          g_strcmp0(word, "do") == 0 ||
-                          g_strcmp0(word, "done") == 0 ||
-                          g_strcmp0(word, "for") == 0 ||
-                          g_strcmp0(word, "case") == 0 ||
-                          g_strcmp0(word, "esac") == 0 ||
-                          g_strcmp0(word, "until") == 0 ||
-                          g_strcmp0(word, "function") == 0 ||
-                          g_strcmp0(word, "test") == 0);
-            g_free(word);
-            if (!is_keyword)
-                return TRUE;
-        }
-
-        /*
-         * C control flow: for/while/if/switch followed by space then (
-         * Shell uses different syntax (for x in, while cmd; do, if cmd; then)
-         * so keyword + ( is reliably C.
-         */
-        {
-            const gchar *after = id_end;
-
-            while (*after == ' ' || *after == '\t')
-                after++;
-            if (*after == '(') {
-                word = g_strndup(p, (gsize)(id_end - p));
-                if (g_strcmp0(word, "for") == 0 ||
-                    g_strcmp0(word, "while") == 0 ||
-                    g_strcmp0(word, "if") == 0 ||
-                    g_strcmp0(word, "switch") == 0 ||
-                    g_strcmp0(word, "else") == 0)
-                {
-                    g_free(word);
-                    return TRUE;
-                }
-                g_free(word);
-            }
-        }
-
-        /*
-         * User-defined type declaration: UpperCase [*]ident
-         * Catches: Point p = ..., MyStruct *ptr, GValue val;
-         * Requires first identifier to start uppercase to avoid
-         * false positives with shell commands (echo, ls, etc.).
-         */
-        if (g_ascii_isupper(*p)) {
-            const gchar *q = id_end;
-            gboolean has_ptr = FALSE;
-
-            while (*q == ' ' || *q == '\t')
-                q++;
-
-            /* Pointer stars */
-            if (*q == '*') {
-                has_ptr = TRUE;
-                while (*q == '*' || *q == ' ' || *q == '\t')
-                    q++;
-            }
-
-            /* Must be followed by another identifier */
-            if (g_ascii_isalpha(*q) || *q == '_') {
-                if (has_ptr)
-                    return TRUE;  /* Type *var — pointer declaration */
-
-                /* Type var — check for = [ ; , to confirm */
-                {
-                    const gchar *r = q;
-
-                    while (g_ascii_isalnum(*r) || *r == '_')
-                        r++;
-                    while (*r == ' ' || *r == '\t')
-                        r++;
-                    if (*r == '=' || *r == '[' || *r == ';' ||
-                        *r == ',' || *r == '{')
-                        return TRUE;
-                }
-            }
-        }
-
-        /*
-         * C assignment: ident = expr (space before =, unlike shell FOO=bar)
-         * Also catches: ident += -= *= /= etc., ident++ ident--
-         * And: ident[expr] = ..., ident.field = ..., ident->field = ...
-         */
-        {
-            const gchar *q = id_end;
-
-            /* Skip array subscript or member access */
-            while (*q == '[' || *q == '.' ||
-                   (*q == '-' && q[1] == '>')) {
-                if (*q == '[') {
-                    while (*q != '\0' && *q != ']') q++;
-                    if (*q == ']') q++;
-                } else if (*q == '-' && q[1] == '>') {
-                    q += 2;
-                    while (g_ascii_isalnum(*q) || *q == '_') q++;
-                } else {
-                    q++;
-                    while (g_ascii_isalnum(*q) || *q == '_') q++;
-                }
-            }
-
-            /* Need space before operator to distinguish from shell FOO=bar */
-            if (*q == ' ' || *q == '\t') {
-                while (*q == ' ' || *q == '\t')
-                    q++;
-
-                /* ident++ or ident-- (but NOT ident --flag) */
-                if ((*q == '+' && q[1] == '+') ||
-                    (*q == '-' && q[1] == '-'))
-                {
-                    const gchar *after = q + 2;
-                    if (*after == '\0' || *after == ';' ||
-                        *after == ' ' || *after == '\t' ||
-                        *after == ')' || *after == ',')
-                        return TRUE;
-                }
-
-                /* ident = expr  (space before =, not ==) */
-                if (*q == '=' && q[1] != '=')
-                    return TRUE;
-
-                /* ident += -= *= /= %= etc. */
-                if ((*q == '+' || *q == '-' || *q == '*' ||
-                     *q == '/' || *q == '%' || *q == '&' ||
-                     *q == '|' || *q == '^') && q[1] == '=')
-                    return TRUE;
-            }
-        }
-    }
-
-    return FALSE;
+	return bacon_c_detect_looks_like_c(text);
 }
 
 /* ---- Control flow helpers ---- */
@@ -5893,6 +5721,48 @@ rewrite_with_heredocs_content(const gchar *text,
 	return g_string_free(result, FALSE);
 }
 
+/**
+ * strip_command_comments:
+ * @text: unexpanded shell input
+ *
+ * Remove comments before expansion and statement splitting, so text in
+ * a comment cannot execute a substitution or introduce another command.
+ * Quoted and escaped hashes, and hashes within words, remain literal.
+ *
+ * Returns: (transfer full): input with comments removed
+ */
+static gchar *
+strip_command_comments(const gchar *text)
+{
+	GString *out = g_string_new(NULL);
+	const gchar *p;
+	gchar quote = 0;
+	gboolean boundary = TRUE;
+
+	for (p = text; *p != '\0'; p++) {
+		if (*p == '\\' && quote != '\'' && p[1] != '\0') {
+			g_string_append_c(out, *p++);
+			g_string_append_c(out, *p);
+			boundary = FALSE;
+			continue;
+		}
+		if (quote != 0) {
+			if (*p == quote)
+				quote = 0;
+		} else if (*p == '\'' || *p == '"') {
+			quote = *p;
+		} else if (*p == '#' && boundary) {
+			while (*p != '\0' && *p != '\n')
+				p++;
+			if (*p == '\0')
+				break;
+		}
+		g_string_append_c(out, *p);
+		boundary = quote == 0 && (g_ascii_isspace(*p) || strchr(";|&()<>", *p) != NULL);
+	}
+	return g_string_free(out, FALSE);
+}
+
 gint
 bacon_shell_execute_line(BaconShell   *self,
                          const gchar *text)
@@ -5900,7 +5770,6 @@ bacon_shell_execute_line(BaconShell   *self,
     BaconShellPrivate *priv;
     gchar *expanded;
     gchar *var_expanded;
-    gchar *pre_expansion;
     GPtrArray *pipelines;
     guint i;
     gint last_exit;
@@ -5910,6 +5779,15 @@ bacon_shell_execute_line(BaconShell   *self,
     g_return_val_if_fail(text != NULL, -1);
 
     priv = bacon_shell_get_instance_private(self);
+
+	/* Prefix assignments affect the child's environment, but argument
+	 * expansion has already happened in the caller's environment. Do
+	 * not re-expand or reclassify the resulting command text. */
+	if (priv->expanded_command) {
+		priv->expanded_command = FALSE;
+		var_expanded = g_strdup(text);
+		goto parse_expanded;
+	}
 
     /* Emit line-received */
     g_signal_emit(self, signals[SIGNAL_LINE_RECEIVED], 0, text);
@@ -5965,8 +5843,9 @@ bacon_shell_execute_line(BaconShell   *self,
     /* History expansion (before alias) */
     {
         gchar *hist_expanded;
+		g_autofree gchar *uncommented = strip_command_comments(text);
 
-        hist_expanded = bacon_parser_expand_history(priv->parser, text,
+		hist_expanded = bacon_parser_expand_history(priv->parser, uncommented,
                                                      priv->history);
         expanded = expand_alias(priv, hist_expanded);
         g_free(hist_expanded);
@@ -6127,20 +6006,62 @@ bacon_shell_execute_line(BaconShell   *self,
         if (stmts != NULL) {
             guint ci;
 
+			/* Validate missing list operands before executing any part.
+			 * A trailing semicolon is legal; a trailing && or || is not. */
+			for (ci = 0; ci < stmts->len; ci++) {
+				Statement *statement = &g_array_index(stmts, Statement, ci);
+				const gchar *body = statement->text;
+				g_autoptr(GPtrArray) syntax_tokens = NULL;
+				gboolean incomplete = FALSE;
+				while (g_ascii_isspace(*body))
+					body++;
+				/* Validate simple-command tails without expanding them.
+				 * Compound bodies are validated by their own parser. */
+				if (*body != '\0' && compound_span_end(body) == NULL) {
+					syntax_tokens = bacon_parser_tokenize(priv->parser, body);
+					if (syntax_tokens == NULL) {
+						incomplete = TRUE;
+					} else if (syntax_tokens->len >= 2) {
+						BaconToken *tail = g_ptr_array_index(syntax_tokens, syntax_tokens->len - 2);
+						incomplete = tail->type == BACON_TOKEN_PIPE ||
+									 tail->type == BACON_TOKEN_PIPE_STDERR ||
+									 tail->type == BACON_TOKEN_REDIRECT_IN ||
+									 tail->type == BACON_TOKEN_REDIRECT_OUT ||
+									 tail->type == BACON_TOKEN_REDIRECT_ERR ||
+									 tail->type == BACON_TOKEN_REDIRECT_APPEND;
+					}
+				}
+				if (incomplete || (*body == '\0' &&
+					(ci + 1 < stmts->len || statement->prev_op != STMT_OP_SEQ))) {
+					guint j;
+					for (j = 0; j < stmts->len; j++)
+						g_free(g_array_index(stmts, Statement, j).text);
+					g_array_unref(stmts);
+					g_free(expanded);
+					g_printerr("bacon: expected a command after list operator\n");
+					priv->last_exit_code = 2;
+					return 2;
+				}
+			}
+
             for (ci = 0; ci < stmts->len; ci++) {
                 const gchar *frag;
+				gsize keyword_len;
 
                 frag = g_array_index(stmts, Statement, ci).text;
                 while (*frag == ' ' || *frag == '\t' || *frag == '\n')
                     frag++;
 
-                if (g_str_has_prefix(frag, "do") ||
-                    g_str_has_prefix(frag, "done") ||
-                    g_str_has_prefix(frag, "then") ||
-                    g_str_has_prefix(frag, "fi") ||
-                    g_str_has_prefix(frag, "elif") ||
-                    g_str_has_prefix(frag, "else") ||
-                    g_str_has_prefix(frag, "esac")) {
+				/* Only whole reserved words can continue a compound.
+				 * Commands such as file/docker and assignments named
+				 * filename must not disable per-statement expansion. */
+				keyword_len = strcspn(frag, " \t\n;()");
+				if ((keyword_len == 2 &&
+					 (strncmp(frag, "do", 2) == 0 || strncmp(frag, "fi", 2) == 0)) ||
+					(keyword_len == 4 &&
+					 (strncmp(frag, "done", 4) == 0 || strncmp(frag, "then", 4) == 0 ||
+					  strncmp(frag, "elif", 4) == 0 || strncmp(frag, "else", 4) == 0 ||
+					  strncmp(frag, "esac", 4) == 0))) {
                     for (ci = 0; ci < stmts->len; ci++)
                         g_free(g_array_index(stmts, Statement, ci).text);
                     g_array_unref(stmts);
@@ -6206,13 +6127,17 @@ bacon_shell_execute_line(BaconShell   *self,
         }
     }
 
-    /* Variable expansion.  Keep the pre-expansion text: an assignment
-     * at the head of the line needs to hand the *unexpanded* remainder
-     * back to execute_line, or `FOO=bar; echo $FOO` would print the
-     * value $FOO had before the assignment ran. */
-    pre_expansion = g_strdup(expanded);
+	/* Expand syntax in Bash order. Values introduced by substitution
+	 * must not become new brace/tilde expressions, quotes or operators. */
+	{
+		gchar *braces = bacon_parser_expand_braces(priv->parser, expanded);
+		gchar *tildes = bacon_parser_expand_tilde(priv->parser, braces);
+		g_free(braces);
+		g_free(expanded);
+		expanded = tildes;
+	}
     priv->unbound_error = FALSE;
-    var_expanded = bacon_parser_expand_variables(priv->parser,
+	var_expanded = bacon_parser_expand_shell_words(priv->parser,
                                                  expanded, priv->env);
     g_free(expanded);
 
@@ -6223,29 +6148,10 @@ bacon_shell_execute_line(BaconShell   *self,
     if (priv->unbound_error) {
         priv->unbound_error = FALSE;
         g_free(var_expanded);
-        g_free(pre_expansion);
         priv->last_exit_code = 127;
         if (!(priv->flags & BACON_FLAG_INTERACTIVE))
             priv->running = FALSE;
         return 127;
-    }
-
-    /* Tilde expansion */
-    {
-        gchar *tilde_expanded;
-
-        tilde_expanded = bacon_parser_expand_tilde(priv->parser, var_expanded);
-        g_free(var_expanded);
-        var_expanded = tilde_expanded;
-    }
-
-    /* Brace expansion */
-    {
-        gchar *brace_expanded;
-
-        brace_expanded = bacon_parser_expand_braces(priv->parser, var_expanded);
-        g_free(var_expanded);
-        var_expanded = brace_expanded;
     }
 
     /* Check for simple variable assignment (FOO=bar) */
@@ -6269,16 +6175,10 @@ bacon_shell_execute_line(BaconShell   *self,
              * consumed as the value and nothing ran at all.
              */
             {
-                const gchar *raw_rest;
-
-                /* Prefer the unexpanded remainder so it expands at its
-                 * own execution time and sees the new value. */
-                raw_rest = assignment_remainder(pre_expansion);
-                if (raw_rest == NULL)
-                    raw_rest = assign_rest;
-
-                if (raw_rest != NULL && *raw_rest != '\0')
-                    rc = bacon_shell_execute_line(self, raw_rest);
+				if (assign_rest != NULL && *assign_rest != '\0') {
+					priv->expanded_command = TRUE;
+					rc = bacon_shell_execute_line(self, assign_rest);
+				}
             }
 
             /*
@@ -6289,11 +6189,12 @@ bacon_shell_execute_line(BaconShell   *self,
             {
                 guint si;
 
-                for (si = 0; si + 2 < saved->len; si += 3) {
+				for (si = saved->len; si >= 3;) {
                     const gchar *sname;
                     const gchar *sval;
                     const gchar *was_exported;
 
+					si -= 3;
                     sname = g_ptr_array_index(saved, si);
                     sval = g_ptr_array_index(saved, si + 1);
                     was_exported = g_ptr_array_index(saved, si + 2);
@@ -6314,15 +6215,12 @@ bacon_shell_execute_line(BaconShell   *self,
 
             g_ptr_array_unref(saved);
             g_free(var_expanded);
-            g_free(pre_expansion);
             priv->last_exit_code = rc;
             return rc;
         }
 
         g_ptr_array_unref(saved);
     }
-    g_free(pre_expansion);
-    pre_expansion = NULL;
 
     /* Check for C promotion operator: <- EXPR or VAR <- EXPR */
     {
@@ -6374,16 +6272,18 @@ bacon_shell_execute_line(BaconShell   *self,
         }
     }
 
+parse_expanded:
     /* Parse */
     pipelines = bacon_parser_parse(priv->parser, var_expanded, &error);
 
     if (pipelines == NULL) {
         g_free(var_expanded);
         if (error != NULL) {
-            g_warning("Parse error: %s", error->message);
+			g_printerr("bacon: parse error: %s\n", error->message);
             g_error_free(error);
         }
-        return -1;
+		priv->last_exit_code = 2;
+		return 2;
     }
 
     /* Execute pipeline chain */

@@ -27,6 +27,14 @@ typedef struct {
 
 static const ReplCase cases[] = {
 	{
+		"/c-repl/shell-option-terminator",
+		"cat -- /dev/null\n"
+		"cat --show-ends /dev/null\n"
+		"echo SHELL:options-ok\n",
+		"*\nSHELL:options-ok\n*",
+		FALSE, FALSE, FALSE
+	},
+	{
 		"/c-repl/string-across-shell-commands",
 		"gchar *name=\"hello\";\n"
 		"g_print(\"VALUE:%s\\n\", name);\n"

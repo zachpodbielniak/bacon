@@ -3,7 +3,7 @@
 ## Build
 
 - `make` for release, `make DEBUG=1` for debug
-- `make test` to run tests (839 tests across 37 suites)
+- `make test` or `make tests` to run the complete test suite
 - `make modules` to build plugins
 - `make clean` to clean
 - `make install-deps` to install system dependencies
@@ -106,9 +106,9 @@ The documented set is kept in sync with the code by `tests/test-docs-consistency
 1. History expansion (`!!`, `!$`, `!^`, `!*`, `!N`, `!-N`, `!string`)
 2. Alias expansion
 3. **Compound command detection BEFORE variable expansion** — critical so loop bodies see `$i` unexpanded until each iteration
-4. Variable expansion: `$VAR`, `${VAR}`, `$1`–`$9` (positional params), and all `${VAR...}` forms
+4. Brace expansion
 5. Tilde expansion
-6. Brace expansion
+6. Variable/substitution expansion with `bacon_parser_expand_shell_words()`; expanded quotes and operators stay data
 7. C code detection (crispy)
 8. Tokenize + parse
 
@@ -145,7 +145,7 @@ Note: `${VAR:-default}` is the default-value operator, NOT negative substring. `
 
 ### Shell Comments
 
-Lines starting with `#` (after optional whitespace) are silently ignored. Exit code 0.
+Unquoted `#` at a token boundary starts a comment, removed before expansion and statement splitting. Quoted, escaped and within-word hashes remain literal.
 
 ## Positional Parameters
 
@@ -252,6 +252,9 @@ inside single quotes is an ordinary character. Only an embedded `'`
 needs the close-escape-reopen dance.
 
 ## Known Issues / Gotchas
+
+- The current parser audit, regressions and remaining Bash compatibility gaps are in `docs/parser-audit.org`. `test-parser.c` now uses the real parser; `test-shell-compat.c` compares stdout/status against Bash.
+- Shell dispatch and completion share `bacon_c_detect_looks_like_c()`. Whitespace followed by `--` or `++` is a shell argument, not sufficient evidence of C mutation.
 
 - `${VAR:-N}` is default-value, NOT negative substring offset (bash syntax `${VAR: -N}` with space not supported)
 - `${VAR/pat/rep}` uses glob (fnmatch) patterns, like bash: `a*` is greedy. To match literally, escape metacharacters.

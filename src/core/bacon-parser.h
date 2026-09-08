@@ -22,6 +22,20 @@ G_BEGIN_DECLS
 G_DECLARE_FINAL_TYPE(BaconParser, bacon_parser, BACON, PARSER, GObject)
 
 /**
+ * bacon_parser_expand_shell_words:
+ * @self: a parser
+ * @text: unexpanded shell words
+ * @env: variable environment
+ *
+ * Expand variables and substitutions while escaping resulting data for
+ * the subsequent tokenizer. Quotes and operators in values stay literal.
+ *
+ * Returns: (transfer full): expanded words with quoting preserved
+ */
+gchar *bacon_parser_expand_shell_words(BaconParser *self, const gchar *text,
+									  BaconEnvironment *env);
+
+/**
  * bacon_parser_new:
  * @shell: (transfer none): the owning #BaconShell (weak reference)
  *

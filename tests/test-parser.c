@@ -13,275 +13,31 @@
 
 #include "../src/bacon-types.h"
 #include "../src/boxed/bacon-token.h"
+#include "../src/core/bacon-parser.h"
+#include "../src/core/bacon-shell.h"
 
-/*
- * Minimal tokenizer for testing purposes.
- *
- * The full BaconParser is not yet connected, so we implement a
- * lightweight tokenizer here that exercises the BaconToken boxed
- * type and demonstrates the expected token output.
- */
-
-typedef struct {
-    const gchar *input;
-    gsize        pos;
-    guint        line;
-    guint        column;
-} Lexer;
-
-static void
-lexer_init(Lexer *lex, const gchar *input)
-{
-    lex->input  = input;
-    lex->pos    = 0;
-    lex->line   = 1;
-    lex->column = 1;
-}
-
-static void
-lexer_skip_whitespace(Lexer *lex)
-{
-    while (lex->input[lex->pos] == ' ' || lex->input[lex->pos] == '\t') {
-        lex->pos++;
-        lex->column++;
-    }
-}
-
-static BaconToken *
-lexer_next(Lexer *lex)
-{
-    const gchar *s;
-    guint start_col;
-    gchar c;
-
-    lexer_skip_whitespace(lex);
-
-    s = lex->input + lex->pos;
-    start_col = lex->column;
-    c = *s;
-
-    if (c == '\0') {
-        return bacon_token_new(BACON_TOKEN_EOF, "", lex->line, start_col, 0);
-    }
-
-    if (c == '\n') {
-        lex->pos++;
-        lex->line++;
-        lex->column = 1;
-        return bacon_token_new(BACON_TOKEN_NEWLINE, "\n", lex->line - 1, start_col, 1);
-    }
-
-    /* Two-character operators */
-    if (c == '&' && s[1] == '&') {
-        lex->pos += 2;
-        lex->column += 2;
-        return bacon_token_new(BACON_TOKEN_AND, "&&", lex->line, start_col, 2);
-    }
-    if (c == '|' && s[1] == '|') {
-        lex->pos += 2;
-        lex->column += 2;
-        return bacon_token_new(BACON_TOKEN_OR, "||", lex->line, start_col, 2);
-    }
-    if (c == '>' && s[1] == '>') {
-        lex->pos += 2;
-        lex->column += 2;
-        return bacon_token_new(BACON_TOKEN_REDIRECT_APPEND, ">>", lex->line, start_col, 2);
-    }
-    if (c == '<' && s[1] == '<') {
-        lex->pos += 2;
-        lex->column += 2;
-        return bacon_token_new(BACON_TOKEN_HEREDOC, "<<", lex->line, start_col, 2);
-    }
-    if (c == '2' && s[1] == '>') {
-        lex->pos += 2;
-        lex->column += 2;
-        return bacon_token_new(BACON_TOKEN_REDIRECT_ERR, "2>", lex->line, start_col, 2);
-    }
-
-    /* Single-character operators */
-    if (c == '|') {
-        lex->pos++;
-        lex->column++;
-        return bacon_token_new(BACON_TOKEN_PIPE, "|", lex->line, start_col, 1);
-    }
-    if (c == '&') {
-        lex->pos++;
-        lex->column++;
-        return bacon_token_new(BACON_TOKEN_AMPERSAND, "&", lex->line, start_col, 1);
-    }
-    if (c == ';') {
-        lex->pos++;
-        lex->column++;
-        return bacon_token_new(BACON_TOKEN_SEMICOLON, ";", lex->line, start_col, 1);
-    }
-    if (c == '>') {
-        lex->pos++;
-        lex->column++;
-        return bacon_token_new(BACON_TOKEN_REDIRECT_OUT, ">", lex->line, start_col, 1);
-    }
-    if (c == '<') {
-        lex->pos++;
-        lex->column++;
-        return bacon_token_new(BACON_TOKEN_REDIRECT_IN, "<", lex->line, start_col, 1);
-    }
-    if (c == '(') {
-        lex->pos++;
-        lex->column++;
-        return bacon_token_new(BACON_TOKEN_LPAREN, "(", lex->line, start_col, 1);
-    }
-    if (c == ')') {
-        lex->pos++;
-        lex->column++;
-        return bacon_token_new(BACON_TOKEN_RPAREN, ")", lex->line, start_col, 1);
-    }
-
-    /* Quoted strings */
-    if (c == '"') {
-        GString *buf;
-        BaconToken *token;
-
-        buf = g_string_new(NULL);
-        lex->pos++;
-        lex->column++;
-
-        while (lex->input[lex->pos] != '\0' && lex->input[lex->pos] != '"') {
-            if (lex->input[lex->pos] == '\\' && lex->input[lex->pos + 1] != '\0') {
-                lex->pos++;
-                lex->column++;
-            }
-            g_string_append_c(buf, lex->input[lex->pos]);
-            lex->pos++;
-            lex->column++;
-        }
-
-        if (lex->input[lex->pos] == '"') {
-            lex->pos++;
-            lex->column++;
-        }
-
-        token = bacon_token_new(BACON_TOKEN_WORD, buf->str, lex->line,
-                                start_col, (guint)buf->len);
-        g_string_free(buf, TRUE);
-        return token;
-    }
-
-    if (c == '\'') {
-        GString *buf;
-        BaconToken *token;
-
-        buf = g_string_new(NULL);
-        lex->pos++;
-        lex->column++;
-
-        while (lex->input[lex->pos] != '\0' && lex->input[lex->pos] != '\'') {
-            g_string_append_c(buf, lex->input[lex->pos]);
-            lex->pos++;
-            lex->column++;
-        }
-
-        if (lex->input[lex->pos] == '\'') {
-            lex->pos++;
-            lex->column++;
-        }
-
-        token = bacon_token_new(BACON_TOKEN_WORD, buf->str, lex->line,
-                                start_col, (guint)buf->len);
-        g_string_free(buf, TRUE);
-        return token;
-    }
-
-    /* Regular word */
-    {
-        GString *buf;
-        BaconToken *token;
-
-        buf = g_string_new(NULL);
-
-        while (lex->input[lex->pos] != '\0' &&
-               lex->input[lex->pos] != ' '  &&
-               lex->input[lex->pos] != '\t' &&
-               lex->input[lex->pos] != '\n' &&
-               lex->input[lex->pos] != '|'  &&
-               lex->input[lex->pos] != '&'  &&
-               lex->input[lex->pos] != ';'  &&
-               lex->input[lex->pos] != '>'  &&
-               lex->input[lex->pos] != '<'  &&
-               lex->input[lex->pos] != '('  &&
-               lex->input[lex->pos] != ')') {
-            if (lex->input[lex->pos] == '\\' &&
-                lex->input[lex->pos + 1] != '\0') {
-                /* Escaped character: skip backslash, take next char */
-                lex->pos++;
-                lex->column++;
-            }
-            g_string_append_c(buf, lex->input[lex->pos]);
-            lex->pos++;
-            lex->column++;
-        }
-
-        token = bacon_token_new(BACON_TOKEN_WORD, buf->str, lex->line,
-                                start_col, (guint)buf->len);
-        g_string_free(buf, TRUE);
-        return token;
-    }
-}
-
+/* Exercise the production parser instead of maintaining a second lexer. */
 static GPtrArray *
 tokenize(const gchar *input)
 {
-    Lexer lex;
-    GPtrArray *tokens;
-    BaconToken *tok;
-
-    tokens = g_ptr_array_new_with_free_func((GDestroyNotify)bacon_token_free);
-    lexer_init(&lex, input);
-
-    do {
-        tok = lexer_next(&lex);
-        g_ptr_array_add(tokens, tok);
-    } while (bacon_token_get_token_type(tok) != BACON_TOKEN_EOF);
-
-    return tokens;
+	g_autoptr(BaconParser) parser = bacon_parser_new(NULL);
+	return bacon_parser_tokenize(parser, input);
 }
 
-/* --- Expansion helpers --- */
-
+/* Expansion tests use the same public entry points as shell callers. */
 static gchar *
 expand_tilde(const gchar *word)
 {
-    const gchar *home;
-
-    if (word[0] != '~')
-        return g_strdup(word);
-
-    home = g_getenv("HOME");
-    if (home == NULL)
-        home = g_get_home_dir();
-
-    if (word[1] == '\0')
-        return g_strdup(home);
-
-    if (word[1] == '/')
-        return g_strdup_printf("%s%s", home, word + 1);
-
-    return g_strdup(word);
+	g_autoptr(BaconParser) parser = bacon_parser_new(NULL);
+	return bacon_parser_expand_tilde(parser, word);
 }
 
 static gchar *
 expand_variable(const gchar *word)
 {
-    const gchar *var_name;
-    const gchar *val;
-
-    if (word[0] != '$')
-        return g_strdup(word);
-
-    var_name = word + 1;
-    val = g_getenv(var_name);
-    if (val != NULL)
-        return g_strdup(val);
-
-    return g_strdup("");
+	g_autoptr(BaconShell) shell = bacon_shell_new(0);
+	g_autoptr(BaconParser) parser = bacon_parser_new(shell);
+	return bacon_parser_expand_variables(parser, word, bacon_shell_get_environment(shell));
 }
 
 /* --- Test cases --- */

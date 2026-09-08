@@ -237,12 +237,22 @@ apply_redir_fd(BaconRedirection *redir)
     int fd;
     int flags;
 
+	if (g_str_equal(redir->target, "&-")) {
+		if (close(redir->source_fd) < 0 && errno != EBADF)
+			return -2;
+		return -1;
+	}
+
     /* fd-to-fd duplication: target starts with & */
     if (redir->target[0] == '&' && g_ascii_isdigit(redir->target[1])) {
-        int dest_fd;
+        gint64 dest_fd;
 
-        dest_fd = (int)strtol(redir->target + 1, NULL, 10);
-        if (dup2(dest_fd, redir->source_fd) < 0)
+        dest_fd = g_ascii_strtoll(redir->target + 1, NULL, 10);
+        if (dest_fd > G_MAXINT) {
+            errno = EBADF;
+            return -2;
+        }
+        if (dup2((gint)dest_fd, redir->source_fd) < 0)
             return -2;
         return -1;  /* no fd to close */
     }
@@ -284,7 +294,8 @@ apply_redir_fd(BaconRedirection *redir)
         return -2;
     }
 
-    return fd;
+	/* open() can itself allocate the requested (previously closed) fd. */
+	return fd == redir->source_fd ? -1 : fd;
 }
 
 /**
@@ -308,6 +319,7 @@ apply_redirections_inprocess(BaconPipelineStage *stage,
     guint i;
     int *saves;
     guint count;
+	gint save_min = 10;
 
     redirs = bacon_pipeline_stage_get_redirections(stage);
     if (redirs->len == 0) {
@@ -320,6 +332,19 @@ apply_redirections_inprocess(BaconPipelineStage *stage,
     saves = g_new(int, redirs->len * 2);
     count = 0;
 
+	/* Saved copies must not occupy an fd named by a later redirection. */
+	for (i = 0; i < redirs->len; i++) {
+		BaconRedirection *redir = g_ptr_array_index(redirs, i);
+		gint64 target = redir->target[0] == '&'
+					  ? g_ascii_strtoll(redir->target + 1, NULL, 10) : -1;
+		if (redir->source_fd == G_MAXINT || target >= G_MAXINT) {
+			g_free(saves);
+			return FALSE;
+		}
+		save_min = MAX(save_min, redir->source_fd + 1);
+		save_min = MAX(save_min, (gint)target + 1);
+	}
+
     for (i = 0; i < redirs->len; i++) {
         BaconRedirection *redir;
         int saved;
@@ -328,14 +353,18 @@ apply_redirections_inprocess(BaconPipelineStage *stage,
         redir = g_ptr_array_index(redirs, i);
 
         /* Save the original fd */
-        saved = dup(redir->source_fd);
-        if (saved < 0) {
+		saved = fcntl(redir->source_fd, F_DUPFD_CLOEXEC, save_min);
+		if (saved < 0 && errno != EBADF) {
             /* Restore what we saved so far */
             guint j;
 
-            for (j = 0; j < count; j++) {
-                dup2(saves[j * 2 + 1], saves[j * 2]);
-                close(saves[j * 2 + 1]);
+			for (j = count; j > 0; j--) {
+				if (saves[(j - 1) * 2 + 1] >= 0) {
+					dup2(saves[(j - 1) * 2 + 1], saves[(j - 1) * 2]);
+					close(saves[(j - 1) * 2 + 1]);
+				} else {
+					close(saves[(j - 1) * 2]);
+				}
             }
             g_free(saves);
             return FALSE;
@@ -351,9 +380,13 @@ apply_redirections_inprocess(BaconPipelineStage *stage,
             /* Error — restore and bail */
             guint j;
 
-            for (j = 0; j < count; j++) {
-                dup2(saves[j * 2 + 1], saves[j * 2]);
-                close(saves[j * 2 + 1]);
+			for (j = count; j > 0; j--) {
+				if (saves[(j - 1) * 2 + 1] >= 0) {
+					dup2(saves[(j - 1) * 2 + 1], saves[(j - 1) * 2]);
+					close(saves[(j - 1) * 2 + 1]);
+				} else {
+					close(saves[(j - 1) * 2]);
+				}
             }
             g_free(saves);
             return FALSE;
@@ -395,8 +428,12 @@ restore_redirections_inprocess(int  *saved_fds,
 
         src_fd = saved_fds[(j - 1) * 2];
         saved  = saved_fds[(j - 1) * 2 + 1];
-        dup2(saved, src_fd);
-        close(saved);
+		if (saved >= 0) {
+			dup2(saved, src_fd);
+			close(saved);
+		} else {
+			close(src_fd);
+		}
     }
 
     g_free(saved_fds);

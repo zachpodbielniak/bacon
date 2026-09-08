@@ -1,0 +1,73 @@
+#+title: Parser and Completion Audit
+#+description: Command-list completion, shell/C discrimination and Bash compatibility regressions
+#+authors: Zach Podbielniak, Codex
+#+categories: development shell parsing testing
+#+created: 2026-09-08T19:21:29-04:00
+#+updated: 2026-09-08T19:21:29-04:00
+#+version: 1
+
+* Scope and evidence
+
+This audit follows command input through completion, shell/C selection, statement splitting, expansion, tokenization and execution. The regression suite compares actual BaconShell execution with =bash --noprofile --norc -c=, checking stdout and exit status. Dedicated tests additionally exercise production tokens, quoted positional arguments, shared C detection, real Readline insertion and interactive C dispatch. Passing this matrix does not establish compatibility with every Bash construct.
+
+* Fixed defects
+
+| Area | Before | Corrected behavior |
+|------+--------+--------------------|
+| Command-list completion | =git pull; git comm<Tab>= passed the whole list as Git's argument vector | The provider receives the command at the cursor; Readline retains full-buffer offsets |
+| Completion boundaries | Pipes, lists and leading assignments selected the wrong command | Separators are scanned with quote, escape and parenthesis state; leading assignment words are skipped |
+| C discrimination | Separate detectors disagreed on =--flag= and treated standalone =--= as decrement | Shell and completion share the heuristic; whitespace-separated =--=/=++= stays shell syntax |
+| Completion bridge quoting | Command names were interpolated unquoted into the Bash script | Command names are quoted alongside the existing quoted words and line |
+| Empty arguments | =printf '<%s>\n' a '' b= lost the middle argument | Quoted presence is tracked independently of decoded word length |
+| Quoted positional arguments | ="$@"= collapsed parameters into one string | Each parameter keeps its own word, including empty values; no parameters yields no standalone word |
+| Expansion data | Semicolons, quotes and backslashes in values became syntax or broke parsing | The execution-specific expander escapes inserted data for the tokenizer; unquoted IFS splitting and globbing still apply |
+| Expansion order | A variable containing ={a,b}= was brace-expanded after substitution | Brace and tilde expansion happen before variable/substitution expansion |
+| Field splitting | Custom =IFS= separators were ignored | Unquoted scalar expansions split using =IFS=, preserving non-whitespace empty fields; empty =IFS= disables splitting |
+| Default operands | =${missing:-$v}= returned literal =$v= | Default, alternate and assignment-default operands expand lazily when selected |
+| Prefix assignments | =x=old; x=new printf '%s\n' "$x"= printed =new= | Command arguments expand before installing the temporary environment; repeated assignments restore in reverse order |
+| Multiple bare assignments | Earlier names in =a=one b=two= were treated as temporary | Assignments without a command persist |
+| Reserved-word prefixes | Names beginning with =fi= or =do= disabled statement splitting | Only complete reserved words trigger compound continuation handling |
+| Pipeline continuation | A newline following a pipe could prematurely finish the pipeline | The parser continues waiting for the next pipeline stage |
+| Comments | Inline comments reached argv or introduced substitutions/list commands | Comments are stripped before expansion and list splitting, with literal hashes preserved |
+| IO numbers | =echo file2>out= lost =2= and redirected stderr | Only an unquoted number adjacent to an operator at token start denotes a descriptor |
+| Descriptors | =1>&2= left =1= in argv; closed descriptors could not be opened for builtins | Explicit input/output descriptor numbers, duplication and closure are handled; saved copies avoid referenced descriptors |
+| Literal redirection targets | A filename such as ='&1'= was confused with descriptor duplication | The operator determines whether the target denotes a descriptor or a file |
+| Redirection-only commands | =>file= had no executable stage | A no-op stage applies the redirection |
+| Invalid input | Missing targets, dangling pipes and unterminated quotes could still execute | The parser rejects these inputs with status 2 and an error on stderr; missing list operands are checked before list execution |
+| Test coverage | =test-parser.c= implemented its own substitute lexer and expanders | Its existing assertions now call production APIs |
+
+* Architectural findings
+
+** Preserve the distinction between syntax and data
+
+The expander historically serialized raw values back into a command string and then reparsed the string. That loses the distinction between a semicolon typed by the user and a semicolon contained in a variable. =bacon_parser_expand_shell_words()= now preserves that distinction for execution while retaining the plain-text =bacon_parser_expand_variables()= API for existing callers. Future expansion work must preserve word boundaries and quote provenance rather than appending arbitrary values as syntax.
+
+** Avoid independent language heuristics
+
+Completion and execution previously maintained different versions of the same C detector. The shell now delegates its quick check to the shared implementation. The interactive REPL additionally knows about existing C variables and shell builtins/functions. Whitespace-separated option terminators are ordinary shell arguments; compact =counter++= or mutations of a known REPL variable remain available through the C session. A hybrid shell still has intrinsic ambiguities where a command name resembles a C type or declaration.
+
+** Descriptor lifetime is part of parser correctness
+
+Recognizing =9>file= is insufficient if builtin execution cannot save an initially closed descriptor or if a saved copy occupies another descriptor referenced later in the same command. In-process redirections now save copies above referenced descriptors, remember originally closed descriptors and restore changes in reverse order. Opening a file directly onto its requested descriptor must not immediately close it again.
+
+* Remaining compatibility limits
+
+These are not claims of Bash parity. The wider language implementation still needs a grammar/word representation audit beyond the regression matrix above.
+
+- A token carries a single glob-eligibility flag rather than per-character quote provenance; mixing quoted and unquoted glob metacharacters within one word needs finer representation.
+- Completion's word extraction and Bash word splitting are not a complete implementation of Bash =COMP_WORDBREAKS=, arbitrary quoting, backticks or every compound-command context. The command-boundary fix covers the tested list/pipe/substitution contexts.
+- C type names and shell command names can still collide. Full ambiguity resolution needs namespace-aware policy across script, interactive and completion paths.
+- Compound commands have separate parsing and redirection paths. Full syntax validation, dynamic descriptor words, Bash's complete redirection grammar and expansion timing across pipelines are not certified by the simple-command tests.
+- Assignment-value expansion and adjacent expansions still use a serialized-word representation rather than a complete Bash word AST; the ordinary-argument splitting regressions do not certify all assignment/array contexts.
+
+* Regression commands
+
+#+begin_src bash
+make clean all
+make tests
+./build/release/test-shell-compat
+./build/release/test-bash-completion
+./build/release/test-c-repl
+#+end_src
+
+=make tests= is an alias of =make test=. Fedora build packages are =gcc=, =make=, =pkgconf-pkg-config=, =glib2-devel=, =readline-devel=, =json-glib-devel= and =libyaml-devel=. Completion integration additionally requires =bash=, =bash-completion= and Git's installed completion provider. No Git operation is executed by completion regressions.

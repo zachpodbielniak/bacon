@@ -101,6 +101,111 @@ static const gchar *c_keywords[] = {
 /* ---- Helper: extract the current word being completed ---- */
 
 /**
+ * completion_command_start:
+ * @line: input buffer
+ * @cursor_pos: bounded cursor byte offset
+ *
+ * Scan shell syntax without expanding or executing it. Separators in
+ * quotes, escaped characters and completed substitutions belong to their
+ * enclosing word. An unfinished substitution has its own command context.
+ *
+ * Returns: byte offset of the simple command containing the cursor
+ */
+static guint
+completion_command_start(const gchar *line, guint cursor_pos)
+{
+	typedef struct {
+		guint start;
+		gchar quote;
+	} CompletionFrame;
+	g_autoptr(GArray) stack = g_array_new(FALSE, FALSE, sizeof(CompletionFrame));
+	guint start = 0;
+	guint i;
+	gchar quote = 0;
+
+	/* C calls and declarations have their own parenthesis/semicolon
+	 * grammar; keep their function-completion context intact. */
+	if (bacon_c_detect_looks_like_c(line))
+		return 0;
+
+	for (i = 0; i < cursor_pos; i++) {
+		gchar c = line[i];
+
+		if (c == '\\' && quote != '\'' && i + 1 < cursor_pos) {
+			i++;
+			continue;
+		}
+		if (quote == '\'') {
+			if (c == quote)
+				quote = 0;
+			continue;
+		}
+		if (c == '(' && (quote == 0 || (i > 0 && line[i - 1] == '$'))) {
+			CompletionFrame frame = { start, quote };
+			g_array_append_val(stack, frame);
+			quote = 0;
+			start = i + 1;
+			continue;
+		}
+		if (quote != 0) {
+			if (c == quote)
+				quote = 0;
+			continue;
+		}
+		if (c == '\'' || c == '"') {
+			quote = c;
+			continue;
+		}
+		if (c == ')' && stack->len > 0) {
+			CompletionFrame frame = g_array_index(stack, CompletionFrame, stack->len - 1);
+			start = frame.start;
+			quote = frame.quote;
+			g_array_set_size(stack, stack->len - 1);
+			continue;
+		}
+		if (c == ';' || c == '\n' || c == '|' ||
+			(c == '&' && (i == 0 || (line[i - 1] != '>' && line[i - 1] != '<')) &&
+			 (i + 1 == cursor_pos || line[i + 1] != '>'))) {
+			start = i + 1;
+		}
+	}
+	/* Leading environment assignments are not the provider's command.
+	 * Skip their raw words without evaluating substitutions or values. */
+	while (start < cursor_pos) {
+		guint end;
+		while (start < cursor_pos && g_ascii_isspace(line[start]))
+			start++;
+		end = start;
+		if (end >= cursor_pos || (!g_ascii_isalpha(line[end]) && line[end] != '_'))
+			break;
+		while (end < cursor_pos && (g_ascii_isalnum(line[end]) || line[end] == '_'))
+			end++;
+		if (end >= cursor_pos || line[end] != '=')
+			break;
+		quote = 0;
+		for (end++; end < cursor_pos; end++) {
+			gchar c = line[end];
+			if (c == '\\' && quote != '\'' && end + 1 < cursor_pos) {
+				end++;
+				continue;
+			}
+			if (quote != 0) {
+				if (c == quote)
+					quote = 0;
+			} else if (c == '\'' || c == '"') {
+				quote = c;
+			} else if (g_ascii_isspace(c)) {
+				break;
+			}
+		}
+		if (end == cursor_pos)
+			break;
+		start = end;
+	}
+	return start;
+}
+
+/**
  * extract_word:
  * @line: the full input line
  * @cursor_pos: byte offset of cursor
@@ -183,8 +288,12 @@ bacon_tab_complete_detect_context(const gchar *line,
 {
     gchar *word;
     BaconCompleteContext ctx;
+	guint command_start;
 
     g_return_val_if_fail(line != NULL, BACON_COMPLETE_COMMAND);
+
+	cursor_pos = MIN(cursor_pos, strlen(line));
+	command_start = completion_command_start(line, cursor_pos);
 
     word = extract_word(line, cursor_pos, word_start);
 
@@ -199,7 +308,8 @@ bacon_tab_complete_detect_context(const gchar *line,
     if (cursor_pos > 0) {
         gchar *prefix;
 
-        prefix = g_strndup(line, *word_start);
+		prefix = g_strndup(line + command_start,
+						  *word_start >= command_start ? *word_start - command_start : 0);
         if (prefix[0] != '\0') {
             gchar *stripped;
 
@@ -217,7 +327,8 @@ bacon_tab_complete_detect_context(const gchar *line,
 
     /* Outside C code, arguments remain filenames even when their names
      * resemble C types (for example, rm GATES.md or rm int). */
-    if (!is_at_command_position(line, *word_start)) {
+	if (*word_start < command_start ||
+		!is_at_command_position(line + command_start, *word_start - command_start)) {
         g_free(word);
         return BACON_COMPLETE_ARGUMENT;
     }
@@ -239,7 +350,7 @@ bacon_tab_complete_detect_context(const gchar *line,
     }
 
     /* Command position? */
-    if (is_at_command_position(line, *word_start)) {
+	if (is_at_command_position(line + command_start, *word_start - command_start)) {
         ctx = BACON_COMPLETE_COMMAND;
         g_free(word);
         return ctx;
@@ -901,6 +1012,7 @@ complete_via_bash(GPtrArray   *results,
     gchar **lines_arr;
     gchar **iter;
     gchar *child_argv[4];
+	g_autofree gchar *quoted_cmd = g_shell_quote(cmd_name);
     gboolean ok;
     gint status = 0;
     gint i;
@@ -930,10 +1042,10 @@ complete_via_bash(GPtrArray   *results,
     g_string_append(script,
         "source /usr/share/bash-completion/bash_completion 2>/dev/null || exit 1; ");
     g_string_append_printf(script,
-        "_completion_loader %s 2>/dev/null; ", cmd_name);
+		"_completion_loader %s 2>/dev/null; ", quoted_cmd);
     g_string_append_printf(script,
         "_func=$(complete -p %s 2>/dev/null | "
-        "sed -n 's/.*-F \\([^ ]*\\).*/\\1/p'); ", cmd_name);
+		"sed -n 's/.*-F \\([^ ]*\\).*/\\1/p'); ", quoted_cmd);
     g_string_append(script,
         "[ -z \"$_func\" ] && exit 1; ");
     {
@@ -959,7 +1071,7 @@ complete_via_bash(GPtrArray   *results,
 
         g_string_append_printf(script,
             "\"$_func\" %s %s %s 2>/dev/null; ",
-            cmd_name, quoted_cur, quoted_prev);
+			quoted_cmd, quoted_cur, quoted_prev);
     }
     g_string_append(script,
         "printf '%s\\n' \"${COMPREPLY[@]}\"");
@@ -1035,9 +1147,15 @@ bacon_tab_complete_generate(const gchar *line,
     guint word_start;
     gchar *prefix;
     BaconModuleManager *mm;
+	guint command_start;
+	g_autofree gchar *command_line = NULL;
 
     g_return_val_if_fail(line != NULL, NULL);
     g_return_val_if_fail(BACON_IS_SHELL(shell), NULL);
+
+	cursor_pos = MIN(cursor_pos, strlen(line));
+	command_start = completion_command_start(line, cursor_pos);
+	command_line = g_strndup(line + command_start, cursor_pos - command_start);
 
     results = g_ptr_array_new_with_free_func(g_free);
     _gen_source = COMPLETE_SOURCE_NONE;
@@ -1063,7 +1181,7 @@ bacon_tab_complete_generate(const gchar *line,
         {
             gchar *cmd_name;
 
-            cmd_name = get_command_name(line);
+			cmd_name = get_command_name(command_line);
             if (cmd_name != NULL && g_strcmp0(cmd_name, "cd") == 0) {
                 /* cd: only complete directories + search CDPATH */
                 complete_directories_only(results, prefix);
@@ -1078,7 +1196,7 @@ bacon_tab_complete_generate(const gchar *line,
                  * subcommand/option/branch completion, etc.
                  */
                 if (cmd_name != NULL)
-                    complete_via_bash(results, line, cursor_pos,
+					complete_via_bash(results, command_line, cursor_pos - command_start,
                                      cmd_name, prefix);
 
                 if (results->len > 0) {

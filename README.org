@@ -514,9 +514,9 @@ Input passes through these stages in order before reaching the parser:
 1. History expansion (=!!=, =!$=, =!N=, etc.)
 2. Alias expansion
 3. Compound command detection (if/for/while/until/case/functions --- before variable expansion so loop variables work correctly)
-4. Variable expansion (=$VAR=, =${VAR:-default}=, =$1=..=$9=, etc.)
+4. Brace expansion (={a,b,c}=, ={1..10}=)
 5. Tilde expansion (=~=, =~user=)
-6. Brace expansion (={a,b,c}=, ={1..10}=)
+6. Variable/substitution expansion, preserving expanded data through tokenization
 7. C code detection (crispy function calls and declarations)
 8. Tokenization and AST parsing
 

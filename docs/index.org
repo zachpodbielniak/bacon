@@ -12,8 +12,7 @@ pipeline stage, and every plugin is a GObject with signals and properties.
 
 This is version =0.1.0=. Treat it as a serious hobby project, not a
 production-hardened =/bin/sh= replacement: the core interactive/scripting
-feature set (documented in [[file:shell-language.org][Shell Language]] and [[file:builtins.org][Builtins]]) is exercised by 830
-automated test cases, but the surface area is large and still moving. See
+feature set (documented in [[file:shell-language.org][Shell Language]] and [[file:builtins.org][Builtins]]) is exercised by the automated test suite, but the surface area is large and still moving. See
 [[file:getting-started.org][Getting Started]] for an honest breakdown of what "0.1.0" means in practice.
 
 * Documentation Map
@@ -22,6 +21,7 @@ automated test cases, but the surface area is large and still moving. See
 |-------------------------------------------------+------------------------------------------------------------------|
 | [[file:getting-started.org][Getting Started]]        | Installing, building, first run, login shell setup             |
 | [[file:shell-language.org][Shell Language]]         | Expansions, control flow, quoting, redirection -- the language |
+| [[file:parser-audit.org][Parser Audit]]             | Parser fixes, Bash differential regressions and remaining gaps |
 | [[file:builtins.org][Builtins]]               | Every builtin command, its flags, and its behavior              |
 | [[file:c-scripting.org][C Scripting]]            | Writing shell functions in C with crispy                        |
 | [[file:modules.org][Modules]]                | Using the bundled first-party modules (=starship=, =git=, ...)  |

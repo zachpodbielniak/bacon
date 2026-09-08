@@ -163,13 +163,17 @@ the tokenizer/parser (=bacon_shell_execute_line()=, around
 1. History expansion (=!!=, =!$=, =!N=, ...)
 2. Alias expansion
 3. *Compound-command detection* (=if=/=for=/=while=/=until=/=case=/=[[=/function defs/subshells) — before variable expansion
-4. Variable expansion (=$VAR=, =${VAR...}=, =$1=-=$9=, ...)
+4. Brace expansion
 5. Tilde expansion
-6. Brace expansion
+6. Variable and command-substitution expansion, preserving values as data through tokenization
 7. C code detection (crispy)
 8. Tokenization and AST parsing
 
-** Why step 3 precedes step 4
+Command lists are separated before expansion so each executed statement sees the current environment. Shell comments are removed before expansion; hashes inside quoted strings or existing words remain literal. Prefix assignment arguments expand in the caller's environment before the temporary assignment is installed.
+
+Empty quoted arguments are retained. Quoted =$@= preserves separate positional arguments, including empty ones; standalone ="$@"= with no parameters produces no arguments. Operators and quote characters introduced by scalar variables or command substitutions remain data rather than becoming new shell syntax. See [[file:parser-audit.org][Parser audit]] for tested cases and remaining Bash compatibility gaps.
+
+** Why compound detection precedes expansion
 
 If variable expansion ran first, a =for i in a b c; do echo $i; done=
 would have =$i= expanded once, against whatever =$i= happened to be
