@@ -128,7 +128,7 @@ LIB_HDRS := $(shell find src/ -name '*.h' 2>/dev/null)
 # went stale every time the submodule was bumped, and a new upstream file
 # showed up only as an undefined-reference link failure. Everything under
 # deps/yaml-glib/src is library code.
-YAMLGLIB_SRCS := $(wildcard deps/yaml-glib/src/*.c)
+YAMLGLIB_SRCS := $(wildcard $(YAMLGLIB_DIR)/src/*.c)
 
 # ── Dependency sources: crispy (interfaces + core, NOT main.c) ───────
 
@@ -136,8 +136,8 @@ YAMLGLIB_SRCS := $(wildcard deps/yaml-glib/src/*.c)
 # main.c lives at deps/crispy/src/main.c, outside both of these
 # directories, so it is excluded without needing to be filtered out.
 CRISPY_SRCS := \
-	$(wildcard deps/crispy/src/interfaces/*.c) \
-	$(wildcard deps/crispy/src/core/*.c)
+	$(wildcard $(CRISPY_DIR)/src/interfaces/*.c) \
+	$(wildcard $(CRISPY_DIR)/src/core/*.c)
 
 # ── C detection module (shared between shell and LSP) ──────────────
 C_DETECT_SRC := src/core/bacon-c-detect.c
@@ -161,8 +161,8 @@ MODULE_DIRS := $(wildcard modules/*)
 # ── Object file mappings ─────────────────────────────────────────────
 
 LIB_OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(LIB_SRCS))
-YAMLGLIB_OBJS := $(patsubst deps/%.c,$(OBJDIR)/deps/%.o,$(YAMLGLIB_SRCS))
-CRISPY_OBJS := $(patsubst deps/%.c,$(OBJDIR)/deps/%.o,$(CRISPY_SRCS))
+YAMLGLIB_OBJS := $(patsubst $(YAMLGLIB_DIR)/%.c,$(OBJDIR)/deps/yaml-glib/%.o,$(YAMLGLIB_SRCS))
+CRISPY_OBJS := $(patsubst $(CRISPY_DIR)/%.c,$(OBJDIR)/deps/crispy/%.o,$(CRISPY_SRCS))
 MAIN_OBJ := $(OBJDIR)/main.o
 CORE_TEST_OBJS := $(patsubst tests/%.c,$(OBJDIR)/tests/%.o,$(CORE_TEST_SRCS))
 CORE_TEST_BINS := $(patsubst tests/%.c,$(OUTDIR)/%,$(CORE_TEST_SRCS))
@@ -175,7 +175,7 @@ include rules.mk
 
 # ── Default target ───────────────────────────────────────────────────
 
-all: src/bacon-version.h deps/crispy/src/crispy-version.h lib bacon lsp
+all: src/bacon-version.h $(CRISPY_DIR)/src/crispy-version.h lib bacon lsp
 ifeq ($(BUILD_MODULES),1)
 all: modules
 endif
@@ -189,14 +189,14 @@ deps: $(YAMLGLIB_OBJS) $(CRISPY_OBJS)
 
 # ── Build the library ────────────────────────────────────────────────
 
-lib: src/bacon-version.h deps/crispy/src/crispy-version.h \
+lib: src/bacon-version.h $(CRISPY_DIR)/src/crispy-version.h \
      $(OUTDIR)/$(LIB_STATIC) $(OUTDIR)/$(LIB_SHARED_FULL) \
      $(OUTDIR)/bacon-$(API_VERSION).pc
 
 # ── Build only the static library (for embedding in CMacs) ──────────
 
 .PHONY: lib-static
-lib-static: src/bacon-version.h deps/crispy/src/crispy-version.h \
+lib-static: src/bacon-version.h $(CRISPY_DIR)/src/crispy-version.h \
             $(OUTDIR)/$(LIB_STATIC)
 
 # ── Build the executable ─────────────────────────────────────────────
@@ -228,7 +228,7 @@ $(OUTDIR)/test-lsp-%: $(OBJDIR)/tests/test-lsp-%.o $(LSP_LIB_OBJS) $(OUTDIR)/$(L
 	$(CC) -o $@ $< $(LSP_LIB_OBJS) $(TEST_LDFLAGS)
 
 # Core test binaries
-$(OBJDIR)/tests/test-bashrc-aliases.o: src/main.c src/bacon-version.h deps/crispy/src/crispy-version.h
+$(OBJDIR)/tests/test-bashrc-aliases.o: src/main.c src/bacon-version.h $(CRISPY_DIR)/src/crispy-version.h
 
 $(OUTDIR)/test-%: $(OBJDIR)/tests/test-%.o $(OUTDIR)/$(LIB_SHARED_FULL)
 	$(CC) -o $@ $< $(TEST_LDFLAGS)
@@ -335,5 +335,28 @@ ALL_DEPS += $(MAIN_OBJ:.o=.d)
 endif
 
 ifeq ($(filter clean clean-all,$(MAKECMDGOALS)),)
+# Which copy the vendored objects under OBJDIR were built from.
+#
+# Object paths are fixed regardless of YAMLGLIB_DIR / CRISPY_DIR, so switching copies leaves
+# objects -- and .d files -- describing the other one.  A stale .d naming
+# a source that no longer exists makes make fail during graph
+# construction with "No rule to make target", before any recipe could
+# have cleaned it up.  Hence a parse-time check rather than a rule:
+# `-include' of the .d files happens at parse time too, and this has to
+# win that race.
+_yaml-glib_stamp := $(OBJDIR)/deps/.yaml-glib-dir
+_yaml-glib_prev := $(shell cat $(_yaml-glib_stamp) 2>/dev/null)
+ifneq ($(_yaml-glib_prev),$(YAMLGLIB_DIR))
+$(shell rm -rf $(OBJDIR)/deps/yaml-glib)
+$(shell mkdir -p $(dir $(_yaml-glib_stamp)) && printf '%s' '$(YAMLGLIB_DIR)' > $(_yaml-glib_stamp))
+endif
+
+_crispy_stamp := $(OBJDIR)/deps/.crispy-dir
+_crispy_prev := $(shell cat $(_crispy_stamp) 2>/dev/null)
+ifneq ($(_crispy_prev),$(CRISPY_DIR))
+$(shell rm -rf $(OBJDIR)/deps/crispy)
+$(shell mkdir -p $(dir $(_crispy_stamp)) && printf '%s' '$(CRISPY_DIR)' > $(_crispy_stamp))
+endif
+
 -include $(ALL_DEPS)
 endif

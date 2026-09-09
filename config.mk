@@ -134,11 +134,16 @@ CFLAGS_DEPS := $(shell $(PKG_CONFIG) --cflags $(DEPS_REQUIRED) 2>/dev/null)
 LDFLAGS_DEPS := $(shell $(PKG_CONFIG) --libs $(DEPS_REQUIRED) 2>/dev/null)
 
 # ── Crispy integration ───────────────────────────────────────────────
-CRISPY_DIR := deps/crispy
+# `?=', not `:=': bacon compiles crispy's and yaml-glib's sources into
+# libbacon rather than linking their archives, so an embedder shipping
+# its own copies gets two of every crispy_* and yaml_* symbol in one
+# binary.  Set these on the make command line to point at the canonical
+# checkout; the default keeps a standalone clone on the submodules.
+CRISPY_DIR ?= deps/crispy
 CRISPY_CFLAGS := -I$(CRISPY_DIR)/src -DCRISPY_COMPILATION
 
 # ── yaml-glib integration ───────────────────────────────────────────
-YAMLGLIB_DIR := deps/yaml-glib
+YAMLGLIB_DIR ?= deps/yaml-glib
 YAMLGLIB_CFLAGS := -I$(YAMLGLIB_DIR)/src
 
 # ── Include paths ────────────────────────────────────────────────────

@@ -5,7 +5,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 # ── Source dependencies on generated headers ─────────────────────────
-$(LIB_OBJS) $(MAIN_OBJ): src/bacon-version.h deps/crispy/src/crispy-version.h
+$(LIB_OBJS) $(MAIN_OBJ): src/bacon-version.h $(CRISPY_DIR)/src/crispy-version.h
 
 # ── Object file compilation ──────────────────────────────────────────
 
@@ -50,17 +50,17 @@ $(OBJDIR)/tests/%.o: tests/%.c | $(OBJDIR)
 
 # ── Dependency compilation: yaml-glib ────────────────────────────────
 
-$(OBJDIR)/deps/yaml-glib/src/%.o: deps/yaml-glib/src/%.c | $(OBJDIR)
+$(OBJDIR)/deps/yaml-glib/src/%.o: $(YAMLGLIB_DIR)/src/%.c | $(OBJDIR)
 	@$(MKDIR_P) $(dir $@)
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
 # ── Dependency compilation: crispy ───────────────────────────────────
 
-$(OBJDIR)/deps/crispy/src/interfaces/%.o: deps/crispy/src/interfaces/%.c deps/crispy/src/crispy-version.h | $(OBJDIR)
+$(OBJDIR)/deps/crispy/src/interfaces/%.o: $(CRISPY_DIR)/src/interfaces/%.c $(CRISPY_DIR)/src/crispy-version.h | $(OBJDIR)
 	@$(MKDIR_P) $(dir $@)
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
-$(OBJDIR)/deps/crispy/src/core/%.o: deps/crispy/src/core/%.c deps/crispy/src/crispy-version.h | $(OBJDIR)
+$(OBJDIR)/deps/crispy/src/core/%.o: $(CRISPY_DIR)/src/core/%.c $(CRISPY_DIR)/src/crispy-version.h | $(OBJDIR)
 	@$(MKDIR_P) $(dir $@)
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
@@ -148,7 +148,7 @@ src/bacon-version.h: src/bacon-version.h.in config.mk
 		$< > $@
 
 # Crispy version header
-deps/crispy/src/crispy-version.h: deps/crispy/src/crispy-version.h.in
+$(CRISPY_DIR)/src/crispy-version.h: $(CRISPY_DIR)/src/crispy-version.h.in
 	sed \
 		-e 's|@CRISPY_VERSION_MAJOR@|0|g' \
 		-e 's|@CRISPY_VERSION_MINOR@|2|g' \
@@ -198,12 +198,12 @@ $(OUTDIR)/modules:
 clean:
 	rm -rf $(BUILDDIR)/$(BUILD_TYPE)
 	rm -f src/bacon-version.h
-	rm -f deps/crispy/src/crispy-version.h
+	rm -f $(CRISPY_DIR)/src/crispy-version.h
 
 clean-all:
 	rm -rf $(BUILDDIR)
 	rm -f src/bacon-version.h
-	rm -f deps/crispy/src/crispy-version.h
+	rm -f $(CRISPY_DIR)/src/crispy-version.h
 
 # ── Installation rules ───────────────────────────────────────────────
 
@@ -284,3 +284,7 @@ uninstall:
 	rm -f $(DESTDIR)$(GIRDIR)/$(GIR_FILE)
 	rm -f $(DESTDIR)$(TYPELIBDIR)/$(TYPELIB_FILE)
 	rm -rf $(DESTDIR)$(MODULEDIR)
+
+# Always out of date, so the stamps above are re-evaluated every run.
+.PHONY: FORCE
+FORCE:
