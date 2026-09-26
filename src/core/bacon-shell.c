@@ -1040,6 +1040,7 @@ bacon_shell_hash_clear(BaconShell *self)
 
     priv = bacon_shell_get_instance_private(self);
     g_hash_table_remove_all(priv->command_hash);
+    g_clear_pointer(&priv->path_command_names, g_ptr_array_unref);
 }
 
 guint
@@ -8086,6 +8087,20 @@ bacon_shell_notify_directory_changed(BaconShell  *self,
     g_return_if_fail(new_path != NULL);
 
     priv = bacon_shell_get_instance_private(self);
+
+    /* Relative (including empty) PATH entries refer to a new set of files
+     * after cd/pushd/popd. Cached names and resolutions belong to the old cwd. */
+    ensure_path_dirs(priv);
+    if (priv->path_dirs != NULL) {
+        gchar **entry;
+
+        for (entry = priv->path_dirs; *entry != NULL; entry++) {
+            if (!g_path_is_absolute(*entry)) {
+                bacon_shell_hash_clear(self);
+                break;
+            }
+        }
+    }
 
     g_signal_emit(self, signals[SIGNAL_DIRECTORY_CHANGED], 0, new_path);
 

@@ -1459,9 +1459,14 @@ expand_variables_internal(BaconParser      *self,
             continue;
         }
 
-        if (*p == '\\' && (p + 1) < end_ptr && *(p + 1) == '$') {
-            /* Escaped dollar sign */
-            g_string_append_c(result, '$');
+        /* Preserve shell escapes until tokenization.  Skipping the escaped
+         * byte also prevents quotes, backticks and process substitutions
+         * in literal filenames from changing expansion state. */
+        if (*p == '\\' && (p + 1) < end_ptr &&
+            (!in_double_quote || strchr("$`\"\\\n", p[1]) != NULL)) {
+            if (protect || p[1] != '$')
+                g_string_append_c(result, *p);
+            g_string_append_c(result, p[1]);
             p += 2;
             continue;
         }
@@ -2857,6 +2862,13 @@ bacon_parser_expand_braces(BaconParser  *self,
     in_double_quote = FALSE;
 
     while (p < end) {
+        /* Escaped braces and quotes are literal through this pass. */
+        if (*p == '\\' && !in_single_quote && p + 1 < end) {
+            g_string_append_len(result, p, 2);
+            p += 2;
+            continue;
+        }
+
         /*
          * Quote state, tracked the way bacon_parser_expand_variables()
          * and expand_tilde() already track it.  This expander tracked

@@ -517,6 +517,41 @@ test_consume_interrupt_idle(void)
 	g_assert_false(bacon_shell_consume_interrupt());
 }
 
+/* A cached absolute fallback must not hide the new cwd's command when
+ * PATH contains a relative entry. Completion must follow the same change. */
+static void
+test_relative_path_chdir(HotpathFixture *fixture, gconstpointer data)
+{
+    g_autofree gchar *fallback = g_build_filename(fixture->directory, "b", NULL);
+    g_autofree gchar *path = g_strconcat(":", fallback, NULL);
+    g_autofree gchar *resolved = NULL;
+    GPtrArray *names;
+
+    (void)data;
+    bacon_environment_set(bacon_shell_get_environment(fixture->shell), "PATH", path);
+    resolved = bacon_shell_find_in_path(fixture->shell, "other");
+    g_assert_true(g_str_has_prefix(resolved, fallback));
+    names = bacon_shell_list_path_commands(fixture->shell);
+    g_assert_cmpuint(names->len, ==, 1);
+    g_assert_cmpstr(g_ptr_array_index(names, 0), ==, "other");
+    write_exec("a/other");
+    g_assert_cmpint(bacon_shell_execute_line(fixture->shell, "cd a"), ==, 0);
+    g_clear_pointer(&resolved, g_free);
+    resolved = bacon_shell_find_in_path(fixture->shell, "other");
+    g_assert_cmpstr(resolved, ==, "./other");
+    names = bacon_shell_list_path_commands(fixture->shell);
+    g_assert_cmpuint(names->len, ==, 2);
+    g_assert_cmpint(g_unlink("other"), ==, 0);
+    g_assert_cmpint(bacon_shell_execute_line(fixture->shell, "cd .."), ==, 0);
+    names = bacon_shell_list_path_commands(fixture->shell);
+    g_assert_cmpuint(names->len, ==, 1);
+
+    write_exec("cwd-tool");
+    g_assert_cmpint(bacon_shell_execute_line(fixture->shell, "hash -r"), ==, 0);
+    names = bacon_shell_list_path_commands(fixture->shell);
+    g_assert_cmpuint(names->len, ==, 2);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -560,5 +595,7 @@ main(int argc, char **argv)
 	g_test_add_func("/hotpath/interrupt/consume-idle",
 	                test_consume_interrupt_idle);
 
+	g_test_add("/hotpath/hash/relative-path-chdir", HotpathFixture, NULL,
+	           setup, test_relative_path_chdir, teardown);
 	return g_test_run();
 }

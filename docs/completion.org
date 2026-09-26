@@ -10,7 +10,7 @@ For shell arguments other than =cd=, Bacon runs =bash -c=, sources =/usr/share/b
 
 On Fedora, this requires =bash=, =bash-completion=, and =git= with its completion script installed. Bash must be discoverable through the process =PATH=. The bridge loads the system completion framework rather than starting an interactive Bash session or sourcing =~/.bashrc=. If Bash or its completion provider is unavailable, or the provider returns no matching candidates, Bacon falls back to native filename completion. =cd= uses native directory and CDPATH completion instead.
 
-The =test-bash-completion= integration suite verifies the exact Git candidate and the resulting Readline buffer and cursor after completion. It runs under =make test= and explicitly skips when Bash, Git, or the system Git completion script is unavailable. It does not execute =git submodule update= or change submodules.
+The =test-bash-completion= integration suite verifies the exact Git candidate and the resulting Readline buffer and cursor after completion. It runs under =make test= and explicitly skips when Bash, Git, or the system Git completion script is unavailable. It does not execute =git submodule update= or change submodules. Filename tests initialize and stage a file only in a private temporary repository.
 
 * Directory Suffixes
 
@@ -27,3 +27,41 @@ Shell argument completion uses command-specific Bash completion when available a
 C type prefixes at command position, such as =GA<Tab>=, still offer C types. Inside an already detected C expression, such as =int x = GA<Tab>=, completion continues to use C symbols.
 
 Standalone =--= and long options such as =--show-ends= remain shell arguments. A command such as =cat -- /dev/null= no longer selects C completion or invokes GCC in script/interactive dispatch. See [[file:parser-audit.org][Parser audit]] for the remaining ambiguity and completion limitations.
+
+* Quoting and Executable Paths
+
+Native filename completion inserts shell-safe text. Spaces, tabs, quotes,
+backslashes, glob characters, braces, dollar signs, backticks and shell
+operators remain literal filename characters when the completed line runs.
+Literal newlines are quoted rather than written as backslash continuations.
+Already escaped, single-quoted, double-quoted and mixed prefixes can be
+completed, including nested directories and text before the cursor. Completed
+quotes are balanced so that Enter can execute the line; typing a child name
+after a completed directory and pressing Tab again remains supported.
+
+An unquoted =~/= searches the home directory and remains expandable. A quoted
+or escaped tilde searches a literal directory named =~=. CDPATH completion
+uses the same dot-path exclusions as =cd= and quotes relative matches without
+inserting the CDPATH root.
+
+At command position, =./pro<Tab>= retains =./= and offers executable regular
+files (including symlinks) and directories for further navigation. It excludes
+non-executable files. Argument completion still offers ordinary files. Names
+found through PATH receive the same shell quoting. Changing directories clears
+cached command names and resolutions when PATH has relative or empty entries;
+=hash -r= also refreshes command-name completion after files are added.
+
+The Bash bridge preserves =filenames= and =nospace= options from =complete= and
+changes requested through =compopt=. Filename candidates receive the same
+quoting as native paths. Candidates cross the bridge with NUL delimiters, so
+embedded newlines do not split into separate matches. Providers remain
+responsible for selecting candidates and may have their own filename limits.
+
+=tests/test-completion-quoting.c= checks raw matches, real Readline insertion,
+repeated Tab, common prefixes, cursor placement and execution of completed
+lines. =tests/test-relative-exec.c= checks =./program=, quoting, globs, parent
+paths, directory changes, symlinks, native executables, pipelines, background
+jobs and empty/unset PATH. =tests/test-shell-compat.c= compares escape handling
+against Bash. The Bash integration tests use a private Git index to ensure
+filename matches actually came from the provider, and a private provider to
+check options and newline transport.

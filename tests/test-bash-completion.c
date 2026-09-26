@@ -120,6 +120,116 @@ test_no_completion_execution(void)
 	g_assert_cmpint(g_rmdir(directory), ==, 0);
 }
 
+/* git ls-files completes tracked paths, so native fallback cannot make this pass:
+ * the candidates live in the index and are absent from the filesystem. */
+static void
+test_git_filename_quoting(void)
+{
+    const gchar *prefixes[] = { "ent", "entry\\ s", "'entry s", "\"entry s" };
+    const gchar *expected[] = { "git ls-files -- entry\\ space ", "git ls-files -- entry\\ space ",
+                               "git ls-files -- 'entry space' ", "git ls-files -- \"entry space\" " };
+    g_autofree gchar *cwd = g_get_current_dir();
+    g_autofree gchar *tmp = g_dir_make_tmp("bacon-git-complete-XXXXXX", NULL);
+    g_autofree gchar *git = g_find_program_in_path("git");
+    g_autofree gchar *bash = g_find_program_in_path("bash");
+    g_autoptr(BaconShell) shell = bacon_shell_new(0);
+    const gchar *setup[] = { "git", "-c", "init.templateDir=", "init", "-q", NULL };
+    const gchar *add[] = { "git", "add", "--", "entry space", NULL };
+    const gchar *remove[] = { "/bin/rm", "-r", "--", ".git", NULL };
+    gint status;
+    guint i;
+
+    if (git == NULL || bash == NULL ||
+        !g_file_test("/usr/share/bash-completion/completions/git", G_FILE_TEST_IS_REGULAR)) {
+        g_test_skip("Requires installed Git Bash completion");
+        g_assert_cmpint(g_rmdir(tmp), ==, 0);
+        return;
+    }
+    g_assert_cmpint(g_chdir(tmp), ==, 0);
+    g_assert_true(g_spawn_sync(NULL, (gchar **)setup, NULL, G_SPAWN_SEARCH_PATH,
+                              NULL, NULL, NULL, NULL, &status, NULL));
+    g_assert_cmpint(status, ==, 0);
+    g_assert_true(g_file_set_contents("entry space", "", -1, NULL));
+    g_assert_true(g_spawn_sync(NULL, (gchar **)add, NULL, G_SPAWN_SEARCH_PATH,
+                              NULL, NULL, NULL, NULL, &status, NULL));
+    g_assert_cmpint(status, ==, 0);
+    g_assert_cmpint(g_unlink("entry space"), ==, 0);
+    bacon_tab_complete_init(shell);
+    for (i = 0; i < G_N_ELEMENTS(prefixes); i++) {
+        g_autofree gchar *line = g_strconcat("git ls-files -- ", prefixes[i], NULL);
+        g_autoptr(GPtrArray) results = bacon_tab_complete_generate(line, strlen(line), shell);
+
+        g_assert_nonnull(results);
+        g_assert_cmpuint(results->len, ==, 1);
+        g_assert_cmpstr(g_ptr_array_index(results, 0), ==, "entry space");
+        rl_replace_line(line, 1);
+        rl_point = rl_end;
+        rl_complete(1, '\t');
+        g_assert_cmpstr(rl_line_buffer, ==, expected[i]);
+    }
+    bacon_tab_complete_reset();
+    rl_attempted_completion_function = NULL;
+    rl_replace_line("", 1);
+    /* Only this fixture's newly-created repository is removed. */
+    g_assert_true(g_spawn_sync(NULL, (gchar **)remove, NULL, 0,
+                              NULL, NULL, NULL, NULL, &status, NULL));
+    g_assert_cmpint(status, ==, 0);
+    g_assert_cmpint(g_chdir(cwd), ==, 0);
+    g_assert_cmpint(g_rmdir(tmp), ==, 0);
+}
+
+static void
+test_provider_options(void)
+{
+    g_autofree gchar *tmp = g_dir_make_tmp("bacon-provider-XXXXXX", NULL);
+    g_autofree gchar *directory = g_build_filename(tmp, "completions", NULL);
+    g_autofree gchar *file = g_build_filename(directory, "bacon-test-provider", NULL);
+    g_autofree gchar *old = g_strdup(g_getenv("BASH_COMPLETION_USER_DIR"));
+    g_autofree gchar *bash = g_find_program_in_path("bash");
+    g_autoptr(BaconShell) shell = bacon_shell_new(0);
+    g_autoptr(GPtrArray) results = NULL;
+    const gchar *line = "bacon-test-provider ent";
+
+    if (bash == NULL ||
+        !g_file_test("/usr/share/bash-completion/bash_completion", G_FILE_TEST_IS_REGULAR)) {
+        g_test_skip("Requires bash-completion");
+        g_assert_cmpint(g_rmdir(tmp), ==, 0);
+        return;
+    }
+    g_assert_cmpint(g_mkdir(directory, 0700), ==, 0);
+    g_assert_true(g_file_set_contents(file,
+        "_bacon_test() { COMPREPLY=($'entry\\nline'); compopt +o nospace; }\n"
+        "complete -o filenames -o nospace -F _bacon_test bacon-test-provider\n", -1, NULL));
+    g_setenv("BASH_COMPLETION_USER_DIR", tmp, TRUE);
+    results = bacon_tab_complete_generate(line, strlen(line), shell);
+    g_assert_nonnull(results);
+    g_assert_cmpuint(results->len, ==, 1);
+    g_assert_cmpstr(g_ptr_array_index(results, 0), ==, "entry\nline");
+    bacon_tab_complete_init(shell);
+    rl_replace_line(line, 1);
+    rl_point = rl_end;
+    rl_complete(1, '\t');
+    g_assert_cmpstr(rl_line_buffer, ==, "bacon-test-provider entry'\n'line ");
+    /* A non-filename provider without nospace must receive the normal space. */
+    g_assert_true(g_file_set_contents(file,
+        "_bacon_test() { COMPREPLY=(entry); }\n"
+        "complete -F _bacon_test bacon-test-provider\n", -1, NULL));
+    rl_replace_line(line, 1);
+    rl_point = rl_end;
+    rl_complete(1, '\t');
+    g_assert_cmpstr(rl_line_buffer, ==, "bacon-test-provider entry ");
+    bacon_tab_complete_reset();
+    rl_attempted_completion_function = NULL;
+    rl_replace_line("", 1);
+    if (old != NULL)
+        g_setenv("BASH_COMPLETION_USER_DIR", old, TRUE);
+    else
+        g_unsetenv("BASH_COMPLETION_USER_DIR");
+    g_assert_cmpint(g_unlink(file), ==, 0);
+    g_assert_cmpint(g_rmdir(directory), ==, 0);
+    g_assert_cmpint(g_rmdir(tmp), ==, 0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -140,6 +250,8 @@ main(int argc, char **argv)
 	g_test_add_func("/bash-completion/git-recursive", test_git_recursive);
 	g_test_add_func("/bash-completion/git-command-lists", test_git_command_lists);
 	g_test_add_func("/bash-completion/no-execution", test_no_completion_execution);
+	g_test_add_func("/bash-completion/git-filename-quoting", test_git_filename_quoting);
+	g_test_add_func("/bash-completion/provider-options", test_provider_options);
 	status = g_test_run();
 	rl_instream = stdin;
 	rl_outstream = stdout;

@@ -23,6 +23,14 @@ typedef struct {
 } ShellCase;
 
 static const ShellCase cases[] = {
+    { "escaped-backticks", "printf '%s\\n' \\`printf\\ BAD\\`" },
+    { "escaped-braces", "printf '%s\\n' entry\\{a,b\\}" },
+    { "escaped-double-quote", "v=ok; printf '%s\\n' entry\\\"$v" },
+    { "escaped-single-quote", "v=ok; printf '%s\\n' entry\\'$v" },
+    { "escaped-substitution", "printf '%s\\n' entry\\$\\(printf\\ BAD\\)" },
+    { "double-quoted-escapes", "v=ok; printf '%s\\n' \"\\\"$v\" \"\\`printf BAD\\`\" \"\\$v\"" },
+    { "escaped-backslash-expansion", "v=ok; printf '%s\\n' \\\\$v" },
+
 	{ "empty-arguments", "printf '<%s>\\n' a '' \"\" b" },
 	{ "quoted-concatenation", "printf '<%s>\\n' a''b c\"\"d" },
 	{ "word-before-redirection", "echo file2>/dev/null" },

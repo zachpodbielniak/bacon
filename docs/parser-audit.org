@@ -18,6 +18,7 @@ This audit follows command input through completion, shell/C selection, statemen
 | Completion boundaries | Pipes, lists and leading assignments selected the wrong command | Separators are scanned with quote, escape and parenthesis state; leading assignment words are skipped |
 | C discrimination | Separate detectors disagreed on =--flag= and treated standalone =--= as decrement | Shell and completion share the heuristic; whitespace-separated =--=/=++= stays shell syntax |
 | Completion bridge quoting | Command names were interpolated unquoted into the Bash script | Command names are quoted alongside the existing quoted words and line |
+| Escaped filename syntax | Escaped backticks and braces could still expand; escaped quotes could change expansion state | Expansion passes preserve escapes until tokenization, with Bash comparison and completion-to-execution regressions |
 | Empty arguments | =printf '<%s>\n' a '' b= lost the middle argument | Quoted presence is tracked independently of decoded word length |
 | Quoted positional arguments | ="$@"= collapsed parameters into one string | Each parameter keeps its own word, including empty values; no parameters yields no standalone word |
 | Expansion data | Semicolons, quotes and backslashes in values became syntax or broke parsing | The execution-specific expander escapes inserted data for the tokenizer; unquoted IFS splitting and globbing still apply |
@@ -55,7 +56,7 @@ Recognizing =9>file= is insufficient if builtin execution cannot save an initial
 These are not claims of Bash parity. The wider language implementation still needs a grammar/word representation audit beyond the regression matrix above.
 
 - A token carries a single glob-eligibility flag rather than per-character quote provenance; mixing quoted and unquoted glob metacharacters within one word needs finer representation.
-- Completion's word extraction and Bash word splitting are not a complete implementation of Bash =COMP_WORDBREAKS=, arbitrary quoting, backticks or every compound-command context. The command-boundary fix covers the tested list/pipe/substitution contexts.
+- Completion handles escaped, single-quoted, double-quoted and mixed filename prefixes, but is not a complete implementation of Bash =COMP_WORDBREAKS=, backtick command contexts or every compound-command context. Bash providers retain their own candidate-generation limits.
 - C type names and shell command names can still collide. Full ambiguity resolution needs namespace-aware policy across script, interactive and completion paths.
 - Compound commands have separate parsing and redirection paths. Full syntax validation, dynamic descriptor words, Bash's complete redirection grammar and expansion timing across pipelines are not certified by the simple-command tests.
 - Assignment-value expansion and adjacent expansions still use a serialized-word representation rather than a complete Bash word AST; the ordinary-argument splitting regressions do not certify all assignment/array contexts.
@@ -70,4 +71,4 @@ make tests
 ./build/release/test-c-repl
 #+end_src
 
-=make tests= is an alias of =make test=. Fedora build packages are =gcc=, =make=, =pkgconf-pkg-config=, =glib2-devel=, =readline-devel=, =json-glib-devel= and =libyaml-devel=. Completion integration additionally requires =bash=, =bash-completion= and Git's installed completion provider. No Git operation is executed by completion regressions.
+=make tests= is an alias of =make test=. Fedora build packages are =gcc=, =make=, =pkgconf-pkg-config=, =glib2-devel=, =readline-devel=, =json-glib-devel= and =libyaml-devel=. Completion integration additionally requires =bash=, =bash-completion= and Git's installed completion provider. Completion does not execute the requested Git command; the filename regression setup creates an index in a private temporary repository.

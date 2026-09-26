@@ -13,9 +13,11 @@
 #include "../module/bacon-module-manager.h"
 #include "../boxed/bacon-completion.h"
 
+#include <gio/gio.h>
 #include <stdio.h>
 #include <readline/readline.h>
 #include <string.h>
+#include <unistd.h>
 #include <sys/stat.h>
 #include <dirent.h>
 
@@ -27,19 +29,22 @@ static BaconShell *_complete_shell = NULL;
  * Completion source tracking for space-append behavior.
  * Set by bacon_tab_complete_generate(), read by readline_generator().
  *
- * NONE:  commands, variables, keywords — readline appends space
- * FILES: file/directory completions — readline uses filename behavior
- *        (appends / for dirs, suppresses trailing space)
- * BASH:  bash programmable completion — suppress append, results
- *        already include trailing spaces where appropriate
+ * NONE: variables and C symbols; COMMANDS: shell-quoted command names.
+ * FILES: native paths, with directory suffixes already supplied.
+ * BASH: provider text; BASH_FILES: raw paths needing shell quoting.
+ * Bash providers also supply nospace policy through their completion spec.
  */
 typedef enum {
     COMPLETE_SOURCE_NONE,
+    COMPLETE_SOURCE_COMMANDS,
     COMPLETE_SOURCE_FILES,
-    COMPLETE_SOURCE_BASH
+    COMPLETE_SOURCE_BASH,
+    COMPLETE_SOURCE_BASH_FILES
 } CompleteSource;
 
 static CompleteSource _gen_source = COMPLETE_SOURCE_NONE;
+static gboolean _gen_bash_nospace;
+static gboolean _gen_expand_tilde;
 
 /* ---- Shell keyword lists ---- */
 
@@ -225,22 +230,114 @@ extract_word(const gchar *line,
         return g_strdup("");
     }
 
-    /* Walk backward from cursor to find word start */
-    start = cursor_pos;
-    while (start > 0) {
-        guchar c;
+    /* Scan forwards: escaped separators and spaces inside quotes belong
+     * to the same shell word, even while the quote is unfinished. */
+    {
+        guint i;
+        gchar quote = 0;
 
-        c = (guchar)line[start - 1];
-        if (c == ' ' || c == '\t' || c == '|' ||
-            c == ';' || c == '&' || c == '(' ||
-            c == ')' || c == '<' || c == '>' ||
-            c == '`' || c == '\n')
-            break;
-        start--;
+        start = completion_command_start(line, cursor_pos);
+        for (i = start; i < cursor_pos; i++) {
+            gchar c = line[i];
+
+            if (c == '\\' && quote != '\'' && i + 1 < cursor_pos) {
+                if (quote == 0 || strchr("$`\"\\\n", line[i + 1]) != NULL)
+                    i++;
+                continue;
+            }
+            if (quote != 0) {
+                if (c == quote)
+                    quote = 0;
+            } else if (c == '\'' || c == '\"') {
+                quote = c;
+            } else if (strchr(" \t\n|;&()<>", c) != NULL) {
+                start = i + 1;
+            }
+        }
     }
 
     *word_start = start;
     return g_strndup(line + start, cursor_pos - start);
+}
+
+/* Remove shell quoting without evaluating substitutions.  Completion must
+ * never execute text while trying to locate a filename. */
+static char *
+completion_dequote(char *text, int quote_char)
+{
+    GString *result = g_string_new(NULL);
+    gchar quote = 0;
+    const gchar *p;
+
+    (void)quote_char;
+    for (p = text; *p != '\0'; p++) {
+        if (*p == '\\' && quote != '\'' && p[1] != '\0' &&
+            (quote == 0 || strchr("$`\"\\\n", p[1]) != NULL)) {
+            p++;
+            if (*p != '\n')
+                g_string_append_c(result, *p);
+        } else if (quote != 0 && *p == quote) {
+            quote = 0;
+        } else if (quote == 0 && (*p == '\'' || *p == '\"')) {
+            quote = *p;
+        } else {
+            g_string_append_c(result, *p);
+        }
+    }
+    return g_string_free(result, FALSE);
+}
+
+static int
+completion_char_is_quoted(char *text, int index)
+{
+    gint i;
+    gchar quote = 0;
+
+    for (i = 0; i < index; i++) {
+        if (text[i] == '\\' && quote != '\'' && text[i + 1] != '\0' &&
+            (quote == 0 || strchr("$`\"\\\n", text[i + 1]) != NULL)) {
+            if (++i == index)
+                return 1;
+        } else if (quote != 0) {
+            if (text[i] == quote)
+                quote = 0;
+        } else if (text[i] == '\'' || text[i] == '\"') {
+            quote = text[i];
+        }
+    }
+    return quote != 0;
+}
+
+static char *
+completion_quote(char *text, int match_type, char *quote_char)
+{
+    GString *result = g_string_new(NULL);
+    const gchar *p;
+    gchar quote = *quote_char;
+
+    (void)match_type;
+    /* Supply balanced syntax ourselves, including for directory matches. */
+    if (quote != 0)
+        g_string_append_c(result, quote);
+    for (p = text; *p != '\0'; p++) {
+        if (quote == '\'') {
+            if (*p == '\'')
+                g_string_append(result, "'\\''");
+            else
+                g_string_append_c(result, *p);
+        } else if (quote == 0 && *p == '\n') {
+            g_string_append(result, "'\n'");
+        } else {
+            if ((quote == '\"' && strchr("$`\"\\", *p) != NULL) ||
+                (quote == 0 && strchr(" \t\r\\\"'`$&;|<>(){}[]*?!#~", *p) != NULL &&
+                 !(*p == '~' && p == text && _gen_expand_tilde)))
+                g_string_append_c(result, '\\');
+            g_string_append_c(result, *p);
+        }
+    }
+    if (quote != 0)
+        g_string_append_c(result, quote);
+    return g_string_free(result, FALSE);
 }
 
 /* ---- Context detection ---- */
@@ -549,7 +646,8 @@ complete_variables(GPtrArray  *results,
  */
 static void
 complete_files(GPtrArray   *results,
-               const gchar *prefix)
+               const gchar *prefix,
+               gboolean     executables_only)
 {
     gchar *dir_part;
     gchar *file_part;
@@ -569,7 +667,7 @@ complete_files(GPtrArray   *results,
     }
 
     /* Expand tilde in dir_part */
-    if (dir_part[0] == '~') {
+    if (_gen_expand_tilde && dir_part[0] == '~') {
         const gchar *home;
 
         home = g_get_home_dir();
@@ -608,7 +706,16 @@ complete_files(GPtrArray   *results,
 
             /* Classify the resolved path, following directory symlinks. */
             full = g_build_filename(expanded_dir, ent->d_name, NULL);
-            suffix = stat(full, &st) == 0 && S_ISDIR(st.st_mode) ? "/" : "";
+            if (stat(full, &st) != 0) {
+                if (executables_only)
+                    continue;
+                suffix = "";
+            } else {
+                if (executables_only && !S_ISDIR(st.st_mode) &&
+                    (!S_ISREG(st.st_mode) || access(full, X_OK) != 0))
+                    continue;
+                suffix = S_ISDIR(st.st_mode) ? "/" : "";
+            }
             completion = g_strconcat(slash != NULL ? dir_part : "",
                                      ent->d_name, suffix, NULL);
             g_ptr_array_add(results, completion);
@@ -869,7 +976,7 @@ complete_directories_only(GPtrArray   *results,
     }
 
     /* Expand tilde */
-    if (dir_part[0] == '~') {
+    if (_gen_expand_tilde && dir_part[0] == '~') {
         const gchar *home;
 
         home = g_get_home_dir();
@@ -990,7 +1097,6 @@ split_comp_words(const gchar *line,
  * @line: the full command line
  * @cursor_pos: byte offset of cursor
  * @cmd_name: the command being completed for
- * @prefix: the word being completed
  *
  * Shells out to bash to leverage its programmable completion system.
  * This gives us completions for ssh (hostnames), git (subcommands,
@@ -1001,22 +1107,21 @@ static void
 complete_via_bash(GPtrArray   *results,
                   const gchar *line,
                   guint        cursor_pos,
-                  const gchar *cmd_name,
-                  const gchar *prefix)
+                  const gchar *cmd_name)
 {
     gchar **comp_words;
     gint comp_cword;
     GString *script;
     GString *words_str;
-    gchar *std_out = NULL;
-    gchar **lines_arr;
-    gchar **iter;
+    const gchar *std_out;
+    const gchar *candidate;
+    gsize output_length;
+    g_autoptr(GSubprocess) child = NULL;
+    g_autoptr(GBytes) output = NULL;
     gchar *child_argv[4];
 	g_autofree gchar *quoted_cmd = g_shell_quote(cmd_name);
-    gboolean ok;
-    gint status = 0;
     gint i;
-    gsize prefix_len;
+    gboolean filenames;
 
     comp_words = split_comp_words(line, cursor_pos, &comp_cword);
 
@@ -1036,7 +1141,7 @@ complete_via_bash(GPtrArray   *results,
      *  2. Loads the completion spec for the command
      *  3. Sets COMP_WORDS, COMP_CWORD, COMP_LINE, COMP_POINT
      *  4. Looks up and calls the registered completion function
-     *  5. Prints COMPREPLY entries one per line
+     *  5. Prints filename/nospace metadata and NUL-delimited candidates
      */
     script = g_string_new(NULL);
     g_string_append(script,
@@ -1044,10 +1149,20 @@ complete_via_bash(GPtrArray   *results,
     g_string_append_printf(script,
 		"_completion_loader %s 2>/dev/null; ", quoted_cmd);
     g_string_append_printf(script,
-        "_func=$(complete -p %s 2>/dev/null | "
-		"sed -n 's/.*-F \\([^ ]*\\).*/\\1/p'); ", quoted_cmd);
+        "_spec=$(complete -p %s 2>/dev/null); ", quoted_cmd);
     g_string_append(script,
-        "[ -z \"$_func\" ] && exit 1; ");
+        "_func=$(printf '%s' \"$_spec\" | sed -n 's/.*-F \\([^ ]*\\).*/\\1/p'); "
+        "[ -z \"$_func\" ] && exit 1; "
+        "_bacon_filenames=0; _bacon_nospace=0; "
+        "case \" $_spec \" in *' -o filenames '*) _bacon_filenames=1;; esac; "
+        "case \" $_spec \" in *' -o nospace '*) _bacon_nospace=1;; esac; "
+        /* compopt normally fails outside interactive completion. Capture
+         * the two insertion options that providers change dynamically. */
+        "compopt() { local mode arg; mode=-o; for arg; do "
+        "case $arg in -o|+o) mode=$arg;; "
+        "filenames) if [[ $mode == -o ]]; then _bacon_filenames=1; else _bacon_filenames=0; fi;; "
+        "nospace) if [[ $mode == -o ]]; then _bacon_nospace=1; else _bacon_nospace=0; fi;; "
+        "esac; done; return 0; }; ");
     {
         g_autofree gchar *quoted_line = g_shell_quote(line);
         g_autofree gchar *quoted_cur = NULL;
@@ -1074,7 +1189,8 @@ complete_via_bash(GPtrArray   *results,
 			quoted_cmd, quoted_cur, quoted_prev);
     }
     g_string_append(script,
-        "printf '%s\\n' \"${COMPREPLY[@]}\"");
+        "printf 'BACON:%s:%s\\0' \"$_bacon_filenames\" \"$_bacon_nospace\"; "
+        "printf '%s\\0' \"${COMPREPLY[@]}\"");
 
     g_string_free(words_str, TRUE);
     g_strfreev(comp_words);
@@ -1084,27 +1200,40 @@ complete_via_bash(GPtrArray   *results,
     child_argv[2] = script->str;
     child_argv[3] = NULL;
 
-    ok = g_spawn_sync(NULL, child_argv, NULL,
-                      G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
-                      NULL, NULL, &std_out, NULL, &status, NULL);
-
+    child = g_subprocess_newv((const gchar * const *)child_argv,
+                             G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+                             G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL);
     g_string_free(script, TRUE);
-
-    if (!ok || std_out == NULL || std_out[0] == '\0') {
-        g_free(std_out);
+    if (child == NULL ||
+        !g_subprocess_communicate(child, NULL, NULL, &output, NULL, NULL) ||
+        !g_subprocess_get_successful(child))
         return;
+
+    /* Read binary output with a length: filenames may contain newlines. */
+    std_out = g_bytes_get_data(output, &output_length);
+    if (output_length < 10 || memcmp(std_out, "BACON:", 6) != 0 ||
+        (std_out[6] != '0' && std_out[6] != '1') || std_out[7] != ':' ||
+        (std_out[8] != '0' && std_out[8] != '1') || std_out[9] != '\0')
+        return;
+    filenames = std_out[6] == '1';
+    _gen_bash_nospace = std_out[8] == '1';
+    for (candidate = std_out + 10; candidate < std_out + output_length;
+         candidate += strlen(candidate) + 1) {
+        if (memchr(candidate, '\0', std_out + output_length - candidate) == NULL)
+            break;
+        if (*candidate == '\0')
+            continue;
+        if (filenames && !g_str_has_suffix(candidate, "/") &&
+            g_file_test(candidate, G_FILE_TEST_IS_DIR)) {
+            g_autofree gchar *directory = g_strconcat(candidate, "/", NULL);
+
+            add_if_prefix(results, directory, "", 0);
+        } else {
+            add_if_prefix(results, candidate, "", 0);
+        }
     }
-
-    prefix_len = strlen(prefix);
-    lines_arr = g_strsplit(std_out, "\n", -1);
-    g_free(std_out);
-
-    for (iter = lines_arr; *iter != NULL; iter++) {
-        if ((*iter)[0] != '\0')
-            add_if_prefix(results, *iter, prefix, prefix_len);
-    }
-
-    g_strfreev(lines_arr);
+    if (results->len > 0)
+        _gen_source = filenames ? COMPLETE_SOURCE_BASH_FILES : COMPLETE_SOURCE_BASH;
 }
 
 /**
@@ -1118,14 +1247,31 @@ get_command_name(const gchar *line)
 {
     const gchar *p;
     const gchar *start;
+    gchar quote = 0;
+    g_autofree gchar *raw = NULL;
 
     p = line;
     while (*p == ' ' || *p == '\t') p++;
     start = p;
-    while (*p != '\0' && *p != ' ' && *p != '\t') p++;
+    while (*p != '\0') {
+        if (*p == '\\' && quote != '\'' && p[1] != '\0') {
+            p += 2;
+            continue;
+        }
+        if (quote != 0) {
+            if (*p == quote)
+                quote = 0;
+        } else if (*p == '\'' || *p == '\"') {
+            quote = *p;
+        } else if (g_ascii_isspace(*p)) {
+            break;
+        }
+        p++;
+    }
     if (p == start)
         return NULL;
-    return g_strndup(start, (gsize)(p - start));
+    raw = g_strndup(start, (gsize)(p - start));
+    return completion_dequote(raw, 0);
 }
 
 /* ---- Public API: generate completions ---- */
@@ -1161,10 +1307,17 @@ bacon_tab_complete_generate(const gchar *line,
     _gen_source = COMPLETE_SOURCE_NONE;
 
     ctx = bacon_tab_complete_detect_context(line, cursor_pos, &word_start);
-    prefix = g_strndup(line + word_start, cursor_pos - word_start);
+    {
+        g_autofree gchar *raw = g_strndup(line + word_start, cursor_pos - word_start);
+
+        prefix = completion_dequote(raw, 0);
+    }
+
+    _gen_expand_tilde = line[word_start] == '~';
 
     switch (ctx) {
     case BACON_COMPLETE_COMMAND:
+        _gen_source = COMPLETE_SOURCE_COMMANDS;
         complete_commands(results, prefix, shell);
         /* Bacon is a hybrid shell — C functions are valid at command position */
         complete_c_funcs(results, prefix);
@@ -1172,7 +1325,7 @@ bacon_tab_complete_generate(const gchar *line,
         if (strchr(prefix, '/') != NULL || prefix[0] == '~' ||
             prefix[0] == '.')
         {
-            complete_files(results, prefix);
+            complete_files(results, prefix, TRUE);
             _gen_source = COMPLETE_SOURCE_FILES;
         }
         break;
@@ -1185,8 +1338,8 @@ bacon_tab_complete_generate(const gchar *line,
             if (cmd_name != NULL && g_strcmp0(cmd_name, "cd") == 0) {
                 /* cd: only complete directories + search CDPATH */
                 complete_directories_only(results, prefix);
-                /* CDPATH for any prefix that isn't absolute or ~/ */
-                if (prefix[0] != '/' && prefix[0] != '~')
+                /* Match cd's exclusion of absolute, tilde and dot paths. */
+                if (prefix[0] != '/' && prefix[0] != '~' && prefix[0] != '.')
                     complete_cdpath(results, prefix, shell);
                 _gen_source = COMPLETE_SOURCE_FILES;
             } else {
@@ -1197,18 +1350,16 @@ bacon_tab_complete_generate(const gchar *line,
                  */
                 if (cmd_name != NULL)
 					complete_via_bash(results, command_line, cursor_pos - command_start,
-                                     cmd_name, prefix);
+                                     cmd_name);
 
-                if (results->len > 0) {
-                    _gen_source = COMPLETE_SOURCE_BASH;
-                } else {
+                if (results->len == 0) {
                     /*
                      * Fall back to file completion only when bash's
                      * programmable completion didn't produce results.
                      * Commands with registered completions handle
                      * file arguments themselves (e.g. git add).
                      */
-                    complete_files(results, prefix);
+                    complete_files(results, prefix, FALSE);
                     _gen_source = COMPLETE_SOURCE_FILES;
                 }
             }
@@ -1228,7 +1379,7 @@ bacon_tab_complete_generate(const gchar *line,
         complete_c_funcs(results, prefix);
         /* Also complete files for #include etc. */
         if (strchr(prefix, '/') != NULL || prefix[0] == '.') {
-            complete_files(results, prefix);
+            complete_files(results, prefix, FALSE);
             _gen_source = COMPLETE_SOURCE_FILES;
         }
         break;
@@ -1271,6 +1422,7 @@ bacon_tab_complete_generate(const gchar *line,
 
 static gint _gen_index;
 static GPtrArray *_gen_results;
+static guint _gen_replacement_start;
 
 /**
  * readline_generator:
@@ -1306,22 +1458,43 @@ readline_generator(const char *text,
         switch (_gen_source) {
         case COMPLETE_SOURCE_FILES:
             /*
-             * Keep filename handling, but candidates already mark
-             * directories (including paths only resolvable via CDPATH).
-             * Suppress the automatic space so paths can be continued.
+             * Quote filenames, but do not ask Readline to stat the quoted
+             * spelling or append another directory slash. Candidates already
+             * include suffixes, including directories resolved via CDPATH.
              */
-            rl_filename_completion_desired = 1;
+            rl_filename_completion_desired = 0;
+            rl_full_quoting_desired = 1;
             rl_completion_suppress_append = 1;
+            break;
+
+        case COMPLETE_SOURCE_BASH_FILES:
+            rl_filename_completion_desired = 0;
+            rl_full_quoting_desired = 1;
+            rl_completion_suppress_append = _gen_bash_nospace ||
+                (_gen_results != NULL && _gen_results->len == 1 &&
+                 g_str_has_suffix(g_ptr_array_index(_gen_results, 0), "/"));
             break;
 
         case COMPLETE_SOURCE_BASH:
             /*
-             * Bash programmable completion: results already
-             * include trailing spaces where appropriate.
-             * Suppress readline's own space to avoid doubling.
+             * Respect the provider's nospace setting and avoid doubling
+             * spaces already supplied by providers such as Git.
              */
             rl_filename_completion_desired = 0;
-            rl_completion_suppress_append = 1;
+            rl_completion_suppress_append = _gen_bash_nospace;
+            if (_gen_results != NULL && _gen_results->len == 1) {
+                const gchar *candidate = g_ptr_array_index(_gen_results, 0);
+                gsize length = strlen(candidate);
+
+                if (length > 0 && g_ascii_isspace(candidate[length - 1]))
+                    rl_completion_suppress_append = 1;
+            }
+            break;
+
+        case COMPLETE_SOURCE_COMMANDS:
+            rl_filename_completion_desired = 0;
+            rl_full_quoting_desired = 1;
+            rl_completion_suppress_append = 0;
             break;
 
         case COMPLETE_SOURCE_NONE:
@@ -1340,7 +1513,25 @@ readline_generator(const char *text,
         return NULL;
 
     /* Readline takes ownership of the returned string (must be malloc'd) */
-    return strdup(g_ptr_array_index(_gen_results, _gen_index++));
+    {
+        const gchar *candidate = g_ptr_array_index(_gen_results, _gen_index++);
+        guint word_start;
+        g_autofree gchar *word = extract_word(rl_line_buffer, rl_point, &word_start);
+
+        /* Readline replaces from the last opening quote.  Keep any literal
+         * prefix before it (en'try s), rather than inserting it twice. */
+        if ((_gen_source == COMPLETE_SOURCE_FILES || _gen_source == COMPLETE_SOURCE_BASH_FILES ||
+             _gen_source == COMPLETE_SOURCE_COMMANDS) &&
+            _gen_replacement_start > word_start) {
+            g_autofree gchar *raw = g_strndup(rl_line_buffer + word_start,
+                                             _gen_replacement_start - word_start);
+            g_autofree gchar *prefix = completion_dequote(raw, 0);
+
+            if (g_str_has_prefix(candidate, prefix))
+                candidate += strlen(prefix);
+        }
+        return strdup(candidate);
+    }
 }
 
 /**
@@ -1354,7 +1545,7 @@ readline_completion(const char *text,
                     int         start,
                     int         end)
 {
-    (void)start;
+    _gen_replacement_start = start;
     (void)end;
 
     /* Suppress default filename completion when our generator returns NULL */
@@ -1383,9 +1574,8 @@ bacon_tab_complete_init(BaconShell *shell)
 {
     g_return_if_fail(BACON_IS_SHELL(shell));
 
+    bacon_tab_complete_reset();
     _complete_shell = shell;
-    _gen_results = NULL;
-    _gen_index = 0;
 
     /* Install readline hooks */
     rl_attempted_completion_function = readline_completion;
@@ -1395,7 +1585,13 @@ bacon_tab_complete_init(BaconShell *shell)
      * readline sees words the same way we do.
      */
     rl_completer_word_break_characters =
-        " \t\n|&;()<>\"'`";
+        " \t\n|&;()<>";
+
+    rl_completer_quote_characters = "\"'";
+    rl_filename_quote_characters = " \t\n\r\\\"'`$&;|<>(){}[]*?!#~";
+    rl_filename_quoting_function = completion_quote;
+    rl_filename_dequoting_function = completion_dequote;
+    rl_char_is_quoted_p = completion_char_is_quoted;
 
     /* rl_completion_suppress_append is set dynamically in readline_completion() */
 }
