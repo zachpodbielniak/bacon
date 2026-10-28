@@ -202,6 +202,55 @@ Test files:
 ## Commits
 
 Use Conventional Commits: `feat:`, `fix:`, `docs:`, `chore:`, `test:`, `refactor:`, etc.
+Do not push unless asked, except that a version bump is always pushed with its tag (see
+Versioning).
+
+## Versioning
+
+The version lives in `config.mk` (`VERSION_MAJOR`, `VERSION_MINOR`, `VERSION_MICRO`) and every
+release on master carries an annotated tag `v<MAJOR>.<MINOR>.<MICRO>` (e.g. `v0.1.1`) on the
+commit that sets it. `config.mk` feeds `-DBACON_VERSION*` (so `bacon --version`), the shared
+library's file name and soname.
+
+- **Micro** (+1): every change landing on master that changes what is built: bug fixes, patches,
+  small features, options, polish (`fix`, `perf`, small `feat`, `refactor`). Changes that touch
+  only docs, tests or tooling (`docs`, `test`, `ci`, `chore`) do not bump; they ride with the
+  next release.
+- **Minor** (+1, micro back to 0): a major feature: a new subsystem, a new shell language
+  feature family, a new module hook interface, or anything that breaks compatibility with
+  earlier versions (shell behaviour scripts rely on, module/hook API, public C or GIR API).
+- **Major**: never bumped without asking the user first. It also changes the soname
+  (`libbacon-1.0.so.<MAJOR>`).
+- `API_VERSION` (library/GIR namespace, `1.0`) is separate and not changed by these bumps.
+- `src/bacon-version.h` and `src/main.c` carry `#ifndef` fallbacks used only when the
+  `-D` flags are absent; when bumping, update `BACON_VERSION_STRING` and the fallback
+  `BACON_VERSION_MAJOR/MINOR/MICRO` there too so the header matches `config.mk`.
+
+One bump per landing, the highest kind it contains: a merge that brings in several changes
+bumps once (minor if any is a major feature, else micro).
+
+- **Every landing is released at once.** Each landing on master that changes the build is
+  bumped, tagged and pushed immediately; nothing that changes the build waits on master
+  untagged for a later release.
+- **Merging a branch** (the usual case, from a `trees/` worktree): bump in the merge commit
+  itself, so the tag marks the merge and the branch never carries a version:
+
+  ```bash
+  git merge --no-ff --no-commit feat/x     # resolve conflicts if any
+  $EDITOR config.mk                        # bump VERSION_MINOR or VERSION_MICRO
+  make clean all && make tests             # zero warnings, all suites pass
+  git commit                               # merge message names the new version
+  git tag -a v0.2.0 -m 'v0.2.0'
+  git push origin master v0.2.0
+  ```
+
+  Fast-forward merges have no commit to hold the bump; use `--no-ff`. A merge that lands only
+  docs/tests may fast-forward and is not tagged.
+- **Working directly on master**: bump `config.mk` in the change's own commit (or, for a run of
+  commits, in the last one), then tag that commit and push it with the tag.
+- Tag only a commit whose `config.mk` matches the tag, after `make clean all` and `make tests`
+  pass with zero warnings; never move or delete a pushed tag; a broken release is fixed by the
+  next micro.
 
 ## Scripts
 
