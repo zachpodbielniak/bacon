@@ -158,6 +158,13 @@ LSP_TEST_SRCS  := $(wildcard tests/test-lsp-*.c)
 
 MODULE_DIRS := $(wildcard modules/*)
 
+# The sandbox builtin isolates commands in Linux namespaces (clone(2) flags,
+# mount(2) with MS_* flags); other kernels have no equivalent API, so it is
+# built on Linux only. A FreeBSD sandbox would be its own module, on jails.
+ifneq ($(shell uname -s),Linux)
+MODULE_DIRS := $(filter-out modules/sandbox,$(MODULE_DIRS))
+endif
+
 # ── Object file mappings ─────────────────────────────────────────────
 
 LIB_OBJS := $(patsubst src/%.c,$(OBJDIR)/%.o,$(LIB_SRCS))
