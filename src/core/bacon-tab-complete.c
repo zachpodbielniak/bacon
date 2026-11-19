@@ -21,6 +21,19 @@
 #include <sys/stat.h>
 #include <dirent.h>
 
+/*
+ * rl_full_quoting_desired (quote a match without readline treating it
+ * as a filename: no stat, no appended slash) is new in readline 8.3.
+ * Older readline (Ubuntu 24.04 ships 8.2) has no equivalent switch, so
+ * there the request is dropped and file candidates are inserted
+ * unquoted rather than the build failing.
+ */
+#if defined(RL_READLINE_VERSION) && RL_READLINE_VERSION >= 0x0803
+#define BACON_RL_SET_FULL_QUOTING(v) (rl_full_quoting_desired = (v))
+#else
+#define BACON_RL_SET_FULL_QUOTING(v) ((void)(v))
+#endif
+
 /* ---- Static shell reference for readline callbacks ---- */
 
 static BaconShell *_complete_shell = NULL;
@@ -1463,13 +1476,13 @@ readline_generator(const char *text,
              * include suffixes, including directories resolved via CDPATH.
              */
             rl_filename_completion_desired = 0;
-            rl_full_quoting_desired = 1;
+            BACON_RL_SET_FULL_QUOTING(1);
             rl_completion_suppress_append = 1;
             break;
 
         case COMPLETE_SOURCE_BASH_FILES:
             rl_filename_completion_desired = 0;
-            rl_full_quoting_desired = 1;
+            BACON_RL_SET_FULL_QUOTING(1);
             rl_completion_suppress_append = _gen_bash_nospace ||
                 (_gen_results != NULL && _gen_results->len == 1 &&
                  g_str_has_suffix(g_ptr_array_index(_gen_results, 0), "/"));
@@ -1493,7 +1506,7 @@ readline_generator(const char *text,
 
         case COMPLETE_SOURCE_COMMANDS:
             rl_filename_completion_desired = 0;
-            rl_full_quoting_desired = 1;
+            BACON_RL_SET_FULL_QUOTING(1);
             rl_completion_suppress_append = 0;
             break;
 

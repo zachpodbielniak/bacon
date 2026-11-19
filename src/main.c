@@ -74,7 +74,7 @@
 
 /* Version info */
 #ifndef BACON_VERSION
-#define BACON_VERSION "0.1.0"
+#define BACON_VERSION "0.1.1"
 #endif
 
 /* --- Command-line option variables --- */
