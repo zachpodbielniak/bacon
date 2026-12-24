@@ -10,6 +10,7 @@
 #include <glib.h>
 #include <glib-object.h>
 #include <gio/gio.h>
+#include <locale.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -97,9 +98,11 @@ static gboolean opt_version       = FALSE;
 static gboolean opt_license       = FALSE;
 static gboolean opt_banner        = FALSE;
 
+/* Text is taken as the bytes it is (FILENAME): STRING converts it from the
+ * character set of the locale, and in LANG=C refuses what is not ASCII. */
 static GOptionEntry option_entries[] = {
     {
-        "command", 'c', 0, G_OPTION_ARG_STRING, &opt_command,
+        "command", 'c', 0, G_OPTION_ARG_FILENAME, &opt_command,
         "Execute COMMAND and exit", "COMMAND"
     },
     {
@@ -123,7 +126,7 @@ static GOptionEntry option_entries[] = {
         "Error on undefined variables", NULL
     },
     {
-        "set", 'o', 0, G_OPTION_ARG_STRING, &opt_set_option,
+        "set", 'o', 0, G_OPTION_ARG_FILENAME, &opt_set_option,
         "Set shell option (pipefail, etc.)", "OPTION"
     },
     {
@@ -135,23 +138,23 @@ static GOptionEntry option_entries[] = {
         "Don't read RC files", NULL
     },
     {
-        "gdb", 0, 0, G_OPTION_ARG_STRING, &opt_gdb_script,
+        "gdb", 0, 0, G_OPTION_ARG_FILENAME, &opt_gdb_script,
         "Compile C script with debug symbols and launch under gdb", "SCRIPT"
     },
     {
-        "generate-c", 0, 0, G_OPTION_ARG_STRING, &opt_generate_c,
+        "generate-c", 0, 0, G_OPTION_ARG_FILENAME, &opt_generate_c,
         "Generate intermediate C code and print it", "NAME"
     },
     {
-        "dump-tokens", 0, 0, G_OPTION_ARG_STRING, &opt_dump_tokens,
+        "dump-tokens", 0, 0, G_OPTION_ARG_FILENAME, &opt_dump_tokens,
         "Tokenize and dump tokens (debugging)", "LINE"
     },
     {
-        "dump-ast", 0, 0, G_OPTION_ARG_STRING, &opt_dump_ast,
+        "dump-ast", 0, 0, G_OPTION_ARG_FILENAME, &opt_dump_ast,
         "Parse and dump AST (debugging)", "LINE"
     },
     {
-        "module-dir", 'M', 0, G_OPTION_ARG_STRING, &opt_module_dir,
+        "module-dir", 'M', 0, G_OPTION_ARG_FILENAME, &opt_module_dir,
         "Add module search path", "PATH"
     },
     {
@@ -960,6 +963,10 @@ main(int argc, char **argv)
     BaconShell *shell;
     gint ret = 0;
     gchar **merged_argv = NULL;
+
+	/* What the terminal shows is in its character set.  Only that: numbers
+	 * and sorting stay as they are in every script. */
+	setlocale(LC_CTYPE, "");
 
     /* Merge $BACON_ARGS into argv before option parsing.
      * This allows setting custom parameters when bacon is invoked

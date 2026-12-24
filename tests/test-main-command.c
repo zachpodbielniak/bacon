@@ -20,6 +20,11 @@ typedef struct {
 } CommandCase;
 
 static const CommandCase cases[] = {
+	{ "ascii-locale/utf-8", "C", "-c", "printf '%s\\n' \xc3\xa9", "\xc3\xa9\n" },
+	{ "utf-8-locale/utf-8", "C.UTF-8", "-c", "printf '%s\\n' \xc3\xa9", "\xc3\xa9\n" },
+	/* A file name may be in no character set at all. */
+	{ "ascii-locale/bytes", "C", "-c", "x=\xff\xfe; echo $x", "\xff\xfe\n" },
+	{ "utf-8-locale/bytes", "C.UTF-8", "-c", "x=\xff\xfe; echo $x", "\xff\xfe\n" },
 	/* -i has history, but nobody typed this. */
 	{ "exclamation-mark", "C", "-c", "echo one; echo a!b !! '!e' !e", "one\na!b !! !e !e\n" },
 	{ "interactive-exclamation-mark", "C", "-ic", "echo one; echo a!b !! !e", "one\na!b !! !e\n" }
