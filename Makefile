@@ -51,6 +51,7 @@ LIB_SRCS := \
 	src/module/bacon-module-info.c \
 	src/core/bacon-shell.c \
 	src/core/bacon-parser.c \
+	src/core/bacon-scan.c \
 	src/core/bacon-pipeline.c \
 	src/core/bacon-pipeline-stage.c \
 	src/core/bacon-environment.c \

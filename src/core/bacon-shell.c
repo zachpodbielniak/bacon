@@ -16,6 +16,7 @@
 #include "bacon-pipeline-stage.h"
 #include "bacon-io-context.h"
 #include "bacon-glob.h"
+#include "bacon-scan-private.h"
 #include "bacon-tab-complete.h"
 #include "bacon-c-detect.h"
 #include "../interfaces/bacon-executable.h"
@@ -1205,6 +1206,7 @@ expand_alias(BaconShellPrivate *priv, const gchar *text)
  * try_variable_assignment:
  * @priv: shell private data
  * @text: the (expanded) input line
+ * @count: how many leading words were assignments before expansion
  *
  * Checks if the input is a simple variable assignment (NAME=value).
  * If so, sets the variable in the shell environment and returns %TRUE.
@@ -1350,9 +1352,12 @@ parse_array_literal(const gchar *p, const gchar *end)
  * re-executed unexpanded and gets to see the variable that was just
  * assigned: `FOO=bar; echo $FOO` must print bar, and it cannot if the
  * whole line was expanded before FOO existed.
+ *
+ * @count is how many assignments the source had: an expanded word after
+ * those is the command, even when its value reads "x=1".
  */
 static const gchar *
-assignment_remainder(const gchar *text)
+assignment_remainder(const gchar *text, guint count)
 {
     const gchar *p;
     gboolean     any;
@@ -1377,11 +1382,12 @@ assignment_remainder(const gchar *text)
             p++;
 
         /*
-         * Not an assignment after all -- this is the command word.  Put
+         * Not an assignment after all, or all of them have been passed
+         * -- this is the command word.  Put
          * the cursor back to the start of it, or the caller would be
          * handed `hi` instead of `echo hi`.
          */
-        if (p == id_start || *p != '=') {
+        if (count == 0 || p == id_start || *p != '=') {
             p = word_start;
             break;
         }
@@ -1416,6 +1422,7 @@ assignment_remainder(const gchar *text)
         }
 
         any = TRUE;
+        count--;
 
         while (*p == ' ' || *p == '\t')
             p++;
@@ -1436,7 +1443,7 @@ assignment_remainder(const gchar *text)
 
 static gboolean
 try_variable_assignment(BaconShellPrivate *priv, const gchar *text,
-                        const gchar **rest, GPtrArray *saved)
+                        guint count, const gchar **rest, GPtrArray *saved)
 {
     const gchar *p;
     const gchar *id_start;
@@ -1550,7 +1557,7 @@ try_variable_assignment(BaconShellPrivate *priv, const gchar *text,
                 after++;
             is_prefix = FALSE;
         } else {
-			const gchar *command = assignment_remainder(text);
+			const gchar *command = assignment_remainder(text, count);
 			is_prefix = command != NULL && *command != '\0';
         }
 
@@ -1588,10 +1595,10 @@ try_variable_assignment(BaconShellPrivate *priv, const gchar *text,
          * A prefix may carry several assignments: `A=1 B=2 cmd`.  Peel
          * them off one at a time so each is saved for restoration.
          */
-        if (is_prefix && rest != NULL) {
+        if (is_prefix && rest != NULL && count > 1) {
             const gchar *more = after;
 
-            if (try_variable_assignment(priv, more, rest, saved))
+            if (try_variable_assignment(priv, more, count - 1, rest, saved))
                 return TRUE;
         }
 
@@ -2854,19 +2861,12 @@ find_keyword(const gchar *text,
 
     while (*p != '\0') {
         /* skip quoted strings */
-        if (*p == '\'') {
-            p++;
-            while (*p != '\0' && *p != '\'') p++;
-            if (*p == '\'') p++;
+        if (*p == '\'' || *p == '"') {
+            p = bacon_scan_quoted(p);
             continue;
         }
-        if (*p == '"') {
-            p++;
-            while (*p != '\0' && *p != '"') {
-                if (*p == '\\' && *(p + 1) != '\0') p++;
-                p++;
-            }
-            if (*p == '"') p++;
+        if (bacon_scan_substitution(p, FALSE) != NULL) {
+            p = bacon_scan_substitution(p, FALSE);
             continue;
         }
 
@@ -2912,19 +2912,12 @@ find_matching_keyword(const gchar *text,
 
     while (*p != '\0' && depth > 0) {
         /* skip quotes */
-        if (*p == '\'') {
-            p++;
-            while (*p != '\0' && *p != '\'') p++;
-            if (*p == '\'') p++;
+        if (*p == '\'' || *p == '"') {
+            p = bacon_scan_quoted(p);
             continue;
         }
-        if (*p == '"') {
-            p++;
-            while (*p != '\0' && *p != '"') {
-                if (*p == '\\' && *(p + 1) != '\0') p++;
-                p++;
-            }
-            if (*p == '"') p++;
+        if (bacon_scan_substitution(p, FALSE) != NULL) {
+            p = bacon_scan_substitution(p, FALSE);
             continue;
         }
 
@@ -3018,19 +3011,12 @@ find_keyword_skip_nested_if(const gchar *text,
 
     while (*p != '\0' && p < boundary) {
         /* skip quoted strings */
-        if (*p == '\'') {
-            p++;
-            while (*p != '\0' && *p != '\'') p++;
-            if (*p == '\'') p++;
+        if (*p == '\'' || *p == '"') {
+            p = bacon_scan_quoted(p);
             continue;
         }
-        if (*p == '"') {
-            p++;
-            while (*p != '\0' && *p != '"') {
-                if (*p == '\\' && *(p + 1) != '\0') p++;
-                p++;
-            }
-            if (*p == '"') p++;
+        if (bacon_scan_substitution(p, FALSE) != NULL) {
+            p = bacon_scan_substitution(p, FALSE);
             continue;
         }
 
@@ -3350,96 +3336,61 @@ try_for_command(BaconShell  *self,
     }
 
     /*
-     * Expand the list before splitting it.
+     * Expand and split the list the way a command line is.
      *
      * Compound commands are detected before the expansion pipeline runs,
-     * so this text arrives raw: `for f in *.c` iterated the literal
-     * string "*.c", and `for x in $(cmd)` was split on whitespace into
-     * "$(cmd)" fragments -- "$(echo", "a", "b)" -- rather than being
-     * substituted first.  Expand variables, command substitution and
-     * arithmetic here, then split, then glob each resulting word the way
-     * an ordinary command line would be.
+     * so this text arrives raw.  It was expanded and then cut at every
+     * blank with a pair of quotes taken off afterwards, so "a b" was two
+     * words with a quote on each, and a loop acted on names nobody wrote.
      */
     {
-        BaconShellPrivate *lpriv;
-        gchar *expanded_list;
-
-        lpriv = bacon_shell_get_instance_private(self);
-        expanded_list = bacon_parser_expand_variables(lpriv->parser,
-                                                       list_str, lpriv->env);
-        if (expanded_list != NULL) {
-            g_free(list_str);
-            list_str = expanded_list;
-        }
-    }
-
-    {
-        gchar **raw_words;
-        GPtrArray *globbed;
+        gchar *braces;
+        gchar *tildes;
+        g_autofree gchar *expanded_list = NULL;
+        g_autoptr(GPtrArray) tokens = NULL;
+        GPtrArray *list;
         guint wi;
 
-        raw_words = g_strsplit_set(list_str, " \t\n", -1);
-        globbed = g_ptr_array_new();
+        braces = bacon_parser_expand_braces(priv->parser, list_str);
+        tildes = bacon_parser_expand_tilde(priv->parser, braces);
+        g_free(braces);
+        expanded_list = bacon_parser_expand_shell_words(priv->parser, tildes,
+                                                        priv->env);
+        g_free(tildes);
 
-        for (wi = 0; raw_words[wi] != NULL; wi++) {
-            const gchar *rw;
-
-            rw = raw_words[wi];
-            if (rw[0] == '\0') {
-                continue;
-            }
-
-            /* Only unquoted words containing a metacharacter glob. */
-            if (rw[0] != '"' && rw[0] != '\'' &&
-                (strchr(rw, '*') != NULL || strchr(rw, '?') != NULL ||
-                 strchr(rw, '[') != NULL)) {
-                GPtrArray *matches;
-                guint mi;
-
-                matches = bacon_glob_expand(rw);
-                for (mi = 0; mi < matches->len; mi++)
-                    g_ptr_array_add(globbed,
-                        g_strdup(g_ptr_array_index(matches, mi)));
-                g_ptr_array_unref(matches);
-            } else {
-                g_ptr_array_add(globbed, g_strdup(rw));
-            }
+        tokens = bacon_parser_tokenize(priv->parser, expanded_list);
+        if (tokens == NULL) {
+            g_printerr("bacon: for: unterminated quote in word list\n");
+            *exit_code = 2;
+            return TRUE;
         }
 
-        g_strfreev(raw_words);
-        g_ptr_array_add(globbed, NULL);
-        words = (gchar **)g_ptr_array_free(globbed, FALSE);
+        list = g_ptr_array_new_with_free_func(g_free);
+        for (wi = 0; wi < tokens->len; wi++) {
+            BaconToken *token;
+
+            token = g_ptr_array_index(tokens, wi);
+            if (token->type != BACON_TOKEN_WORD)
+                continue;
+
+            /* Only unquoted words containing a metacharacter glob. */
+            if (token->globbable) {
+                GPtrArray *matches;
+
+                matches = bacon_glob_expand(token->text);
+                g_ptr_array_extend_and_steal(list, matches);
+            } else {
+                g_ptr_array_add(list, g_strdup(token->text));
+            }
+        }
+        g_ptr_array_add(list, NULL);
+        words = (gchar **)g_ptr_array_free(list, FALSE);
     }
 
     *exit_code = 0;
 
     for (i = 0; words[i] != NULL; i++) {
-        gchar *word;
-        gchar *clean;
-
-        word = words[i];
-
-        /* Skip empty words and any stray ";" separators that ended up
-         * between list items (e.g. `for x in a ; b; do`). */
-        if (word[0] == '\0' || g_strcmp0(word, ";") == 0)
-            continue;
-
-        /* Strip one layer of surrounding single or double quotes so a
-         * quoted item like "a;b" is iterated as a;b, not "a;b". */
-        clean = word;
-        if (clean[0] == '"' && clean[1] != '\0' &&
-            clean[strlen(clean) - 1] == '"')
-        {
-            clean = g_strndup(clean + 1, strlen(clean) - 2);
-        } else if (clean[0] == '\'' && clean[1] != '\0' &&
-                   clean[strlen(clean) - 1] == '\'')
-        {
-            clean = g_strndup(clean + 1, strlen(clean) - 2);
-        }
-
-        bacon_environment_set(priv->env, var_name, clean);
-        if (clean != word)
-            g_free(clean);
+        bacon_environment_set(priv->env, var_name, words[i]);
 
         *exit_code = bacon_shell_execute_line(self, body);
 
@@ -3814,19 +3765,12 @@ try_function_def(BaconShell  *self,
         depth = 1;
         p++;
         while (*p != '\0' && depth > 0) {
-            if (*p == '\'') {
-                p++;
-                while (*p != '\0' && *p != '\'') p++;
-                if (*p == '\'') p++;
+            if (*p == '\'' || *p == '"') {
+                p = bacon_scan_quoted(p);
                 continue;
             }
-            if (*p == '"') {
-                p++;
-                while (*p != '\0' && *p != '"') {
-                    if (*p == '\\' && *(p + 1) != '\0') p++;
-                    p++;
-                }
-                if (*p == '"') p++;
+            if (bacon_scan_substitution(p, FALSE) != NULL) {
+                p = bacon_scan_substitution(p, FALSE);
                 continue;
             }
             if (*p == '{') depth++;
@@ -4411,19 +4355,12 @@ find_matching_brace(const gchar *text)
 	depth = 1;
 
 	while (*p != '\0' && depth > 0) {
-		if (*p == '\'') {
-			p++;
-			while (*p != '\0' && *p != '\'') p++;
-			if (*p == '\'') p++;
+		if (*p == '\'' || *p == '"') {
+			p = bacon_scan_quoted(p);
 			continue;
 		}
-		if (*p == '"') {
-			p++;
-			while (*p != '\0' && *p != '"') {
-				if (*p == '\\' && *(p + 1) != '\0') p++;
-				p++;
-			}
-			if (*p == '"') p++;
+		if (bacon_scan_substitution(p, FALSE) != NULL) {
+			p = bacon_scan_substitution(p, FALSE);
 			continue;
 		}
 		if (*p == '{') {
@@ -4449,71 +4386,7 @@ find_matching_brace(const gchar *text)
 static const gchar *
 find_matching_paren(const gchar *text)
 {
-	const gchar *p;
-	gint depth;
-	gint case_depth;
-
-	p = text;
-	depth = 1;
-	case_depth = 0;
-
-	while (*p != '\0' && depth > 0) {
-		if (*p == '\'') {
-			p++;
-			while (*p != '\0' && *p != '\'') p++;
-			if (*p == '\'') p++;
-			continue;
-		}
-		if (*p == '"') {
-			p++;
-			while (*p != '\0' && *p != '"') {
-				if (*p == '\\' && *(p + 1) != '\0') p++;
-				p++;
-			}
-			if (*p == '"') p++;
-			continue;
-		}
-		/*
-		 * Track `case ... esac` so a pattern's closing ')' is not
-		 * mistaken for the ')' that closes the enclosing subshell,
-		 * e.g. `( case x in a) echo a;; esac )`.
-		 */
-		if ((p == text || !g_ascii_isalnum((guchar)p[-1])) &&
-		    strncmp(p, "case", 4) == 0 &&
-		    (p[4] == ' ' || p[4] == '\t' || p[4] == '\n'))
-		{
-			case_depth++;
-			p += 4;
-			continue;
-		}
-		if ((p == text || !g_ascii_isalnum((guchar)p[-1])) &&
-		    strncmp(p, "esac", 4) == 0 &&
-		    (p[4] == '\0' || p[4] == ' ' || p[4] == '\t' ||
-		     p[4] == '\n' || p[4] == ';' || p[4] == ')'))
-		{
-			if (case_depth > 0)
-				case_depth--;
-			p += 4;
-			continue;
-		}
-		if (case_depth > 0) {
-			/* Inside a case statement: '(' and ')' belong to
-			 * patterns and command substitutions, not the
-			 * enclosing paren, so leave depth unchanged. */
-			p++;
-			continue;
-		}
-		if (*p == '(') {
-			depth++;
-		} else if (*p == ')') {
-			depth--;
-			if (depth == 0)
-				return p;
-		}
-		p++;
-	}
-
-	return NULL;
+	return bacon_scan_paren(text);
 }
 
 /*
@@ -4625,6 +4498,15 @@ split_top_level_statements(const gchar *line)
     p = line;
     while (*p != '\0') {
         gchar c = *p;
+        const gchar *subst;
+
+        /* A substitution is one unit, whatever quotes it holds. */
+        subst = in_squote ? NULL : bacon_scan_substitution(p, in_dquote);
+        if (subst != NULL) {
+            g_string_append_len(cur, p, (gssize)(subst - p));
+            p = subst;
+            continue;
+        }
 
         if (c == '\\' && !in_squote && p[1] != '\0') {
             g_string_append_c(cur, c);
@@ -4771,6 +4653,15 @@ split_top_level_semicolons(const gchar *body)
 	p = body;
 	while (*p != '\0') {
 		gchar c = *p;
+		const gchar *subst;
+
+		/* A substitution is one unit, whatever quotes it holds. */
+		subst = in_squote ? NULL : bacon_scan_substitution(p, in_dquote);
+		if (subst != NULL) {
+			g_string_append_len(cur, p, (gssize)(subst - p));
+			p = subst;
+			continue;
+		}
 
 		/* Backslash escape (only meaningful outside single quotes). */
 		if (c == '\\' && !in_squote && p[1] != '\0') {
@@ -5518,21 +5409,9 @@ find_all_heredocs_in_line(const gchar *text)
 
 	p = text;
 	while (*p != '\0') {
-		/* Skip single-quoted strings */
-		if (*p == '\'') {
-			p++;
-			while (*p != '\0' && *p != '\'') p++;
-			if (*p == '\'') p++;
-			continue;
-		}
-		/* Skip double-quoted strings */
-		if (*p == '"') {
-			p++;
-			while (*p != '\0' && *p != '"') {
-				if (*p == '\\' && *(p + 1) != '\0') p++;
-				p++;
-			}
-			if (*p == '"') p++;
+		/* Skip quoted strings */
+		if (*p == '\'' || *p == '"') {
+			p = bacon_scan_quoted(p);
 			continue;
 		}
 		/* <<< (herestring) — not a heredoc, skip */
@@ -5741,6 +5620,16 @@ strip_command_comments(const gchar *text)
 	gboolean boundary = TRUE;
 
 	for (p = text; *p != '\0'; p++) {
+		/* The command inside a substitution strips its own comments. */
+		const gchar *subst = quote == '\'' ? NULL :
+			bacon_scan_substitution(p, quote == '"');
+
+		if (subst != NULL) {
+			g_string_append_len(out, p, (gssize)(subst - p));
+			p = subst - 1;
+			boundary = FALSE;
+			continue;
+		}
 		if (*p == '\\' && quote != '\'' && p[1] != '\0') {
 			g_string_append_c(out, *p++);
 			g_string_append_c(out, *p);
@@ -5764,6 +5653,43 @@ strip_command_comments(const gchar *text)
 	return g_string_free(out, FALSE);
 }
 
+/*
+ * mask_substitutions:
+ *
+ * Copies @text with each substitution replaced by one letter, for the
+ * syntax check that tokenizes a statement before it is expanded: the
+ * tokenizer reads expanded text, where a quote is always a quote.
+ */
+static gchar *
+mask_substitutions(const gchar *text)
+{
+	GString *out = g_string_sized_new(strlen(text));
+	const gchar *p = text;
+	gchar quote = 0;
+
+	while (*p != '\0') {
+		const gchar *subst = quote == '\'' ? NULL :
+			bacon_scan_substitution(p, quote == '"');
+
+		if (subst != NULL) {
+			g_string_append_c(out, 'x');
+			p = subst;
+			continue;
+		}
+		if (*p == '\\' && quote != '\'' && p[1] != '\0') {
+			g_string_append_len(out, p, 2);
+			p += 2;
+			continue;
+		}
+		if (quote == 0 && (*p == '\'' || *p == '"'))
+			quote = *p;
+		else if (*p == quote)
+			quote = 0;
+		g_string_append_c(out, *p++);
+	}
+	return g_string_free(out, FALSE);
+}
+
 gint
 bacon_shell_execute_line(BaconShell   *self,
                          const gchar *text)
@@ -5773,6 +5699,7 @@ bacon_shell_execute_line(BaconShell   *self,
     gchar *var_expanded;
     GPtrArray *pipelines;
     guint i;
+    guint assignments;
     gint last_exit;
     GError *error = NULL;
 
@@ -6019,7 +5946,9 @@ bacon_shell_execute_line(BaconShell   *self,
 				/* Validate simple-command tails without expanding them.
 				 * Compound bodies are validated by their own parser. */
 				if (*body != '\0' && compound_span_end(body) == NULL) {
-					syntax_tokens = bacon_parser_tokenize(priv->parser, body);
+					g_autofree gchar *masked = mask_substitutions(body);
+
+					syntax_tokens = bacon_parser_tokenize(priv->parser, masked);
 					if (syntax_tokens == NULL) {
 						incomplete = TRUE;
 					} else if (syntax_tokens->len >= 2) {
@@ -6138,6 +6067,8 @@ bacon_shell_execute_line(BaconShell   *self,
 		expanded = tildes;
 	}
     priv->unbound_error = FALSE;
+	/* Counted before expansion: a value reading "x=1" is not one. */
+	assignments = bacon_scan_count_assignments(expanded);
 	var_expanded = bacon_parser_expand_shell_words(priv->parser,
                                                  expanded, priv->env);
     g_free(expanded);
@@ -6156,15 +6087,15 @@ bacon_shell_execute_line(BaconShell   *self,
     }
 
     /* Check for simple variable assignment (FOO=bar) */
-    {
+    if (assignments > 0) {
         const gchar *assign_rest;
         GPtrArray   *saved;
 
         assign_rest = NULL;
         saved = g_ptr_array_new_with_free_func(g_free);
 
-        if (try_variable_assignment(priv, var_expanded, &assign_rest,
-                                    saved)) {
+        if (try_variable_assignment(priv, var_expanded, assignments,
+                                    &assign_rest, saved)) {
             gint rc;
 
             rc = 0;

@@ -92,6 +92,16 @@ for the variable expander). This matters because expansion happens
 *before* tokenization (see *The Expansion Pipeline*) — quote state has to
 be known at expansion time, not parse time.
 
+Where a quoted string or a substitution *ends* is decided in one place,
+=src/core/bacon-scan.c=, which every one of those passes asks. A quote
+inside =$( )=, =${ }= or backticks belongs to the substitution and never
+to the string around it:
+
+#+begin_example
+$ bacon --norc -c 'x="$(echo "a)b" "c;d")"; echo "[$x]"'
+[a)b c;d]
+#+end_example
+
 ** Single quotes: nothing expands
 
 Inside =' '=, nothing expands: not =$VAR=, =${VAR}=, =$(...)=, =$((...))=,
@@ -171,7 +181,9 @@ the tokenizer/parser (=bacon_shell_execute_line()=, around
 
 Command lists are separated before expansion so each executed statement sees the current environment. Shell comments are removed before expansion; hashes inside quoted strings or existing words remain literal. Prefix assignment arguments expand in the caller's environment before the temporary assignment is installed.
 
-Empty quoted arguments are retained. Quoted =$@= preserves separate positional arguments, including empty ones; standalone ="$@"= with no parameters produces no arguments. Operators and quote characters introduced by scalar variables or command substitutions remain data rather than becoming new shell syntax. See [[file:parser-audit.org][Parser audit]] for tested cases and remaining Bash compatibility gaps.
+The value of an assignment is not split: =x=$y= and =x=$(cmd)= take the whole value, whatever blanks or operators it holds, in a prefix assignment, an array element and the arguments of =export=, =declare=, =typeset=, =local= and =readonly= as well. Which words are assignments is decided before expansion, so a value that reads =x=1= is not taken for one ahead of a command. One difference from Bash remains: a statement that consists of nothing but such a value, or of a quoted ="x=1"=, still assigns.
+
+Empty quoted arguments are retained. Quoted =$@= and =${arr[@]}= preserve separate elements, including empty ones; standalone ="$@"= with no parameters produces no arguments. Operators and quote characters introduced by scalar variables or command substitutions remain data rather than becoming new shell syntax. See [[file:parser-audit.org][Parser audit]] for tested cases and remaining Bash compatibility gaps.
 
 ** Why compound detection precedes expansion
 
@@ -783,6 +795,17 @@ $ bacon --norc -c 'for i in a b c; do echo $i; done'
 a
 b
 c
+#+end_example
+
+The list is expanded and split like the arguments of a command: braces, a
+leading tilde, variables and substitutions, then globs. A quoted item is
+one word, and ="$@"= and ="${arr[@]}"= give one iteration per element:
+
+#+begin_example
+$ bacon --norc -c 'x="a b"; for i in "$x" $x; do echo "[$i]"; done'
+[a b]
+[a]
+[b]
 #+end_example
 
 C-style =for ((i=0;i<3;i++))= is **not implemented** — see *Arithmetic: $(( ))*.

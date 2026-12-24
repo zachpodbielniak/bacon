@@ -1,0 +1,40 @@
+/*
+ * Copyright (C) 2026
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+#ifndef BACON_SCAN_PRIVATE_H
+#define BACON_SCAN_PRIVATE_H
+
+#include <glib.h>
+
+G_BEGIN_DECLS
+
+/*
+ * Finding where a quoted string, a substitution or a word ends in source
+ * that has not been expanded yet.
+ *
+ * Several passes read a line before it is tokenized (comments, statement
+ * splitting, keywords, braces, tildes, variables), and each toggled its
+ * own flag at every double quote.  Inside "$( )" a quote belongs to the
+ * command in the substitution, so a '"' in there ended the outer string
+ * for some passes and the rest of the string was run as commands.  They
+ * all ask here now.
+ */
+
+G_GNUC_INTERNAL const gchar *bacon_scan_quoted (const gchar *p);
+
+G_GNUC_INTERNAL const gchar *bacon_scan_substitution (const gchar *p,
+                                                      gboolean     in_dquote);
+
+G_GNUC_INTERNAL const gchar *bacon_scan_paren (const gchar *p);
+
+G_GNUC_INTERNAL const gchar *bacon_scan_word (const gchar *p);
+
+G_GNUC_INTERNAL const gchar *bacon_scan_assignment (const gchar *p);
+
+G_GNUC_INTERNAL guint bacon_scan_count_assignments (const gchar *text);
+
+G_END_DECLS
+
+#endif /* BACON_SCAN_PRIVATE_H */

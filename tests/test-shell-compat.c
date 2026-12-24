@@ -74,6 +74,55 @@ static const ShellCase cases[] = {
 	{ "reserved-word-prefix", "x=old; filename=new; echo \"$filename\"" },
 	{ "pipeline-newline", "printf OK |\ncat" },
 	{ "descriptor-overflow", "true | echo WRONG 1>&4294967297" },
+	{ "assign-variable-blanks", "y='a printf WRONG'; x=$y; echo \"[$x]\"" },
+	{ "assign-substitution-blanks", "x=$(echo a printf WRONG); echo \"[$x]\"" },
+	{ "assign-backtick-blanks", "x=`echo a printf WRONG`; echo \"[$x]\"" },
+	{ "assign-newlines", "x=$(printf 'a\\nprintf WRONG\\n'); echo \"[$x]\"" },
+	{ "assign-joined", "y='a  b'; x=pre$y:${y}post z=$y; echo \"[$x][$z]\"" },
+	{ "assign-default", "x=${missing:-a printf WRONG}; echo \"[$x]\"" },
+	{ "assign-ifs", "IFS=:; y=a:b; x=$y; echo \"[$x]\"" },
+	{ "assign-quote-data", "y='a\"b '\\''c\\d `e` $f'; x=$y; echo \"[$x]\"" },
+	{ "assign-prefix", "y='a printf WRONG'; x=$y z=$y env | grep '^[xz]=' | sort" },
+	{ "assign-element", "y='a printf WRONG'; i=1; arr=(1 2); arr[$i]=$y; echo \"[${arr[1]}]\"" },
+	{ "assign-in-body", "y='a printf WRONG'; if true; then x=$y; echo \"[$x]\"; fi" },
+	{ "assign-positional", "set -- a 'printf WRONG'; x=$@; y=$*; z=\"$@\"; echo \"[$x][$y][$z]\"" },
+	{ "assign-array", "arr=(a 'printf WRONG'); x=${arr[@]}; y=\"${arr[@]}\"; echo \"[$x][$y]\"" },
+	{ "assign-array-splits", "y='a b'; arr=($y \"$y\"); echo \"${#arr[@]}\"" },
+	{ "export-blanks", "y='a b'; export x=$y z=$(echo c d); echo \"[$x][$z]\"" },
+	{ "declare-blanks", "y='a b'; declare x=$y; readonly z=$y; echo \"[$x][$z]\"" },
+	{ "argument-still-splits", "y='a b'; printf '<%s>\\n' x=$y" },
+	{ "value-is-no-assignment", "y='x=1 printf WRONG'; $y" },
+	{ "value-after-prefix", "y='z=1 printf WRONG'; x=1 $y" },
+	{ "star-separator-data", "IFS=';'; set -- a printf WRONG; echo $*" },
+	{ "quoted-array-words", "arr=(a 'b c' ''); printf '<%s>\\n' \"${arr[@]}\" \"p${arr[@]}s\" \"${arr[*]}\"" },
+	{ "for-quoted", "for i in \"a b\" 'c;d' e\\ f g\"h i\"j \"\"; do echo \"[$i]\"; done" },
+	{ "for-variable", "x='a b'; for i in \"$x\" $x; do echo \"[$i]\"; done" },
+	{ "for-positional", "set -- 'a b' c ''; for i in \"$@\" z; do echo \"[$i]\"; done" },
+	{ "for-no-positional", "for i in \"$@\"; do echo \"[$i]\"; done" },
+	{ "for-star", "set -- 'a b' c; for i in \"$*\"; do echo \"[$i]\"; done" },
+	{ "for-array", "arr=(a 'b c'); for i in \"${arr[@]}\"; do echo \"[$i]\"; done" },
+	{ "for-substitution", "for i in \"$(echo a b)\" $(echo c d); do echo \"[$i]\"; done" },
+	{ "for-ifs", "IFS=:; x=a:b; for i in $x; do echo \"[$i]\"; done" },
+	{ "for-data", "x='a;b\"c'; for i in \"$x\" $x; do echo \"[$i]\"; done" },
+	{ "for-keywords", "for i in \"a do b\" $(echo do done); do echo \"[$i]\"; done" },
+	{ "for-quoted-glob", "for i in \"/de*\" /de[v]; do echo \"[$i]\"; done" },
+	{ "for-braces-tilde", "for i in {1..3} {a,b}x ~/x; do echo \"[$i]\"; done" },
+	{ "for-nested", "for i in \"a b\"; do for j in \"$i\" 'c d'; do echo \"[$j]\"; done; done" },
+	{ "nested-quote-assign", "x=\"$(printf '\"; printf WRONG; \"')\"; echo \"[$x]\"" },
+	{ "nested-quote-argument", "echo \"$(printf '\"; printf WRONG; \"')\"; echo OK" },
+	{ "nested-quote-parens", "echo \"$(echo ')' \"(\")\" $(echo 'a)b' \"c)d\")" },
+	{ "nested-quote-operators", "x=\"$(echo 'a;b' \"c&&d\")\"; echo \"[$x]\"" },
+	{ "nested-quote-levels", "echo \"$(echo \"$(echo \"x  y\")\")\" \"z\"" },
+	{ "nested-quote-pipe", "echo \"$(printf '\"|')\" | cat; echo b" },
+	{ "nested-quote-if", "if [ \"$(printf '\"')\" = '\"' ]; then echo yes; fi" },
+	{ "nested-quote-for", "for i in \"$(printf '\"a b')\"; do echo \"[$i]\"; done" },
+	{ "nested-quote-group", "{ echo \"$(printf '\"}')\"; }" },
+	{ "nested-quote-subshell", "( echo \"$(printf '\")')\" )" },
+	{ "nested-quote-backtick", "echo \"`echo 'a;b'`\"; echo z" },
+	{ "nested-quote-process", "cat <(echo '\")') <(echo \"')\")" },
+	{ "nested-comment", "echo \"$(echo a # it's )\n)\"; echo b" },
+	{ "nested-case", "echo \"$(case a in a) echo q;; esac)\" $(echo case in esac)" },
+	{ "nested-arithmetic", "echo $(( (1+2)*3 )) \"$((2*(3)))\"" },
 	{ "long-option", "cat --show-ends /dev/null; echo OK" }
 };
 
@@ -92,6 +141,16 @@ read_capture(FILE *stream)
 		g_string_append_len(out, buffer, (gssize)size);
 	g_assert_false(ferror(stream));
 	return g_string_free(out, FALSE);
+}
+
+static void
+discard_message(const gchar *domain, GLogLevelFlags level,
+                const gchar *message, gpointer data)
+{
+	(void)domain;
+	(void)level;
+	(void)message;
+	(void)data;
 }
 
 /* Compare status and stdout with Bash; diagnostic wording is deliberately
@@ -231,6 +290,12 @@ main(int argc, char **argv)
 	guint i;
 
 	g_test_init(&argc, &argv, NULL);
+
+	/* GTest prints debug messages on stdout, where a case that globs or
+	 * exports would capture the libraries' as its own output. */
+	g_log_set_handler("GLib", G_LOG_LEVEL_DEBUG, discard_message, NULL);
+	g_log_set_handler("GLib-GIO", G_LOG_LEVEL_DEBUG, discard_message, NULL);
+
 	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
 		g_autofree gchar *path = g_strconcat("/shell-compat/", cases[i].name, NULL);
 		g_test_add_data_func(path, &cases[i], compare_bash);

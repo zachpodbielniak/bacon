@@ -108,9 +108,11 @@ The documented set is kept in sync with the code by `tests/test-docs-consistency
 3. **Compound command detection BEFORE variable expansion** — critical so loop bodies see `$i` unexpanded until each iteration
 4. Brace expansion
 5. Tilde expansion
-6. Variable/substitution expansion with `bacon_parser_expand_shell_words()`; expanded quotes and operators stay data
+6. Variable/substitution expansion with `bacon_parser_expand_shell_words()`; expanded quotes and operators stay data, and an assignment's value is never split
 7. C code detection (crispy)
 8. Tokenize + parse
+
+A pass that reads text before tokenization never tracks quotes by toggling a flag at `"`: a quote inside `$( )` belongs to the substitution. Ask `bacon_scan_quoted()` / `bacon_scan_substitution()` (`src/core/bacon-scan-private.h`).
 
 ### Variable Expansion Forms
 
@@ -173,6 +175,7 @@ dumps the full per-case TAP output for every suite.
 
 Test files:
 - `test-which.c` — which output, namespace precedence, all PATH matches, explicit paths, empty/unset PATH, and argument errors
+- `test-shell-compat.c` — each command run by bacon and by bash, comparing output and status; add a row for any splitting, quoting or expansion fix
 - `test-parser.c` — tokenizer, tilde/variable expansion basics
 - `test-parser-expansion.c` — brace expansion, history expansion, ANSI-C quoting, variable string manipulation, glob-based `${var/pat/rep}` with `#`/`%` anchors
 - `test-builtins.c` — cd, export, alias

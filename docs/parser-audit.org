@@ -3,7 +3,7 @@
 #+authors: Zach Podbielniak, Codex
 #+categories: development shell parsing testing
 #+created: 2026-09-08T19:21:29-04:00
-#+updated: 2026-09-08T19:21:29-04:00
+#+updated: 2026-12-23T19:00:00-05:00
 #+version: 1
 
 * Scope and evidence
@@ -29,6 +29,11 @@ This audit follows command input through completion, shell/C selection, statemen
 | Multiple bare assignments | Earlier names in =a=one b=two= were treated as temporary | Assignments without a command persist |
 | Reserved-word prefixes | Names beginning with =fi= or =do= disabled statement splitting | Only complete reserved words trigger compound continuation handling |
 | Pipeline continuation | A newline following a pipe could prematurely finish the pipeline | The parser continues waiting for the next pipeline stage |
+| Assignment values | The value of =x=$y= and =x=$(cmd)= was split into fields | Values are not split; the words that are assignments are chosen before expansion |
+| Word lists | =for i in "a b"= iterated ="a= and =b"= | The list goes through the ordinary expansion, tokenizer and glob passes |
+| Quoted arrays | ="${arr[@]}"= was one word | One word per element, as for ="$@"= |
+| Separators of =$*= | An operator character in =IFS= was read as an operator | The separator is data like the elements |
+| Quotes inside substitutions | A quote inside =$( )= was matched with the one outside it | =bacon-scan.c= finds the end of quotes and substitutions for every pass |
 | Comments | Inline comments reached argv or introduced substitutions/list commands | Comments are stripped before expansion and list splitting, with literal hashes preserved |
 | IO numbers | =echo file2>out= lost =2= and redirected stderr | Only an unquoted number adjacent to an operator at token start denotes a descriptor |
 | Descriptors | =1>&2= left =1= in argv; closed descriptors could not be opened for builtins | Explicit input/output descriptor numbers, duplication and closure are handled; saved copies avoid referenced descriptors |
@@ -59,7 +64,8 @@ These are not claims of Bash parity. The wider language implementation still nee
 - Completion handles escaped, single-quoted, double-quoted and mixed filename prefixes, but is not a complete implementation of Bash =COMP_WORDBREAKS=, backtick command contexts or every compound-command context. Bash providers retain their own candidate-generation limits.
 - C type names and shell command names can still collide. Full ambiguity resolution needs namespace-aware policy across script, interactive and completion paths.
 - Compound commands have separate parsing and redirection paths. Full syntax validation, dynamic descriptor words, Bash's complete redirection grammar and expansion timing across pipelines are not certified by the simple-command tests.
-- Assignment-value expansion and adjacent expansions still use a serialized-word representation rather than a complete Bash word AST; the ordinary-argument splitting regressions do not certify all assignment/array contexts.
+- Assignment-value expansion and adjacent expansions still use a serialized-word representation rather than a complete Bash word AST; the splitting regressions do not certify all array contexts. In =a=1 b=$a= every value is expanded before the first is assigned.
+- =[[ ]]= still expands its text before splitting it into operands, so a quote or operator in a value is read as part of the expression.
 
 * Regression commands
 
