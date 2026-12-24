@@ -155,6 +155,7 @@ bacon -c "echo hello from bacon"
 | =-u=                 | Error on undefined variables                         |
 | =-o OPTION=          | Set a shell option (=pipefail=, =vi=, =emacs=, etc.) |
 | =--norc=             | Don't read RC files                                  |
+| =--no-modules=       | Don't load modules                                   |
 | =--gdb SCRIPT=       | Compile C script and launch under gdb                |
 | =--generate-c NAME=  | Print the generated C source for a function          |
 | =--dump-tokens LINE= | Tokenize LINE and dump the token stream              |

@@ -42,8 +42,9 @@ G_GNUC_INTERNAL gboolean bacon_subshell_prepare (BaconChild        *child,
 /* `bacon --subshell FD`; not internal, for main() may use the shared library. */
 gint bacon_subshell_main (const gchar *descriptor);
 
-/* The answer to `bacon --subshell-protocol`, changed with what is handed over. */
-#define BACON_SUBSHELL_PROTOCOL "bacon-subshell 1"
+/* The answer to `bacon --subshell-protocol`, changed with what is handed over
+ * and with what a host may ask of the program: 2 has --no-modules. */
+#define BACON_SUBSHELL_PROTOCOL "bacon-subshell 2"
 
 /* The state of the shell and of its environment; NULL if it cannot be moved. */
 G_GNUC_INTERNAL GVariant *bacon_shell_save_state (BaconShell *self);

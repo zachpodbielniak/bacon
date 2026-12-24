@@ -568,6 +568,19 @@ A build with =make lib= makes only the library; =make= makes the program too.
 
 A copy started as a program differs from a fork in little: =trap= lists nothing in it, C variables of a prompt are not in it, and a module starts afresh. It takes some milliseconds instead of less than one.
 
+** A script in a process of its own
+
+A script that runs in the host's shell cannot be stopped, writes to the host's own output and may change its directory and environment. A host that wants a limit in time, the output or neither of the others runs the program, which it need not look for itself:
+
+#+begin_src c
+g_autofree gchar *program = bacon_shell_get_program();
+
+/* NULL when there is none that fits this library */
+const gchar *argv[] = { program, "--norc", "--no-modules", "--", path, NULL };
+#+end_src
+
+=--no-modules= keeps out what happens to be installed on the machine. Take =BACON_ARGS= out of the environment as well: its options are added to those.
+
 ** Memory ownership
 
 Standard GObject/GLib conventions throughout, as documented per-function

@@ -57,15 +57,15 @@ speaks_protocol(const gchar *path)
 }
 
 /*
- * find_program:
+ * bacon_shell_get_program:
  *
  * The one the host named, or else the one beside this library, the one
  * installed with it and the one on the PATH of this process.
  *
  * Returns: (transfer full) (nullable): a bacon that can take the state
  */
-static gchar *
-find_program(void)
+gchar *
+bacon_shell_get_program(void)
 {
 	gchar *path;
 
@@ -202,7 +202,7 @@ bacon_subshell_prepare(BaconChild *child, BaconShell *shell, BaconSubshellKind k
 	if (own == NULL)
 		return FALSE;
 	g_variant_ref_sink(own);
-	program = find_program();
+	program = bacon_shell_get_program();
 	if (program == NULL) {
 		g_variant_unref(own);
 		return FALSE;

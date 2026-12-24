@@ -227,19 +227,14 @@ in =src/main.c= unconditionally loads from:
    =$(LIBDIR)/bacon/modules=), if it exists and differs from the dev dir,
 3. whatever =-M PATH= supplies, if given,
 
-and then activates every module found. There is no flag or environment
-variable to disable module loading outright. This is why
+and then activates every module found. =--no-modules= is the option that
+loads none. This is why
 =typo_correction= (and any other loaded module implementing a
 command-interceptor or error-handler hook) affects even a bare =--norc -c
 '...'= run — see [[*Fixed: interactive prompt from =typo_correction= under =-c=][the next section]].
 
 *If you need a module-free repro or a module-free automation
-environment*: build without =BUILD_MODULES=1= disabled at the top-level
-(=make BUILD_MODULES=0=) so nothing gets built into the dev module
-directory to begin with, or point =-M= at an empty directory *and* make
-sure the compiled-in dev/system directories don't exist or don't contain
-the offending module for that invocation (e.g. temporarily move
-=typo_correction.so= out of the module directory).
+environment*, use =bacon --norc --no-modules=.
 
 * Fixed: interactive prompt from =typo_correction= under =-c=
 

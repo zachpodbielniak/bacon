@@ -93,6 +93,19 @@ gint bacon_shell_execute_line (BaconShell   *self,
 void bacon_shell_set_program (const gchar *path);
 
 /**
+ * bacon_shell_get_program:
+ *
+ * The program that bacon_shell_set_program() speaks of.  A host that wants a
+ * script to run in a process of its own, to give it a time limit or to have
+ * its output, runs this one: it is of the version of the library.
+ * `--norc --no-modules` makes its shell the bare one that bacon_shell_new()
+ * and bacon_shell_register_default_builtins() give.
+ *
+ * Returns: (transfer full) (nullable): the path of a fitting bacon
+ */
+gchar *bacon_shell_get_program (void);
+
+/**
  * bacon_shell_register_builtin:
  * @self: a #BaconShell
  * @name: the builtin command name

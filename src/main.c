@@ -90,6 +90,7 @@ static gboolean opt_nounset       = FALSE;
 static gchar   *opt_set_option    = NULL;
 static gboolean opt_posix         = FALSE;
 static gboolean opt_norc          = FALSE;
+static gboolean opt_no_modules    = FALSE;
 static gchar   *opt_gdb_script    = NULL;
 static gchar   *opt_generate_c    = NULL;
 static gchar   *opt_dump_tokens   = NULL;
@@ -137,6 +138,10 @@ static GOptionEntry option_entries[] = {
     {
         "norc", 0, 0, G_OPTION_ARG_NONE, &opt_norc,
         "Don't read RC files", NULL
+    },
+    {
+        "no-modules", 0, 0, G_OPTION_ARG_NONE, &opt_no_modules,
+        "Don't load modules, not even those of --module-dir", NULL
     },
     {
         "gdb", 0, 0, G_OPTION_ARG_FILENAME, &opt_gdb_script,
@@ -264,7 +269,7 @@ create_shell(guint flags)
     bacon_shell_register_default_builtins(shell);
 
     /* Load modules from default and user-specified directories */
-    {
+    if (!opt_no_modules) {
         BaconModuleManager *mm;
 
         mm = bacon_shell_get_module_manager(shell);

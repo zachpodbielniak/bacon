@@ -9,6 +9,7 @@ int bacon_test_main(int argc, char **argv);
 #define BACON_MODULEDIR "/nonexistent/bacon/modules"
 #define main bacon_test_main
 #include "../src/main.c"
+#include <glib/gstdio.h>
 #undef main
 
 typedef struct {
@@ -57,6 +58,34 @@ test_command(gconstpointer data)
 	g_assert_cmpstr(output, ==, test->output);
 }
 
+/* Loading a file that is no module is reported, so silence says it was not. */
+static void
+test_no_modules(void)
+{
+	g_autofree gchar *directory = g_dir_make_tmp("bacon-modules-XXXXXX", NULL);
+	g_autofree gchar *module = g_build_filename(directory, "not-one.so", NULL);
+	guint i;
+
+	g_assert_true(g_file_set_contents(module, "x", 1, NULL));
+	for (i = 0; i < 2; i++) {
+		gchar *argv[] = { (gchar *)program, (gchar *)RUN_BACON, (gchar *)"--norc",
+		                  (gchar *)"-M", directory, (gchar *)"-c", (gchar *)"echo ok",
+		                  i == 0 ? NULL : (gchar *)"--no-modules", NULL };
+		g_auto(GStrv) environment = g_environ_unsetenv(g_get_environ(), "BACON_ARGS");
+		g_autofree gchar *output = NULL;
+		g_autofree gchar *errors = NULL;
+		gint status;
+
+		g_assert_true(g_spawn_sync(NULL, argv, environment, G_SPAWN_DEFAULT, NULL, NULL,
+		                           &output, &errors, &status, NULL));
+		g_assert_cmpint(status, ==, 0);
+		g_assert_cmpstr(output, ==, "ok\n");
+		g_assert_true((strstr(errors, "not-one.so") != NULL) == (i == 0));
+	}
+	g_unlink(module);
+	g_rmdir(directory);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -73,5 +102,6 @@ main(int argc, char **argv)
 
 		g_test_add_data_func(path, &cases[i], test_command);
 	}
+	g_test_add_func("/main-command/no-modules", test_no_modules);
 	return g_test_run();
 }

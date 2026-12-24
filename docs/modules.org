@@ -55,7 +55,8 @@ This happens for every invocation mode: interactive, =-c=, script file,
 and piped stdin. Modules load and activate even with =--norc= (verified:
 =./build/release/bacon --norc -c 'echo x'= loads all 22 bundled modules
 exactly the same as a normal run --- =--norc= only skips sourcing the
-various rc files, it has nothing to do with module loading).
+various rc files, it has nothing to do with module loading). With
+=--no-modules= none is loaded, whatever =-M= says.
 
 ** Checking which modules are active
 
