@@ -94,7 +94,8 @@ static const ShellCase cases[] = {
 	{ "assign-positional", "set -- a 'printf WRONG'; x=$@; y=$*; z=\"$@\"; echo \"[$x][$y][$z]\"" },
 	{ "assign-array", "arr=(a 'printf WRONG'); x=${arr[@]}; y=\"${arr[@]}\"; echo \"[$x][$y]\"" },
 	{ "assign-array-splits", "y='a b'; arr=($y \"$y\"); echo \"${#arr[@]}\"" },
-	{ "export-blanks", "y='a b'; export x=$y z=$(echo c d); echo \"[$x][$z]\"" },
+	/* An export outlives its shell in this process, and reaches the next bash. */
+	{ "export-blanks", "y='a b'; export blank_x=$y blank_z=$(echo c d); echo \"[$blank_x][$blank_z]\"" },
 	{ "declare-blanks", "y='a b'; declare x=$y; readonly z=$y; echo \"[$x][$z]\"" },
 	{ "argument-still-splits", "y='a b'; printf '<%s>\\n' x=$y" },
 	{ "value-is-no-assignment", "y='x=1 printf WRONG'; $y" },
@@ -209,7 +210,14 @@ static const ShellCase cases[] = {
 	{ "exclamation-2", "echo hi!; echo \"a!b\" !x '!y'; [ ! -e /nope ] && echo ok; case x in [!a-z]*) echo no;; *) echo z;; esac" },
 	{ "exclamation-3", "f() { echo \"f!! $1\"; }; f a!b; echo !$; echo !!:p" },
 	{ "exclamation-4", "echo \"$(echo \"a!b\")\" $(echo '!!'); [[ ! a == b ]] && echo n; [[ -n $! ]] || echo e" },
-	{ "exclamation-5", "a=\"x!y\"; echo ${a#*!} ${a/!/.} \"${a%!*}\"" }
+	{ "exclamation-5", "a=\"x!y\"; echo ${a#*!} ${a/!/.} \"${a%!*}\"" },
+
+	/* [ ] by the number of its arguments. */
+	{ "test-1", "[ \"!\" = \"!\" ] && echo y; [ \"(\" = \"(\" ] && echo y; [ -f = -f ] && echo y; [ -n = -n ] && echo y; [ \"!\" ] && echo y; [ -n ] && echo y; [ ! \"\" ] && echo y; [ ! -n ] || echo n" },
+	{ "test-2", "[ \"\" = \"\" ] && echo y; [ a = a -a b = b ] && echo y; [ ! a = b ] && echo y; [ \"(\" a = a \")\" ] && echo y" },
+	{ "test-3", "[ a b ] 2>/dev/null; echo $?; [ a b c ] 2>/dev/null; echo $?; [ x -eq 1 ] 2>/dev/null; echo $?" },
+	{ "test-4", "[ ]; echo $?; [ x ]; echo $?; [ -n ]; echo $?; [ -z \"\" ]; echo $?; [ \"(\" ]; echo $?; [ ! ]; echo $?; [ ! \"\" ]; echo $?; [ -f = -f ]; echo $?" },
+	{ "test-6", "[ \"\" -a x ]; echo $?; [ \"\" -o x ]; echo $?; [ -z \"\" -a -n x ]; echo $?; test -d / -a ! -f /; echo $?; [ / -ef /. ]; echo $?; x=\"!\"; [ \"$x\" = a ]; echo $?" }
 };
 
 /* Read a capture after flushing all C/GLib output. The shell runs with

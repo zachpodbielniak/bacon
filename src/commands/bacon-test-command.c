@@ -44,16 +44,22 @@
  *   EXPR -a EXPR   and
  *   EXPR -o EXPR   or
  *   ( EXPR )   grouping
+ *
+ * With up to four arguments their number decides what each of them is, as
+ * POSIX has it: in [ "$x" = y ] the first is a string whatever it reads.
+ * The status is 2 when the arguments are not an expression.
  */
 
 #define BACON_COMPILATION
 #include "bacon-test-command.h"
+#include "../core/bacon-cond-private.h"
+#include "../core/bacon-shell.h"
 #include "../bacon-types.h"
 
 #include <string.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <sys/stat.h>
-#include <unistd.h>
 
 struct _BaconTestCommand
 {
@@ -83,225 +89,225 @@ bacon_test_command_get_help(BaconCommand *cmd)
 	return "Evaluate conditional expression and return 0 (true) or 1 (false).";
 }
 
-/* Recursive descent parser for test expressions */
-
 typedef struct {
-	gchar **argv;
-	gint    argc;
-	gint    pos;
+	gchar           **argv;
+	gint              argc;
+	gint              pos;
+	BaconEnvironment *env;
+	gboolean          error; /* it has been reported */
 } TestCtx;
 
 static gboolean eval_expr(TestCtx *ctx);
 
-static const gchar *
-peek(TestCtx *ctx)
-{
-	if (ctx->pos >= ctx->argc)
-		return NULL;
-	return ctx->argv[ctx->pos];
-}
-
-static const gchar *
-advance(TestCtx *ctx)
-{
-	if (ctx->pos >= ctx->argc)
-		return NULL;
-	return ctx->argv[ctx->pos++];
-}
-
 static gboolean
-test_file(const gchar *op,
-          const gchar *path)
+fail(TestCtx *ctx, const gchar *text, const gchar *message)
 {
-	struct stat st;
-
-	if (g_strcmp0(op, "-e") == 0)
-		return (stat(path, &st) == 0);
-	if (g_strcmp0(op, "-f") == 0)
-		return (stat(path, &st) == 0 && S_ISREG(st.st_mode));
-	if (g_strcmp0(op, "-d") == 0)
-		return (stat(path, &st) == 0 && S_ISDIR(st.st_mode));
-	if (g_strcmp0(op, "-r") == 0)
-		return (access(path, R_OK) == 0);
-	if (g_strcmp0(op, "-w") == 0)
-		return (access(path, W_OK) == 0);
-	if (g_strcmp0(op, "-x") == 0)
-		return (access(path, X_OK) == 0);
-	if (g_strcmp0(op, "-s") == 0)
-		return (stat(path, &st) == 0 && st.st_size > 0);
-	if (g_strcmp0(op, "-L") == 0 || g_strcmp0(op, "-h") == 0)
-		return (lstat(path, &st) == 0 && S_ISLNK(st.st_mode));
-	if (g_strcmp0(op, "-p") == 0)
-		return (stat(path, &st) == 0 && S_ISFIFO(st.st_mode));
-	if (g_strcmp0(op, "-S") == 0)
-		return (stat(path, &st) == 0 && S_ISSOCK(st.st_mode));
-	if (g_strcmp0(op, "-b") == 0)
-		return (stat(path, &st) == 0 && S_ISBLK(st.st_mode));
-	if (g_strcmp0(op, "-c") == 0)
-		return (stat(path, &st) == 0 && S_ISCHR(st.st_mode));
-
+	if (!ctx->error)
+		g_printerr("bacon: test: %s: %s\n", text, message);
+	ctx->error = TRUE;
 	return FALSE;
 }
 
+/* The argument @offset after the next one, or NULL. */
+static const gchar *
+peek(TestCtx *ctx, gint offset)
+{
+	return ctx->pos + offset < ctx->argc ? ctx->argv[ctx->pos + offset] : NULL;
+}
+
+static gboolean
+is_unary(const gchar *op)
+{
+	return op[0] == '-' && op[1] != '\0' && op[2] == '\0' &&
+	       strchr("nzvtrwxLhaefdspSbc", op[1]) != NULL;
+}
+
+static gboolean
+is_binary(const gchar *op)
+{
+	static const gchar *const ops[] = {
+		"=", "==", "!=", "<", ">", "-eq", "-ne", "-lt", "-gt", "-le", "-ge",
+		"-nt", "-ot", "-ef", NULL
+	};
+
+	return op != NULL && g_strv_contains(ops, op);
+}
+
+static glong
+to_integer(TestCtx *ctx, const gchar *text)
+{
+	gchar *end;
+	glong value;
+
+	errno = 0;
+	value = strtol(text, &end, 10);
+	if (end == text || end[strspn(end, " \t")] != '\0' || errno != 0)
+		fail(ctx, text, "integer expression expected");
+	return value;
+}
+
+/* -nt, -ot and -ef; a file that is not there is older than any other. */
+static gboolean
+compare_files(const gchar *left, gchar op, const gchar *right)
+{
+	struct stat a;
+	struct stat b;
+	gboolean have_a = stat(left, &a) == 0;
+	gboolean have_b = stat(right, &b) == 0;
+	gint order;
+
+	if (op == 'e')
+		return have_a && have_b && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+	if (!have_a || !have_b)
+		return op == 'n' ? have_a && !have_b : have_b && !have_a;
+	order = a.st_mtim.tv_sec != b.st_mtim.tv_sec ?
+	        (a.st_mtim.tv_sec > b.st_mtim.tv_sec ? 1 : -1) :
+	        (a.st_mtim.tv_nsec > b.st_mtim.tv_nsec) -
+	        (a.st_mtim.tv_nsec < b.st_mtim.tv_nsec);
+	return op == 'n' ? order > 0 : order < 0;
+}
+
+static gboolean
+eval_binary(TestCtx *ctx, const gchar *left, const gchar *op, const gchar *right)
+{
+	glong a;
+	glong b;
+
+	switch (op[0]) {
+	case '=': return strcmp(left, right) == 0;
+	case '!': return strcmp(left, right) != 0;
+	case '<': return strcmp(left, right) < 0;
+	case '>': return strcmp(left, right) > 0;
+	default:  break;
+	}
+	if (strcmp(op, "-nt") == 0 || strcmp(op, "-ot") == 0 || strcmp(op, "-ef") == 0)
+		return compare_files(left, op[1], right);
+
+	a = to_integer(ctx, left);
+	b = to_integer(ctx, right);
+	if (ctx->error)
+		return FALSE;
+	switch (op[1]) {
+	case 'e': return a == b;
+	case 'n': return a != b;
+	case 'l': return op[2] == 't' ? a < b : a <= b;
+	default:  return op[2] == 't' ? a > b : a >= b;
+	}
+}
+
+/*
+ * eval_primary:
+ *
+ * ( EXPR ), ! EXPR, -X WORD, WORD OP WORD or WORD.  An operator between two
+ * words wins over what the first of them reads.
+ */
 static gboolean
 eval_primary(TestCtx *ctx)
 {
-	const gchar *tok;
-	const gchar *next;
+	const gchar *tok = peek(ctx, 0);
+	gboolean result;
 
-	tok = advance(ctx);
-	if (tok == NULL)
+	if (ctx->error)
 		return FALSE;
+	if (tok == NULL)
+		return fail(ctx, ctx->argv[ctx->argc - 1], "argument expected");
 
-	/* negation */
-	if (g_strcmp0(tok, "!") == 0)
+	if (is_binary(peek(ctx, 1)) && peek(ctx, 2) != NULL) {
+		ctx->pos += 3;
+		return eval_binary(ctx, tok, ctx->argv[ctx->pos - 2],
+		                   ctx->argv[ctx->pos - 1]);
+	}
+	ctx->pos++;
+	if (strcmp(tok, "!") == 0 && peek(ctx, 0) != NULL)
 		return !eval_primary(ctx);
-
-	/* grouping */
-	if (g_strcmp0(tok, "(") == 0) {
-		gboolean result;
-
+	if (strcmp(tok, "(") == 0 && peek(ctx, 0) != NULL) {
 		result = eval_expr(ctx);
-		if (peek(ctx) != NULL && g_strcmp0(peek(ctx), ")") == 0)
-			advance(ctx);
+		if (g_strcmp0(peek(ctx, 0), ")") != 0)
+			return fail(ctx, tok, "`)' expected");
+		ctx->pos++;
 		return result;
 	}
-
-	/* unary file tests */
-	if (tok[0] == '-' && tok[1] != '\0' && tok[2] == '\0') {
-		gchar flag = tok[1];
-
-		if (flag == 'e' || flag == 'f' || flag == 'd' ||
-		    flag == 'r' || flag == 'w' || flag == 'x' ||
-		    flag == 's' || flag == 'L' || flag == 'h' ||
-		    flag == 'p' || flag == 'S' || flag == 'b' ||
-		    flag == 'c')
-		{
-			const gchar *path;
-
-			path = advance(ctx);
-			if (path == NULL)
-				return FALSE;
-			return test_file(tok, path);
-		}
-
-		/* -z and -n string tests */
-		if (flag == 'z') {
-			const gchar *s;
-
-			s = advance(ctx);
-			return (s == NULL || s[0] == '\0');
-		}
-		if (flag == 'n') {
-			const gchar *s;
-
-			s = advance(ctx);
-			return (s != NULL && s[0] != '\0');
-		}
-	}
-
-	/* Check for binary operators */
-	next = peek(ctx);
-	if (next != NULL) {
-		/* String comparisons */
-		if (g_strcmp0(next, "=") == 0 || g_strcmp0(next, "==") == 0) {
-			const gchar *rhs;
-
-			advance(ctx);
-			rhs = advance(ctx);
-			return (g_strcmp0(tok, rhs) == 0);
-		}
-		if (g_strcmp0(next, "!=") == 0) {
-			const gchar *rhs;
-
-			advance(ctx);
-			rhs = advance(ctx);
-			return (g_strcmp0(tok, rhs) != 0);
-		}
-		if (g_strcmp0(next, "<") == 0) {
-			const gchar *rhs;
-
-			advance(ctx);
-			rhs = advance(ctx);
-			return (g_strcmp0(tok, rhs) < 0);
-		}
-		if (g_strcmp0(next, ">") == 0) {
-			const gchar *rhs;
-
-			advance(ctx);
-			rhs = advance(ctx);
-			return (g_strcmp0(tok, rhs) > 0);
-		}
-
-		/* Integer comparisons */
-		if (g_strcmp0(next, "-eq") == 0 || g_strcmp0(next, "-ne") == 0 ||
-		    g_strcmp0(next, "-lt") == 0 || g_strcmp0(next, "-gt") == 0 ||
-		    g_strcmp0(next, "-le") == 0 || g_strcmp0(next, "-ge") == 0)
-		{
-			const gchar *rhs;
-			glong a;
-			glong b;
-
-			advance(ctx);
-			rhs = advance(ctx);
-			if (rhs == NULL)
-				return FALSE;
-
-			a = strtol(tok, NULL, 10);
-			b = strtol(rhs, NULL, 10);
-
-			if (g_strcmp0(next, "-eq") == 0) return (a == b);
-			if (g_strcmp0(next, "-ne") == 0) return (a != b);
-			if (g_strcmp0(next, "-lt") == 0) return (a < b);
-			if (g_strcmp0(next, "-gt") == 0) return (a > b);
-			if (g_strcmp0(next, "-le") == 0) return (a <= b);
-			if (g_strcmp0(next, "-ge") == 0) return (a >= b);
-		}
-	}
+	if (is_unary(tok) && peek(ctx, 0) != NULL)
+		return bacon_cond_test_unary(ctx->env, tok[1], ctx->argv[ctx->pos++]);
 
 	/* bare string: true if non-empty */
-	return (tok[0] != '\0');
+	return tok[0] != '\0';
 }
 
 /*
  * Recursive descent: -a binds tighter than -o (bash precedence).
- *   eval_expr  →  eval_or
- *   eval_or    →  eval_and ( "-o" eval_and )*
+ *   eval_expr  →  eval_and ( "-o" eval_and )*
  *   eval_and   →  eval_primary ( "-a" eval_primary )*
  */
 static gboolean
 eval_and(TestCtx *ctx)
 {
-	gboolean result;
+	gboolean result = eval_primary(ctx);
 
-	result = eval_primary(ctx);
-
-	while (peek(ctx) != NULL && g_strcmp0(peek(ctx), "-a") == 0) {
-		gboolean rhs;
-
-		advance(ctx);
-		rhs = eval_primary(ctx);
-		result = result && rhs;
+	while (g_strcmp0(peek(ctx, 0), "-a") == 0) {
+		ctx->pos++;
+		result = eval_primary(ctx) && result;
 	}
-
 	return result;
 }
 
 static gboolean
 eval_expr(TestCtx *ctx)
 {
+	gboolean result = eval_and(ctx);
+
+	while (g_strcmp0(peek(ctx, 0), "-o") == 0) {
+		ctx->pos++;
+		result = eval_and(ctx) || result;
+	}
+	return result;
+}
+
+/*
+ * eval_counted:
+ *
+ * The @argc arguments at @argv, by their number.
+ */
+static gboolean
+eval_counted(TestCtx *ctx, gchar **argv, gint argc)
+{
+	TestCtx rest;
 	gboolean result;
 
-	result = eval_and(ctx);
-
-	while (peek(ctx) != NULL && g_strcmp0(peek(ctx), "-o") == 0) {
-		gboolean rhs;
-
-		advance(ctx);
-		rhs = eval_and(ctx);
-		result = result || rhs;
+	if (argc == 0)
+		return FALSE;
+	if (argc == 1)
+		return argv[0][0] != '\0';
+	if (argc == 2) {
+		if (strcmp(argv[0], "!") == 0)
+			return argv[1][0] == '\0';
+		if (is_unary(argv[0]))
+			return bacon_cond_test_unary(ctx->env, argv[0][1], argv[1]);
+		return fail(ctx, argv[0], "unary operator expected");
 	}
+	if (argc == 3) {
+		if (is_binary(argv[1]))
+			return eval_binary(ctx, argv[0], argv[1], argv[2]);
+		if (strcmp(argv[1], "-a") == 0)
+			return argv[0][0] != '\0' && argv[2][0] != '\0';
+		if (strcmp(argv[1], "-o") == 0)
+			return argv[0][0] != '\0' || argv[2][0] != '\0';
+	}
+	if (argc <= 4 && strcmp(argv[0], "!") == 0)
+		return !eval_counted(ctx, argv + 1, argc - 1);
+	if (argc <= 4 && strcmp(argv[0], "(") == 0 && strcmp(argv[argc - 1], ")") == 0)
+		return eval_counted(ctx, argv + 1, argc - 2);
+	if (argc == 3)
+		return fail(ctx, argv[1], "binary operator expected");
 
+	rest = *ctx;
+	rest.argv = argv;
+	rest.argc = argc;
+	rest.pos = 0;
+	result = eval_expr(&rest);
+	if (rest.pos < argc)
+		fail(&rest, argv[rest.pos], "too many arguments");
+	ctx->error = rest.error;
 	return result;
 }
 
@@ -312,39 +318,27 @@ bacon_test_command_run(BaconCommand  *cmd,
                        gpointer      shell,
                        GError      **error)
 {
-	TestCtx ctx;
-	gboolean is_bracket;
+	TestCtx ctx = { NULL, 0, 0, NULL, FALSE };
 	gboolean result;
 
 	(void)cmd;
-	(void)shell;
-	(void)error;
 
-	is_bracket = (g_strcmp0(argv[0], "[") == 0);
-
-	if (is_bracket) {
-		if (argc < 2 || g_strcmp0(argv[argc - 1], "]") != 0) {
+	argv++;
+	argc--;
+	if (g_strcmp0(argv[-1], "[") == 0) {
+		if (argc < 1 || g_strcmp0(argv[argc - 1], "]") != 0) {
 			g_set_error(error, BACON_ERROR, BACON_ERROR_EXEC,
 			            "[: missing closing ]");
 			return 2;
 		}
-		/* Skip [ and ] */
-		ctx.argv = argv + 1;
-		ctx.argc = argc - 2;
-	} else {
-		/* Skip "test" */
-		ctx.argv = argv + 1;
-		ctx.argc = argc - 1;
+		argc--;
 	}
 
-	ctx.pos = 0;
-
-	/* Empty expression is false */
-	if (ctx.argc == 0)
-		return 1;
-
-	result = eval_expr(&ctx);
-
+	if (shell != NULL)
+		ctx.env = bacon_shell_get_environment(BACON_SHELL(shell));
+	result = eval_counted(&ctx, argv, argc);
+	if (ctx.error)
+		return 2;
 	return result ? 0 : 1;
 }
 

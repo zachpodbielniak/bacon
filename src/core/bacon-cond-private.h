@@ -15,6 +15,18 @@ G_GNUC_INTERNAL gint bacon_cond_evaluate (BaconParser      *parser,
                                           BaconEnvironment *env,
                                           const gchar      *expression);
 
+G_GNUC_INTERNAL gchar *bacon_cond_expand (BaconParser      *parser,
+                                          BaconEnvironment *env,
+                                          const gchar      *source,
+                                          gboolean          pattern);
+
+G_GNUC_INTERNAL gboolean bacon_cond_is_set (BaconEnvironment *env,
+                                            const gchar      *name);
+
+G_GNUC_INTERNAL gboolean bacon_cond_test_unary (BaconEnvironment *env,
+                                                gchar             op,
+                                                const gchar      *operand);
+
 G_END_DECLS
 
 #endif /* BACON_COND_PRIVATE_H */

@@ -229,17 +229,37 @@ next_operand(Cond *cond, gboolean run, OperandKind kind)
 	return run ? expand_operand(cond, start, cond->p, kind) : g_strdup("");
 }
 
-/* Whether the variable or array @name is set. */
-static gboolean
-is_set(Cond *cond, const gchar *name)
+/*
+ * bacon_cond_expand:
+ * @source: a word, or the pattern of ${x#pattern} or of a case command
+ * @pattern: whether what was quoted in it is to match itself only
+ *
+ * Returns: (transfer full): the word, expanded and without its quotes
+ */
+gchar *
+bacon_cond_expand(BaconParser *parser, BaconEnvironment *env,
+                  const gchar *source, gboolean pattern)
 {
-	return bacon_environment_get(cond->env, name) != NULL ||
-	       bacon_environment_get_array(cond->env, name) != NULL ||
-	       bacon_environment_get_assoc(cond->env, name) != NULL;
+	Cond cond = { NULL, NULL, NULL, NULL, 0 };
+
+	cond.parser = parser;
+	cond.env = env;
+	return expand_operand(&cond, source, source + strlen(source),
+	                      pattern ? OPERAND_PATTERN : OPERAND_STRING);
 }
 
-static gboolean
-test_unary(Cond *cond, gchar op, const gchar *operand)
+/* Whether the variable or array @name is set. */
+gboolean
+bacon_cond_is_set(BaconEnvironment *env, const gchar *name)
+{
+	return bacon_environment_get(env, name) != NULL ||
+	       bacon_environment_get_array(env, name) != NULL ||
+	       bacon_environment_get_assoc(env, name) != NULL;
+}
+
+/* The tests of one operand, for [[ ]] and for the test builtin. */
+gboolean
+bacon_cond_test_unary(BaconEnvironment *env, gchar op, const gchar *operand)
 {
 	struct stat st;
 	gboolean found;
@@ -247,7 +267,8 @@ test_unary(Cond *cond, gchar op, const gchar *operand)
 	switch (op) {
 	case 'n': return operand[0] != '\0';
 	case 'z': return operand[0] == '\0';
-	case 'v': return is_set(cond, operand);
+	case 'v': return env != NULL && bacon_cond_is_set(env, operand);
+	case 't': return isatty(atoi(operand));
 	case 'r': return access(operand, R_OK) == 0;
 	case 'w': return access(operand, W_OK) == 0;
 	case 'x': return access(operand, X_OK) == 0;
@@ -368,14 +389,14 @@ cond_primary(Cond *cond, gboolean run)
 		return result;
 	}
 	if (end - start == 2 && *start == '-' &&
-	    strchr("nzvrwxLhaefdspSbc", start[1]) != NULL) {
+	    strchr("nzvtrwxLhaefdspSbc", start[1]) != NULL) {
 		const gchar *next = end + strspn(end, " \t\r\n");
 
 		/* `[[ -f ]]` asks whether the string is empty */
 		if (operand_end(next, OPERAND_STRING) != next) {
 			cond->p = end;
 			right = next_operand(cond, run, OPERAND_STRING);
-			return run && test_unary(cond, start[1], right);
+			return run && bacon_cond_test_unary(cond->env, start[1], right);
 		}
 	}
 
