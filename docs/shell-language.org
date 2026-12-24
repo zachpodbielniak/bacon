@@ -1008,6 +1008,10 @@ $ bacon --norc -c 'cat <<< "heredoc-string"'
 heredoc-string
 #+end_example
 
+A here-document may be read by a command anywhere: in a script file, in the text of =-c= or =eval=, in a loop, a function or a =$( )=. Its delimiter is one word, which ends where a word does (=cat <<EOF|sort=, =cat <<EOF>file=). Its lines start after the line of the command and end at a line that is the delimiter and nothing else; if there is none, bacon warns and takes all that is left. A =<<= in arithmetic (=$((1 << 2))=, =((x <<= 1))=), in quotes, in a comment or in a subscript is not one.
+
+With the delimiter unquoted, variables, =$( )=, backticks and =$(( ))= in the body are expanded. A backslash is taken off in front of =$=, =`= and another backslash, and joins two lines at the end of one; in front of anything else, a quote included, it stays.
+
 Tab-stripped heredoc (=<<-=):
 
 #+begin_example

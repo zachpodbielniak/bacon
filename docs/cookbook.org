@@ -819,7 +819,7 @@ use them in a script as you would in bash.
 
 ** Heredoc-driven config generation
 
-Heredocs work correctly in a script file, outside a compound command:
+Heredocs work in a script file, in a =-c= argument and in a compound command:
 
 #+begin_src sh
 #!/usr/bin/env bacon
@@ -838,10 +838,6 @@ cat /tmp/myapp.conf
 name=myapp
 port=8080
 #+end_example
-
-(A heredoc typed inline inside a =-c= string with literal embedded
-newlines did not print anything in testing — as with control flow, put
-heredocs in an actual script file, not a =-c= argument.)
 
 ** [[ ]] and =~ validation
 

@@ -1001,3 +1001,187 @@ bacon_scan_test(const gchar *p)
 	}
 	return NULL;
 }
+
+/* The text of a word without its quotes; @quoted says whether it had any. */
+static gchar *
+unquote_word(const gchar *p, const gchar *end, gboolean *quoted)
+{
+	GString *out = g_string_new(NULL);
+	gchar quote = 0;
+
+	*quoted = FALSE;
+	for (; p < end; p++) {
+		if (quote == 0 && *p == '$' && p + 1 < end && (p[1] == '\'' || p[1] == '"')) {
+			continue; /* $'...' and $"..." */
+		} else if (*p == quote) {
+			quote = 0;
+		} else if (quote == 0 && (*p == '\'' || *p == '"')) {
+			quote = *p;
+			*quoted = TRUE;
+		} else if (*p == '\\' && quote != '\'' && p + 1 < end &&
+		           (quote == 0 || strchr("\\\"$`", p[1]) != NULL)) {
+			g_string_append_c(out, *++p);
+			*quoted = TRUE;
+		} else {
+			g_string_append_c(out, *p);
+		}
+	}
+	return g_string_free(out, FALSE);
+}
+
+/* A substitution or a quote that is not closed goes on to the end. */
+#define END_OR(found, end) ((found) != NULL && (found) <= (end) ? (found) : (end))
+
+/*
+ * scan_heredocs:
+ * @p: source outside quotes, or inside double quotes with @dquote
+ * @end: where that source stops
+ *
+ * Adds the here-document operators between @p and @end to @found.  What is
+ * not closed goes on to @end: a here-document starts on a line, and the
+ * "$(" or the quote it is in may well end on a later one.
+ */
+static void
+scan_heredocs(
+	const gchar *p,
+	const gchar *end,
+	gboolean dquote,
+	gboolean backtick,
+	GArray *found,
+	guint depth
+){
+	gboolean word = TRUE; /* a word starts here */
+
+	if (depth > SCAN_MAX_DEPTH)
+		return;
+
+	while (p < end) {
+		const gchar *close;
+
+		if (*p == '\\' && p + 1 < end) {
+			p += 2;
+			word = FALSE;
+			continue;
+		}
+		if (*p == '`' || (*p == '$' && p[1] == '(' && p[2] != '(')) {
+			gsize lead = *p == '`' ? 1 : 2;
+
+			close = END_OR(scan_substitution(p, dquote, depth), end);
+			if (p + lead < close)
+				scan_heredocs(p + lead, close, FALSE, backtick || lead == 1,
+				              found, depth + 1);
+			p = close;
+			word = FALSE;
+			continue;
+		}
+		/* "<<" shifts in $(( )), and is text in ${ }. */
+		if (*p == '$' && (p[1] == '(' || p[1] == '{')) {
+			p = END_OR(scan_substitution(p, dquote, depth), end);
+			word = FALSE;
+			continue;
+		}
+		if (dquote) {
+			p++;
+			continue;
+		}
+		if (*p == '$' && p[1] == '\'') {
+			for (p += 2; p < end && *p != '\''; p++) {
+				if (*p == '\\')
+					p++;
+			}
+			p++;
+			word = FALSE;
+			continue;
+		}
+		if (*p == '\'' || *p == '"') {
+			close = END_OR(scan_closed_quote(p, depth), end);
+			if (*p == '"')
+				scan_heredocs(p + 1, close, TRUE, backtick, found, depth + 1);
+			p = close;
+			word = FALSE;
+			continue;
+		}
+		if (*p == '#' && word) {
+			close = strchr(p, '\n');
+			p = END_OR(close, end);
+			continue;
+		}
+		if (*p == '(' && p[1] == '(' && word) {
+			guint level = 0;
+
+			/* (( )) is arithmetic, as in scan_compound() */
+			for (p++; p < end; p++) {
+				if (*p == '(')
+					level++;
+				else if (*p == ')' && --level == 0)
+					break;
+			}
+			p += p < end;
+			continue;
+		}
+		if (word && (g_ascii_isalpha(*p) || *p == '_')) {
+			close = p + strspn(p, G_CSET_A_2_Z G_CSET_a_2_z G_CSET_DIGITS "_");
+			if (*close == '[' && (close = bacon_scan_index(close)) != NULL &&
+			    close < end && (*close == '=' || (*close == '+' && close[1] == '='))) {
+				p = close; /* a[1<<2]=x */
+				word = FALSE;
+				continue;
+			}
+			/* f(1 << 2) is a call in C; a function's "()" is empty. */
+			close = p + strspn(p, G_CSET_A_2_Z G_CSET_a_2_z G_CSET_DIGITS "_");
+			if (*close == '(' && close[1 + strspn(close + 1, " \t")] != ')') {
+				p = END_OR(scan_paren(close + 1, depth), end);
+				word = FALSE;
+				continue;
+			}
+		}
+		if (*p == '<' && p[1] == '<') {
+			BaconHeredoc doc = { NULL, NULL, NULL, FALSE, FALSE, FALSE };
+
+			if (p[2] == '<') {
+				p += 3;
+				word = TRUE;
+				continue;
+			}
+			doc.start = p;
+			doc.strip_tabs = p[2] == '-';
+			p += doc.strip_tabs ? 3 : 2;
+			p += strspn(p, " \t");
+			close = MIN(bacon_scan_word(p), end);
+			if (close > p) {
+				doc.end = close;
+				doc.delimiter = unquote_word(p, close, &doc.literal);
+				doc.backtick = backtick;
+				g_array_append_val(found, doc);
+			}
+			p = MAX(p, close);
+			word = FALSE;
+			continue;
+		}
+		word = g_ascii_isspace(*p) || strchr(";|&()<>", *p) != NULL;
+		p++;
+	}
+}
+
+static void
+clear_heredoc(gpointer data)
+{
+	g_free(((BaconHeredoc *)data)->delimiter);
+}
+
+/*
+ * bacon_scan_heredocs:
+ * @text: source up to the end of a line
+ *
+ * Returns: (transfer full): a #GArray of #BaconHeredoc, the operators of
+ *   here-documents in @text in the order their bodies follow
+ */
+GArray *
+bacon_scan_heredocs(const gchar *text)
+{
+	GArray *found = g_array_new(FALSE, FALSE, sizeof(BaconHeredoc));
+
+	g_array_set_clear_func(found, clear_heredoc);
+	scan_heredocs(text, text + strlen(text), FALSE, FALSE, found, 0);
+	return found;
+}

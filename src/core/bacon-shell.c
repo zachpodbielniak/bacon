@@ -4645,248 +4645,271 @@ starts_with_redirection(const gchar *text)
 	return *p == '<' || *p == '>' || (*p == '&' && p[1] == '>');
 }
 
-/**
- * SECTION: heredoc collection
+/*
+ * Here-documents
  *
- * A single command line may contain several heredoc operators, e.g.
- * `cmd <<A <<B`.  Each operator's body is taken, in document order, from
- * the lines that follow.  The collected bodies are spliced back into the
- * line as herestrings (<<<'body' / <<<"body") so the normal execution
- * path handles them.  Only the last redirect that targets stdin is
- * ultimately read by the command, which matches bash's redirection
- * ordering.
+ * The body of `cmd <<A` is in the lines after the one with the operator, so
+ * it has to be taken off before anything splits, scans or runs those lines.
+ * It is put back into the line as a here-string: the rest of the shell sees
+ * one quoted word, in a loop, a function or a $( ) as anywhere else.
  */
 
-typedef struct
-{
-	const gchar *op_pos;   /* points at the first '<' of << */
-	const gchar *end_pos;  /* points just past the delimiter token */
-	gchar       *delim;    /* the delimiter word (unquoted, owned) */
-	gboolean     strip_tabs;
-	gboolean     literal;
-} HeredocOcc;
-
-static void
-heredoc_occ_free(gpointer data)
-{
-	HeredocOcc *occ = data;
-
-	g_free(occ->delim);
-}
-
-/**
- * find_all_heredocs_in_line:
- * @text: the command line text
- *
- * Scans @text for every heredoc operator (<<) outside of quotes, returning
- * them in left-to-right order.  Each entry records where the operator
- * starts, where the delimiter token ends, and the parsed delimiter
- * attributes.  Returns an empty array when none are found.
- *
- * Returns: (transfer full): a #GArray of #HeredocOcc; free with
- *     g_array_unref().
- */
-static GArray *
-find_all_heredocs_in_line(const gchar *text)
-{
-	GArray *occs;
-	const gchar *p;
-
-	occs = g_array_new(FALSE, FALSE, sizeof(HeredocOcc));
-	g_array_set_clear_func(occs, heredoc_occ_free);
-
-	p = text;
-	while (*p != '\0') {
-		/* Skip quoted strings */
-		if (*p == '\'' || *p == '"') {
-			p = bacon_scan_quoted(p);
-			continue;
-		}
-		/* <<< (herestring) — not a heredoc, skip */
-		if (*p == '<' && *(p + 1) == '<' && *(p + 2) == '<') {
-			p += 3;
-			continue;
-		}
-		/* << (heredoc) */
-		if (*p == '<' && *(p + 1) == '<') {
-			const gchar *op_start;
-			GString *delim;
-			gboolean strip_tabs = FALSE;
-			gboolean literal = FALSE;
-			HeredocOcc occ;
-
-			op_start = p;
-			p += 2;
-
-			/* <<- (tab-stripping) */
-			if (*p == '-') {
-				strip_tabs = TRUE;
-				p++;
-			}
-
-			/* Skip whitespace between << and delimiter */
-			while (*p == ' ' || *p == '\t') p++;
-
-			if (*p == '\0')
-				break;
-
-			delim = g_string_new(NULL);
-
-			if (*p == '"') {
-				literal = TRUE;
-				p++;
-				while (*p != '\0' && *p != '"') {
-					g_string_append_c(delim, *p);
-					p++;
-				}
-				if (*p == '"') p++;
-			} else if (*p == '\'') {
-				literal = TRUE;
-				p++;
-				while (*p != '\0' && *p != '\'') {
-					g_string_append_c(delim, *p);
-					p++;
-				}
-				if (*p == '\'') p++;
-			} else {
-				while (*p != '\0' && *p != ' ' && *p != '\t' &&
-				       *p != '\n' && *p != ';') {
-					g_string_append_c(delim, *p);
-					p++;
-				}
-			}
-
-			if (delim->len == 0) {
-				g_string_free(delim, TRUE);
-				break;
-			}
-
-			occ.op_pos = op_start;
-			occ.end_pos = p;
-			occ.delim = g_string_free(delim, FALSE);
-			occ.strip_tabs = strip_tabs;
-			occ.literal = literal;
-			g_array_append_val(occs, occ);
-			continue;
-		}
-		p++;
-	}
-
-	return occs;
-}
-
-/**
+/*
  * quote_heredoc_body:
- * @content: the heredoc body text
- * @literal: TRUE to suppress variable expansion (single-quote)
+ * @content: the body, each line with its newline
+ * @literal: whether the delimiter was quoted, so that nothing expands
  *
- * Quote @content for embedding as a herestring (<<<'body' or <<<"body"),
- * including the surrounding quotes.  A trailing newline is dropped since
- * the herestring form supplies its own.
- *
- * Returns: (transfer full): the quoted body
+ * Returns: (transfer full): the redirection that gives a command @content
  */
 static gchar *
 quote_heredoc_body(const gchar *content, gboolean literal)
 {
-	GString *escaped;
+	GString *out;
+	gsize length = strlen(content);
+	const gchar *end;
 	const gchar *c;
 
-	escaped = g_string_new(NULL);
+	/* A here-string is never empty: it ends in a newline of its own. */
+	if (length == 0)
+		return g_strdup("</dev/null");
+	end = content + length - (content[length - 1] == '\n' ? 1 : 0);
 
-	for (c = content; *c != '\0'; c++) {
+	out = g_string_new(literal ? "<<<'" : "<<<\"");
+	for (c = content; c < end;) {
+		const gchar *close;
+
 		if (literal) {
-			/*
-			 * Literal mode: the single quotes below are the whole
-			 * of the suppression, which is what they mean in
-			 * POSIX -- nothing expands inside '...'.
-			 *
-			 * This used also to backslash-escape $, ` and \,
-			 * because bacon_parser_expand_variables() tracked no
-			 * quote state and would otherwise have expanded them
-			 * anyway.  Now that it does, the escape is not
-			 * belt-and-braces but a second mechanism doing the
-			 * same job -- and inside single quotes a backslash is
-			 * an ordinary character, so it survived into the body
-			 * and `$VAR` arrived as `\$VAR`.
-			 *
-			 * An embedded ' still has to be closed, escaped and
-			 * reopened; that is the one thing single quotes
-			 * cannot carry themselves.
-			 */
+			/* Nothing is special in '...', so the one thing that needs
+			 * help is the quote itself. */
 			if (*c == '\'')
-				g_string_append(escaped, "'\\''");
+				g_string_append(out, "'\\''");
 			else
-				g_string_append_c(escaped, *c);
-		} else {
-			/* Double-quote escaping: escape ", \, ` (keep $). */
-			if (*c == '"' || *c == '\\' || *c == '`')
-				g_string_append_c(escaped, '\\');
-			g_string_append_c(escaped, *c);
+				g_string_append_c(out, *c);
+			c++;
+			continue;
 		}
+
+		/* A backslash quotes these three, joins two lines, and is an
+		 * ordinary character before anything else: "\$5" is "$5". */
+		if (*c == '\\') {
+			if (c[1] == '\n') {
+				c += 2;
+			} else if (c[1] != '\0' && strchr("$`\\", c[1]) != NULL) {
+				g_string_append_len(out, c, 2);
+				c += 2;
+			} else {
+				g_string_append(out, "\\\\");
+				c++;
+			}
+			continue;
+		}
+
+		/* The quotes in a substitution are its own. */
+		close = bacon_scan_substitution(c, TRUE);
+		if (close != NULL) {
+			g_string_append_len(out, c, (gssize)(close - c));
+			c = close;
+			continue;
+		}
+
+		/* One that is not closed would take the closing quote with it. */
+		if (*c == '"' || *c == '`' ||
+		    (*c == '$' && (c[1] == '(' || c[1] == '{')))
+			g_string_append_c(out, '\\');
+		g_string_append_c(out, *c++);
 	}
-
-	/* Herestring adds its own trailing newline; drop one if present. */
-	if (escaped->len > 0 && escaped->str[escaped->len - 1] == '\n')
-		g_string_truncate(escaped, escaped->len - 1);
-
-	if (literal)
-		g_string_prepend_c(escaped, '\'');
-	else
-		g_string_prepend_c(escaped, '"');
-	g_string_append_c(escaped, literal ? '\'' : '"');
-
-	return g_string_free(escaped, FALSE);
+	g_string_append_c(out, literal ? '\'' : '"');
+	return g_string_free(out, FALSE);
 }
 
-/**
- * rewrite_with_heredocs_content:
- * @text: the original command line containing one or more <<DELIM
- * @occs: the heredoc occurrences found in @text
- * @bodies: (element-type gchar*): the collected bodies, parallel to @occs
+/*
+ * find_heredoc_end:
+ * @lines: the lines after the operator
  *
- * Rewrites @text, replacing each <<DELIM with a herestring holding the
- * matching collected body.  Operators are replaced in order; text between
- * and after them is preserved verbatim.
+ * The delimiter is a line of its own.  A script inside something else, as in
+ * a podomation rule, may be indented as a whole; so when no line is exactly
+ * the delimiter, one that has only blanks beside it will do.
  *
- * Returns: (transfer full): the rewritten command line
+ * Returns: (nullable): the line that ends the here-document
+ */
+static gchar **
+find_heredoc_end(gchar **lines, const BaconHeredoc *doc)
+{
+	gchar **blank = NULL;
+	gchar **line;
+	gboolean joined = FALSE; /* the line before ends in a backslash */
+
+	for (line = lines; *line != NULL; line++) {
+		const gchar *text = *line;
+		gsize length = strlen(text);
+		gsize slashes = 0;
+
+		if (doc->strip_tabs)
+			text += strspn(text, "\t");
+		if (!joined && strcmp(text, doc->delimiter) == 0)
+			return line;
+		if (!joined && blank == NULL) {
+			g_autofree gchar *stripped = g_strstrip(g_strdup(text));
+
+			if (strcmp(stripped, doc->delimiter) == 0)
+				blank = line;
+		}
+		while (slashes < length && (*line)[length - 1 - slashes] == '\\')
+			slashes++;
+		joined = !doc->literal && slashes % 2 == 1;
+	}
+	return blank;
+}
+
+/* Asks for the lines of a here-document, up to and with the last one. */
+static gchar **
+type_heredoc(const BaconHeredoc *doc)
+{
+	g_autoptr(GPtrArray) lines = g_ptr_array_new();
+	gboolean ended = FALSE;
+
+	while (!ended) {
+		char *line = readline("> ");
+		g_autofree gchar *text = NULL;
+
+		if (line == NULL)
+			break; /* end of input */
+		text = g_strstrip(g_strdup(line));
+		ended = strcmp(text, doc->delimiter) == 0;
+		g_ptr_array_add(lines, g_strdup(line));
+		free(line);
+	}
+	g_ptr_array_add(lines, NULL);
+	return (gchar **)g_ptr_array_free(g_steal_pointer(&lines), FALSE);
+}
+
+/*
+ * read_heredocs:
+ * @before: (nullable): the lines of the same command that came before
+ * @line: the next line of it
+ * @next: (inout) (nullable): the lines that follow, moved past those that
+ *   are the body of a here-document; NULL to ask for them
+ *
+ * Returns: (nullable) (transfer full): @line with its here-documents put in,
+ *   or NULL when it has none
  */
 static gchar *
-rewrite_with_heredocs_content(const gchar *text,
-                               GArray       *occs,
-                               GPtrArray    *bodies)
+read_heredocs(const gchar *before, const gchar *line, gchar ***next)
 {
-	GString *result;
+	g_autofree gchar *text = NULL;
+	g_autoptr(GArray) docs = NULL;
+	GString *out;
 	const gchar *cursor;
 	guint i;
 
-	result = g_string_new(NULL);
-	cursor = text;
+	if (strstr(line, "<<") == NULL)
+		return NULL;
 
-	for (i = 0; i < occs->len; i++) {
-		HeredocOcc *occ;
-		gchar *quoted;
+	/* What a line means depends on what is still open before it. */
+	text = before != NULL ? g_strconcat(before, "\n", line, NULL) : g_strdup(line);
+	cursor = text + strlen(text) - strlen(line);
+	docs = bacon_scan_heredocs(text);
+	while (docs->len > 0 && g_array_index(docs, BaconHeredoc, 0).start < cursor)
+		g_array_remove_index(docs, 0);
+	if (docs->len == 0)
+		return NULL;
 
-		occ = &g_array_index(occs, HeredocOcc, i);
+	out = g_string_new(NULL);
+	for (i = 0; i < docs->len; i++) {
+		const BaconHeredoc *doc = &g_array_index(docs, BaconHeredoc, i);
+		g_autoptr(GString) body = g_string_new(NULL);
+		g_autofree gchar *quoted = NULL;
+		g_auto(GStrv) typed = NULL;
+		gchar **p;
+		gchar **end;
 
-		/* Copy text before this << operator. */
-		g_string_append_len(result, cursor,
-		                    (gssize)(occ->op_pos - cursor));
-		g_string_append(result, "<<<");
+		if (next == NULL)
+			typed = type_heredoc(doc);
+		p = next != NULL ? *next : typed;
+		end = find_heredoc_end(p, doc);
+		if (end == NULL)
+			g_printerr("bacon: warning: here-document delimited by "
+			           "end-of-file (wanted `%s')\n", doc->delimiter);
 
-		quoted = quote_heredoc_body(g_ptr_array_index(bodies, i),
-		                            occ->literal);
-		g_string_append(result, quoted);
-		g_free(quoted);
+		for (; *p != NULL && p != end; p++) {
+			/* what is after the last newline of a file is no line */
+			if (**p == '\0' && p[1] == NULL)
+				continue;
+			g_string_append(body, *p + (doc->strip_tabs ? strspn(*p, "\t") : 0));
+			g_string_append_c(body, '\n');
+		}
+		if (next != NULL)
+			*next = *p != NULL ? p + 1 : p;
 
-		cursor = occ->end_pos;
+		if (doc->backtick) {
+			gchar *from = body->str;
+			gchar *to = body->str;
+
+			/* What is in `...` loses a backslash before it is read... */
+			for (; *from != '\0'; from++) {
+				if (*from == '\\' && from[1] != '\0' &&
+				    strchr("$`\\", from[1]) != NULL)
+					from++;
+				*to++ = *from;
+			}
+			g_string_truncate(body, (gsize)(to - body->str));
+		}
+		quoted = quote_heredoc_body(body->str, doc->literal);
+		g_string_append_len(out, cursor, (gssize)(doc->start - cursor));
+		if (doc->backtick) {
+			const gchar *c;
+
+			/* ...and will lose one again. */
+			for (c = quoted; *c != '\0'; c++) {
+				if (*c == '\\' || *c == '`')
+					g_string_append_c(out, '\\');
+				g_string_append_c(out, *c);
+			}
+		} else {
+			g_string_append(out, quoted);
+		}
+		cursor = doc->end;
 	}
+	g_string_append(out, cursor);
+	return g_string_free(out, FALSE);
+}
 
-	/* Append the trailing text after the last delimiter. */
-	if (*cursor != '\0')
-		g_string_append(result, cursor);
+/*
+ * fold_heredocs:
+ *
+ * Does the same for a text of several lines, as given to `-c` or `eval`.
+ * C is left alone: "<<" shifts there.
+ *
+ * Returns: (nullable) (transfer full): the text, or NULL when nothing changed
+ */
+static gchar *
+fold_heredocs(const gchar *text)
+{
+	const gchar *start = text + strspn(text, " \t\n");
+	g_autofree gchar *first = g_strndup(start, strcspn(start, "\n"));
+	g_auto(GStrv) lines = NULL;
+	gchar **next;
+	GString *out;
+	gboolean changed = FALSE;
 
-	return g_string_free(result, FALSE);
+	if (strstr(text, "<<") == NULL || strchr(start, '\n') == NULL ||
+	    (looks_like_c(first) && !needs_compound_continuation(first) &&
+	     bacon_scan_compound(first, NULL) == NULL))
+		return NULL;
+
+	lines = g_strsplit(text, "\n", -1);
+	out = g_string_new(NULL);
+	for (next = lines; *next != NULL;) {
+		const gchar *line = *next++;
+		g_autofree gchar *folded = NULL;
+
+		folded = read_heredocs(out->str, line, &next);
+		changed = changed || folded != NULL;
+		if (line != lines[0])
+			g_string_append_c(out, '\n');
+		g_string_append(out, folded != NULL ? folded : line);
+	}
+	return g_string_free(out, !changed);
 }
 
 /**
@@ -5040,6 +5063,13 @@ execute_text(BaconShell *self, const gchar *text, gboolean typed)
 		priv->expanded_command = FALSE;
 		var_expanded = g_strdup(text);
 		goto parse_expanded;
+	}
+
+	{
+		g_autofree gchar *folded = fold_heredocs(text);
+
+		if (folded != NULL)
+			return execute_text(self, folded, typed);
 	}
 
     /* Emit line-received */
@@ -6667,6 +6697,12 @@ bacon_shell_run(BaconShell *self)
                  * Accumulating a compound shell command.
                  * Append this line and check if the command is complete.
                  */
+				gchar *folded = read_heredocs(repl_shell_accum->str, stripped, NULL);
+
+				if (folded != NULL) {
+					g_free(stripped);
+					stripped = folded;
+				}
                 g_string_append_c(repl_shell_accum, '\n');
                 g_string_append(repl_shell_accum, stripped);
                 if (!needs_compound_continuation(repl_shell_accum->str)) {
@@ -6688,83 +6724,17 @@ bacon_shell_run(BaconShell *self)
                     } else {
                         execute_repl_c(self, stripped);
                     }
-                } else if (needs_compound_continuation(stripped)) {
-                    repl_shell_accum = g_string_new(stripped);
                 } else {
-                    /* Check for heredoc — collect body interactively.
-                     * Several heredocs may appear on one line; each gets a
-                     * body read in document order. */
-                    {
-                        GArray *occs;
+					gchar *folded = read_heredocs(NULL, stripped, NULL);
 
-                        occs = find_all_heredocs_in_line(stripped);
-                        if (occs->len > 0) {
-                            GPtrArray *bodies;
-                            guint oi;
-                            gchar *rewritten;
-
-                            bodies = g_ptr_array_new_with_free_func(g_free);
-
-                            for (oi = 0; oi < occs->len; oi++) {
-                                HeredocOcc *occ;
-                                GString *body;
-
-                                occ = &g_array_index(occs, HeredocOcc, oi);
-                                body = g_string_new(NULL);
-
-                                /* Read continuation lines until delimiter */
-                                while (TRUE) {
-                                    char *hd_line;
-                                    const gchar *check;
-                                    gchar *trimmed;
-
-                                    hd_line = readline("> ");
-                                    if (hd_line == NULL)
-                                        break;  /* EOF */
-
-                                    check = hd_line;
-                                    if (occ->strip_tabs) {
-                                        while (*check == '\t')
-                                            check++;
-                                    }
-                                    trimmed = g_strstrip(g_strdup(check));
-                                    if (strcmp(trimmed, occ->delim) == 0) {
-                                        g_free(trimmed);
-                                        free(hd_line);
-                                        break;
-                                    }
-                                    g_free(trimmed);
-
-                                    if (occ->strip_tabs) {
-                                        const gchar *sl;
-
-                                        sl = hd_line;
-                                        while (*sl == '\t')
-                                            sl++;
-                                        g_string_append(body, sl);
-                                    } else {
-                                        g_string_append(body, hd_line);
-                                    }
-                                    g_string_append_c(body, '\n');
-                                    free(hd_line);
-                                }
-
-                                g_ptr_array_add(bodies,
-                                    g_string_free(body, FALSE));
-                            }
-
-                            rewritten = rewrite_with_heredocs_content(
-                                stripped, occs, bodies);
-                            g_ptr_array_free(bodies, TRUE);
-                            g_array_unref(occs);
-
-                            bacon_shell_run_script(self, rewritten);
-                            g_free(rewritten);
-                        } else {
-                            g_array_unref(occs);
-                            bacon_shell_run_script(self, stripped);
-                        }
-                    }
+					if (folded != NULL) {
+						g_free(stripped);
+						stripped = folded;
+					}
+					if (needs_compound_continuation(stripped))
+						repl_shell_accum = g_string_new(stripped);
+					else
+						bacon_shell_run_script(self, stripped);
                 }
             }
 
@@ -7020,7 +6990,51 @@ starts_shell_compound(const gchar *text)
             return FALSE;
     }
 
-    return needs_compound_continuation(p);
+	/* `if (( n )); then ...; fi` on one line is no more C than on three */
+	return needs_compound_continuation(p) || bacon_scan_compound(p, NULL) != NULL;
+}
+
+/*
+ * run_shell_line:
+ * @line: a line of a script that is shell and not C
+ * @c_accum: (inout): the C before it, which is run first
+ * @brace_depth: (out): how many braces are open in that C
+ * @p: (inout): the position of @line; moved to the last line that belongs
+ *   to it
+ *
+ * Returns: (nullable): the start of a compound command that goes on in the
+ *   lines after @p, or NULL when the command has run
+ */
+static GString *
+run_shell_line(
+	BaconShell *self,
+	const gchar *line,
+	GString **c_accum,
+	int *brace_depth,
+	gchar ***p
+){
+	const gchar *start = line + strspn(line, " \t{");
+	g_autofree gchar *folded = NULL;
+	gchar **next = *p + 1;
+
+	if (*c_accum != NULL) {
+		flush_c_region(self, *c_accum);
+		g_string_free(*c_accum, TRUE);
+		*c_accum = NULL;
+		*brace_depth = 0;
+	}
+
+	/* "<<" shifts in `{ int x = 1 << 4; }` and in `f(1 << 4) | cat` */
+	if (!looks_like_c(start) || starts_shell_compound(start))
+		folded = read_heredocs(NULL, line, &next);
+	if (folded != NULL) {
+		*p = next - 1;
+		line = folded;
+	}
+	if (needs_compound_continuation(line))
+		return g_string_new(line);
+	bacon_shell_run_script(self, line);
+	return NULL;
 }
 
 /**
@@ -7080,8 +7094,14 @@ bacon_shell_execute_lines(BaconShell  *self,
          * lines were each dispatched as separate commands.
          */
         if (shell_accum != NULL) {
+			gchar **next = p + 1;
+			g_autofree gchar *folded = NULL;
+
+			folded = read_heredocs(shell_accum->str, line, &next);
+			if (folded != NULL)
+				p = next - 1;
             g_string_append_c(shell_accum, '\n');
-            g_string_append(shell_accum, line);
+            g_string_append(shell_accum, folded != NULL ? folded : line);
             if (!needs_compound_continuation(shell_accum->str)) {
                 bacon_shell_run_script(self, shell_accum->str);
                 g_string_free(shell_accum, TRUE);
@@ -7168,13 +7188,8 @@ bacon_shell_execute_lines(BaconShell  *self,
          * spanning several lines: collect it before any C detection
          * gets a look at the body. */
         if (starts_shell_compound(line)) {
-            if (c_accum != NULL) {
-                flush_c_region(self, c_accum);
-                g_string_free(c_accum, TRUE);
-                c_accum = NULL;
-                brace_depth = 0;
-            }
-            shell_accum = g_string_new(line);
+            shell_accum = run_shell_line(self, line, &c_accum,
+                                         &brace_depth, &p);
             continue;
         }
 
@@ -7190,26 +7205,16 @@ bacon_shell_execute_lines(BaconShell  *self,
             {
                 if (bacon_scan_brace(lp + 1) != NULL) {
                     /* Complete brace group — execute as shell */
-                    if (c_accum != NULL) {
-                        flush_c_region(self, c_accum);
-                        g_string_free(c_accum, TRUE);
-                        c_accum = NULL;
-                        brace_depth = 0;
-                    }
-                    bacon_shell_run_script(self, line);
+                    shell_accum = run_shell_line(self, line, &c_accum,
+                                                 &brace_depth, &p);
                     continue;
                 }
             }
 
             /* Subshell group ( ... ) */
             if (*lp == '(' && bacon_scan_paren(lp + 1) != NULL) {
-                if (c_accum != NULL) {
-                    flush_c_region(self, c_accum);
-                    g_string_free(c_accum, TRUE);
-                    c_accum = NULL;
-                    brace_depth = 0;
-                }
-                bacon_shell_run_script(self, line);
+                shell_accum = run_shell_line(self, line, &c_accum,
+                                             &brace_depth, &p);
                 continue;
             }
 
@@ -7217,13 +7222,8 @@ bacon_shell_execute_lines(BaconShell  *self,
             if (strncmp(lp, "coproc ", 7) == 0 ||
                 strncmp(lp, "coproc\t", 7) == 0)
             {
-                if (c_accum != NULL) {
-                    flush_c_region(self, c_accum);
-                    g_string_free(c_accum, TRUE);
-                    c_accum = NULL;
-                    brace_depth = 0;
-                }
-                bacon_shell_run_script(self, line);
+                shell_accum = run_shell_line(self, line, &c_accum,
+                                             &brace_depth, &p);
                 continue;
             }
         }
@@ -7242,13 +7242,8 @@ bacon_shell_execute_lines(BaconShell  *self,
                 while (*after == ' ' || *after == '\t')
                     after++;
                 if (*after == '{') {
-                    if (c_accum != NULL) {
-                        flush_c_region(self, c_accum);
-                        g_string_free(c_accum, TRUE);
-                        c_accum = NULL;
-                        brace_depth = 0;
-                    }
-                    bacon_shell_run_script(self, line);
+                    shell_accum = run_shell_line(self, line, &c_accum,
+                                                 &brace_depth, &p);
                     continue;
                 }
             }
@@ -7268,13 +7263,8 @@ bacon_shell_execute_lines(BaconShell  *self,
                     /* Has a shell tail — flush accumulated C, run standalone */
                     g_free(c_expr);
                     g_free(rest);
-                    if (c_accum != NULL) {
-                        flush_c_region(self, c_accum);
-                        g_string_free(c_accum, TRUE);
-                        c_accum = NULL;
-                        brace_depth = 0;
-                    }
-                    bacon_shell_run_script(self, line);
+                    shell_accum = run_shell_line(self, line, &c_accum,
+                                                 &brace_depth, &p);
                     continue;
                 }
                 g_free(c_expr);
@@ -7293,97 +7283,11 @@ bacon_shell_execute_lines(BaconShell  *self,
         }
 
         /*
-         * It's a shell line — flush any accumulated C first,
-         * then execute the shell command.
+         * It's a shell line — flush any accumulated C first, then run it.
+         * A compound command that is not the first thing on its line, or a
+         * subshell, goes on in the lines after it too.
          */
-        if (c_accum != NULL) {
-            flush_c_region(self, c_accum);
-            g_string_free(c_accum, TRUE);
-            c_accum = NULL;
-            brace_depth = 0;
-        }
-
-        /* A compound command that is not the first thing on its line, or
-         * a subshell, goes on in the lines after it too. */
-        if (needs_compound_continuation(line)) {
-            shell_accum = g_string_new(line);
-            continue;
-        }
-
-        /* Check for heredoc: collect body from subsequent lines.  A line
-         * may carry several heredocs (cmd <<A <<B); each gets a body from
-         * the following lines, consumed in document order. */
-        {
-            GArray *occs;
-
-            occs = find_all_heredocs_in_line(line);
-            if (occs->len > 0) {
-                GPtrArray *bodies;
-                guint oi;
-                gchar *rewritten;
-
-                bodies = g_ptr_array_new_with_free_func(g_free);
-
-                for (oi = 0; oi < occs->len; oi++) {
-                    HeredocOcc *occ;
-                    GString *body;
-
-                    occ = &g_array_index(occs, HeredocOcc, oi);
-                    body = g_string_new(NULL);
-
-                    /* Consume subsequent lines until this delimiter. */
-                    while (*(p + 1) != NULL) {
-                        gchar *hd_line;
-                        const gchar *check;
-
-                        p++;
-                        hd_line = *p;
-
-                        check = hd_line;
-                        if (occ->strip_tabs) {
-                            while (*check == '\t')
-                                check++;
-                        }
-
-                        {
-                            gchar *trimmed;
-
-                            trimmed = g_strstrip(g_strdup(check));
-                            if (strcmp(trimmed, occ->delim) == 0) {
-                                g_free(trimmed);
-                                break;
-                            }
-                            g_free(trimmed);
-                        }
-
-                        if (occ->strip_tabs) {
-                            const gchar *stripped_line;
-
-                            stripped_line = hd_line;
-                            while (*stripped_line == '\t')
-                                stripped_line++;
-                            g_string_append(body, stripped_line);
-                        } else {
-                            g_string_append(body, hd_line);
-                        }
-                        g_string_append_c(body, '\n');
-                    }
-
-                    g_ptr_array_add(bodies, g_string_free(body, FALSE));
-                }
-
-                rewritten = rewrite_with_heredocs_content(line, occs, bodies);
-                g_ptr_array_free(bodies, TRUE);
-                g_array_unref(occs);
-
-                bacon_shell_run_script(self, rewritten);
-                g_free(rewritten);
-                continue;
-            }
-            g_array_unref(occs);
-        }
-
-        bacon_shell_run_script(self, line);
+        shell_accum = run_shell_line(self, line, &c_accum, &brace_depth, &p);
     }
 
     /* If the script ran to completion, leave the running flag as we

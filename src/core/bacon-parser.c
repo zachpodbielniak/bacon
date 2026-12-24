@@ -2873,29 +2873,26 @@ expand_variables_internal(BaconParser      *self,
          * Same in-shell evaluation path as $(...) above, so functions,
          * aliases, builtins, and variables remain visible. */
         if (*p == '`') {
-            const gchar *start;
-            gchar *cmd;
+			g_autoptr(GString) command = g_string_new(NULL);
             gchar *output;
 
+			/* The command has these backslashes taken off once more than
+			 * one in $( ). */
             p++;
-            start = p;
             while (p < end_ptr && *p != '`') {
-                if (*p == '\\' && (p + 1) < end_ptr &&
-                    (*(p + 1) == '`' || *(p + 1) == '$' ||
-                     *(p + 1) == '\\'))
-                {
-                    p++;
-                }
+				if (*p == '\\' && (p + 1) < end_ptr &&
+				    (strchr("`$\\", p[1]) != NULL ||
+				     (in_double_quote && p[1] == '"')))
+					p++;
+				g_string_append_c(command, *p);
                 p++;
             }
-            cmd = g_strndup(start, (gsize)(p - start));
             if (p < end_ptr)
                 p++;  /* skip closing ` */
 
-            output = run_cmdsub_in_shell(self, cmd);
+            output = run_cmdsub_in_shell(self, command->str);
 			append_expansion(result, output, -1, in_double_quote, protect, field_ifs(env, in_assignment));
             g_free(output);
-            g_free(cmd);
             continue;
         }
 

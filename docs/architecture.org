@@ -403,8 +403,9 @@ lead byte:
 - Heredoc/here-string operators are recognized lexically here (~<<<~ vs
   ~<<~ vs ~<~, 416-436) but the tokenizer only consumes the *operator*; the
   heredoc *body* (delimiter matching, tab-stripping for ~<<-~, the
-  quoted-delimiter literal mode CLAUDE.md documents under
-  ~quote_heredoc_body()~) is handled downstream, not in this function.
+  quoted-delimiter literal mode) never gets here: ~bacon_scan_heredocs()~ finds the
+  operators in the source, and ~read_heredocs()~ and ~quote_heredoc_body()~ in
+  ~bacon-shell.c~ make a here-string of each before anything is expanded.
 - EOF sentinel always appended (548-550).
 
 Note: ~$(...)~, backticks, ~$((...))~, and process substitution ~<(...)~/

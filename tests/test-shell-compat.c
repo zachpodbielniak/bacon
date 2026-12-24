@@ -417,6 +417,36 @@ static const ShellCase cases[] = {
 	{ "copy-process-substitution", "x=1; f() { echo \"f$x\"; }; cat <(f) <(echo $x; echo 2)" }
 };
 
+/* Run as one text and, as a script file is, by its lines. */
+static const ShellCase scripts[] = {
+	/* A `<<` that starts no here-document */
+	{ "shift", "echo $((1 << 2))\n(( x = 1 << 3 ))\necho $x\n(( x <<= 1 )); echo $x\necho $(( (1<<2) + 1 ))\n" },
+	{ "shift-condition", "if (( 1 << 2 )); then echo y; fi\nfor ((i=1; i < 1<<3; i=i<<1)); do echo $i; done\necho z\n" },
+	{ "shift-index", "a=(p q r s t)\na[1<<2]=u\necho ${a[4]} \"$((1<<1))\"\n" },
+	{ "quoted-operator", "echo \"a << b\" 'c <<d' e\\<\\<f # <<g\necho h\n" },
+	{ "here-string", "cat <<<a\ncat <<< \"b <<c\"\necho d\n" },
+	{ "substitution-shift", "echo \"$(( $(echo 3) << 1 ))\" ${x:-<<y}\necho z\n" },
+
+	/* and one whose delimiter is the end of a command */
+	{ "here-pipe", "cat <<E|cat\na\nE\necho b\n" },
+	{ "here-file", "cat <<E>/dev/null\na\nE\ncat <<E>&2 2>/dev/null;echo b\na\nE\n(cat <<E)\nc\nE\n" },
+	{ "here-list", "cat <<E&&echo b\na\nE\ncat <<E;echo c\nd\nE\n" },
+	{ "here-delimiters", "cat << 'A B'\n$x\nA B\ncat <<\"E\"F\n$x\nEF\ncat <<\\G\n$x\nG\ncat <<-H\n\ta\n\tH\n" },
+	{ "here-two", "cat <<A; cat <<B\n1\nA\n2\nB\ncat <<A <<B\n1\nA\n2\nB\n" },
+	{ "here-empty", "cat <<E\nE\ncat <<E\n\n\nE\necho a\n" },
+	{ "here-loop", "for i in 1 2; do\ncat <<E\n<$i>\nE\ndone\nwhile read x; do echo $x; done <<E\na\nb\nE\n" },
+	{ "here-function", "f() {\ncat <<E\n[$1]\nE\n}\nf a; f b\nif cat <<E\nq\nE\nthen echo t; fi\n" },
+	{ "here-substitution", "x=$(cat <<E\na  b\nE\n)\necho \"$x\"\n" },
+	{ "here-like-code", "cat <<E\n#include <x.h>\nint main(void) {\nif foo; then\nE\necho a\n" },
+
+	/* The characters a backslash is taken off in one, and the others */
+	{ "here-escapes", "x=v\ncat <<E\n\\$x \\\\ \\` \\a \\\" \" ' \\\\$x\nE\n" },
+	{ "here-expansions", "x='a  b'\ncat <<E\n$x ${x} $((1+1)) $(echo \"q  r\") `echo s` '$x' \"$x\"\nE\n" },
+	{ "here-join", "cat <<E\na\\\nb\nE\ncat <<'E'\na\\\nb\nE\n" },
+	{ "here-literal", "cat <<'E'\n\\$x \\\\ \\` `echo a` $(echo b) 'c' \"d\"\nE\n" },
+	{ "backtick-escapes", "echo `echo a\\\\\\\\b` \"`echo \\\"a  b\\\"`\" `echo \\`echo n\\``; x=`echo '\\$y'`; echo \"$x\"\n" }
+};
+
 /* Read a capture after flushing all C/GLib output. The shell runs with
  * actual fd redirection, so external commands and builtins share the oracle. */
 static gchar *
@@ -447,10 +477,9 @@ discard_message(const gchar *domain, GLogLevelFlags level,
 /* Compare status and stdout with Bash; diagnostic wording is deliberately
  * not an oracle. Every case uses a fresh shell and restores process fds. */
 static void
-compare_bash_here(gconstpointer data)
+compare_bash_here(const ShellCase *test, gboolean by_lines)
 {
 	static gchar **environment = NULL;
-	const ShellCase *test = data;
 	g_autoptr(BaconShell) shell = bacon_shell_new(0);
 	g_autofree gchar *expected = NULL;
 	g_autofree gchar *diagnostic = NULL;
@@ -484,7 +513,14 @@ compare_bash_here(gconstpointer data)
 	saved_err = dup(STDERR_FILENO);
 	g_assert_cmpint(dup2(fileno(output), STDOUT_FILENO), >=, 0);
 	g_assert_cmpint(dup2(fileno(errors), STDERR_FILENO), >=, 0);
-	result = bacon_shell_execute_line(shell, test->command);
+	if (by_lines) {
+		g_auto(GStrv) lines = g_strsplit(test->command, "\n", -1);
+
+		bacon_shell_execute_lines(shell, lines);
+		result = bacon_shell_get_last_exit_code(shell);
+	} else {
+		result = bacon_shell_execute_line(shell, test->command);
+	}
 	fflush(NULL);
 	g_assert_cmpint(dup2(saved_out, STDOUT_FILENO), >=, 0);
 	g_assert_cmpint(dup2(saved_err, STDERR_FILENO), >=, 0);
@@ -544,7 +580,14 @@ compare_bash(gconstpointer data)
 		g_test_trap_assert_passed();
 		return;
 	}
-	compare_bash_here(data);
+	compare_bash_here(test, FALSE);
+}
+
+static void
+compare_script(gconstpointer data)
+{
+	compare_bash_here(data, FALSE);
+	compare_bash_here(data, TRUE);
 }
 
 static gpointer
@@ -804,6 +847,12 @@ main(int argc, char **argv)
 
 		g_test_add_data_func(path, &cases[i], compare_bash);
 		g_test_add_data_func(threaded, &cases[i], compare_bash_threaded);
+	}
+	for (i = 0; i < G_N_ELEMENTS(scripts); i++) {
+		g_autofree gchar *path = g_strconcat("/shell-compat/script/",
+		                                     scripts[i].name, NULL);
+
+		g_test_add_data_func(path, &scripts[i], compare_script);
 	}
 	g_test_add_func("/shell-compat/typed-history", test_typed_history);
 	g_test_add_func("/shell-compat/host-command", test_host_command);

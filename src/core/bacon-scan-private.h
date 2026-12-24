@@ -65,6 +65,19 @@ G_GNUC_INTERNAL const gchar *bacon_scan_brace (const gchar *p);
 
 G_GNUC_INTERNAL const gchar *bacon_scan_test (const gchar *p);
 
+/* The operator of a here-document. */
+typedef struct
+{
+	const gchar *start;      /* the "<<" */
+	const gchar *end;        /* just past the delimiter */
+	gchar       *delimiter;  /* owned, without its quotes */
+	gboolean     strip_tabs; /* "<<-" */
+	gboolean     literal;    /* the delimiter was quoted */
+	gboolean     backtick;   /* inside `...`, which takes off a backslash */
+} BaconHeredoc;
+
+G_GNUC_INTERNAL GArray *bacon_scan_heredocs (const gchar *text);
+
 G_END_DECLS
 
 #endif /* BACON_SCAN_PRIVATE_H */
