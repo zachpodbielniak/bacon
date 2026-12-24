@@ -873,8 +873,8 @@ the returned pointers. Three signals: ~job-started~, ~job-finished~,
 | ~setpgid(pid, pgid)~ | =bacon-pipeline.c:716= | parent places a forked stage into the job's group |
 | ~tcsetpgrp(STDIN_FILENO, pgid)~ | =bacon-pipeline.c:720= | hands the terminal to stage 0's group |
 | ~tcsetpgrp(STDIN_FILENO, getpgrp())~ | =bacon-pipeline.c:799= | reclaims the terminal after the pipeline finishes |
-| ~setpgid(0, 0)~ | =bacon-shell.c:5429= | background (~&~) fork child: new group, no terminal handoff |
-| ~setpgid(bg_pid, bg_pid)~ | =bacon-shell.c:5437= | parent mirrors the child's group in the job table |
+| ~setpgid(0, 0)~ | ~bacon_child_enter_background()~ | background (~&~) fork child: new group under job control, else the shell's; no terminal handoff |
+| ~setpgid(bg_pid, bg_pid)~ | =bacon-shell.c:5437= | parent does the same, whichever runs first |
 
 ** Foreground/background transitions
 

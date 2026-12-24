@@ -306,6 +306,9 @@ bacon_child_set_subshell(BaconChild *self, const gchar *program, int fd)
 
 /* ---- In the child: async-signal-safe calls only ---- */
 
+/* Whether this process is a part of a script's background job. */
+static gboolean ignoring_interrupts;
+
 /* What a program expects, whatever this process ignores or handles. */
 void
 bacon_child_reset_signals(void)
@@ -315,8 +318,47 @@ bacon_child_reset_signals(void)
 	};
 	guint i;
 
-	for (i = 0; i < G_N_ELEMENTS(numbers); i++)
-		signal(numbers[i], SIG_DFL);
+	for (i = 0; i < G_N_ELEMENTS(numbers); i++) {
+		if (!ignoring_interrupts || (numbers[i] != SIGINT && numbers[i] != SIGQUIT))
+			signal(numbers[i], SIG_DFL);
+	}
+}
+
+void
+bacon_child_ignore_interrupts(void)
+{
+	ignoring_interrupts = TRUE;
+	signal(SIGINT, SIG_IGN);
+	signal(SIGQUIT, SIG_IGN);
+}
+
+/*
+ * bacon_child_enter_background:
+ * @own_group: whether the shell has job control
+ *
+ * A job of a prompt has a process group, by which it is stopped and resumed.
+ * One of a script stays in the group of the script: who ends that, as a time
+ * limit does, ends all it has started.  So that a ^C at the terminal still
+ * leaves it alone and it does not take what is typed there, it ignores the
+ * one and does not read the other.
+ */
+void
+bacon_child_enter_background(gboolean own_group)
+{
+	int fd;
+
+	if (own_group) {
+		setpgid(0, 0);
+		return;
+	}
+	bacon_child_ignore_interrupts();
+	if (!isatty(STDIN_FILENO))
+		return;
+	fd = open("/dev/null", O_RDONLY);
+	if (fd > STDIN_FILENO) {
+		dup2(fd, STDIN_FILENO);
+		close(fd);
+	}
 }
 
 /* strerror() may allocate, and may take a lock. */

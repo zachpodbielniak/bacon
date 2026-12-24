@@ -1052,7 +1052,7 @@ When one part is a compound command or an assignment, every part is expanded by 
 
 A command that does not exist is reported by its own part, with status 127 in =PIPESTATUS=, and the others run.
 
-The status is that of the last part, or under =set -o pipefail= of the last one that failed. =!= in front inverts it, for a compound command as well. A =&= after a compound command or a pipeline runs it in the background. The =[1] PID= line is shown only by a shell somebody types at.
+The status is that of the last part, or under =set -o pipefail= of the last one that failed. =!= in front inverts it, for a compound command as well. A =&= after a compound command or a pipeline runs it in the background. Such a job has a process group of its own only where jobs are controlled, at a prompt or under =set -m=. In a script it stays in the group of the script, so that whoever ends that ends it too; there it ignores =SIGINT= and =SIGQUIT=, and does not read from the terminal. The =[1] PID= line is shown only by a shell somebody types at.
 
 ** =set -e=
 

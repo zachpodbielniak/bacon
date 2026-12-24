@@ -289,11 +289,61 @@ test_job_wait_no_jobs(void)
 	g_assert_cmpint(rc, ==, 0);
 }
 
+/* Whether the `sleep` that @pid becomes ignores ^C. */
+static gboolean
+ignores_interrupts(pid_t pid)
+{
+	g_autofree gchar *path = g_strdup_printf("/proc/%d/status", (int)pid);
+	guint i;
+
+	for (i = 0; i < 500; i++) {
+		g_autofree gchar *text = NULL;
+		const gchar *mask;
+
+		g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+		mask = strstr(text, "SigIgn:");
+		g_assert_nonnull(mask);
+		/* before that it is still a copy of this program */
+		if (g_str_has_prefix(text, "Name:\tsleep\n"))
+			return (g_ascii_strtoull(mask + strlen("SigIgn:\t"), NULL, 16) &
+			        (1 << (SIGINT - 1))) != 0;
+		g_usleep(10000);
+	}
+	g_error("%d did not start", (int)pid);
+	return FALSE;
+}
+
+/*
+ * Every job had a group of its own, so who killed the group of a script at a
+ * time limit left what the script had started.  It is one's only where jobs
+ * are controlled.
+ */
+static void
+test_job_process_group(void)
+{
+	static const BaconFlags modes[] = { BACON_FLAG_NONE, BACON_FLAG_MONITOR };
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(modes); i++) {
+		g_autoptr(BaconShell) shell = make_shell();
+		pid_t pid;
+
+		bacon_shell_set_flags(shell, modes[i]);
+		g_assert_cmpint(bacon_shell_execute_line(shell, "sleep 30 &"), ==, 0);
+		pid = atoi(bacon_environment_get(bacon_shell_get_environment(shell), "!"));
+		g_assert_cmpint(pid, >, 0);
+		g_assert_cmpint(getpgid(pid), ==, i == 0 ? getpgrp() : pid);
+		g_assert_true(ignores_interrupts(pid) == (i == 0));
+		reap_all_jobs(shell);
+	}
+}
+
 int
 main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
 
+	g_test_add_func("/job/process-group",         test_job_process_group);
 	g_test_add_func("/job/background-listed",     test_job_background_listed);
 	g_test_add_func("/job/multiple-numbering",    test_job_multiple_numbering);
 	g_test_add_func("/job/background-exit-reaped", test_job_background_exit_reaped);

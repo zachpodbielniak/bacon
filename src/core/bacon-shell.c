@@ -5943,6 +5943,8 @@ run_pipelines:
             g_autofree gchar **child_argv = NULL;
             pid_t bg_pid;
 
+			gboolean own_group = (priv->flags &
+			                      (BACON_FLAG_INTERACTIVE | BACON_FLAG_MONITOR)) != 0;
             child = prepare_background(self, pipeline, &child_argv);
             fflush(stdout);
             fflush(stderr);
@@ -5951,7 +5953,7 @@ run_pipelines:
                 /* Child: run the pipeline and exit */
                 gint exit_code;
 
-                setpgid(0, 0);
+				bacon_child_enter_background(own_group);
                 if (child != NULL) {
                     bacon_child_reset_signals();
                     bacon_child_exec(child);
@@ -5963,7 +5965,8 @@ run_pipelines:
                 gchar pid_str[16];
                 guint job_id;
 
-                setpgid(bg_pid, bg_pid);
+				if (own_group)
+					setpgid(bg_pid, bg_pid);
 
                 /* Store $! */
                 g_snprintf(pid_str, sizeof(pid_str), "%d",

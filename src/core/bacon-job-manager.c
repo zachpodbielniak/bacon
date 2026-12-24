@@ -267,6 +267,16 @@ bacon_job_manager_get_job(BaconJobManager *self,
     return bacon_job_copy(job);
 }
 
+/* A job started without job control is in the group of the shell. */
+static void
+continue_job(BaconJob *job)
+{
+	if (getpgid(job->pid) == job->pid)
+		kill(-job->pid, SIGCONT);
+	else
+		kill(job->pid, SIGCONT);
+}
+
 void
 bacon_job_manager_foreground(BaconJobManager *self,
                              guint           id)
@@ -296,7 +306,7 @@ bacon_job_manager_foreground(BaconJobManager *self,
 
     /* If stopped, resume it */
     if (job->stopped) {
-        kill(-job->pid, SIGCONT);
+		continue_job(job);
         job->stopped = FALSE;
         job->running = TRUE;
     }
@@ -347,7 +357,7 @@ bacon_job_manager_background(BaconJobManager *self,
     }
 
     if (job->stopped) {
-        kill(-job->pid, SIGCONT);
+		continue_job(job);
         job->stopped = FALSE;
         job->running = TRUE;
     }

@@ -57,6 +57,9 @@ G_GNUC_INTERNAL int bacon_redirection_open_text (const gchar *text,
 
 /* In the child: */
 G_GNUC_INTERNAL void     bacon_child_reset_signals (void);
+G_GNUC_INTERNAL void     bacon_child_enter_background (gboolean own_group);
+/* From here on ^C ends neither this process nor what it starts. */
+G_GNUC_INTERNAL void     bacon_child_ignore_interrupts (void);
 G_GNUC_INTERNAL gboolean bacon_child_redirect (BaconChild *self);
 G_GNUC_INTERNAL void     bacon_child_exec (BaconChild *self) G_GNUC_NORETURN;
 

@@ -297,6 +297,7 @@ bacon_subshell_main(const gchar *descriptor)
 	guint flags;
 	gsize i;
 	gint status;
+	struct sigaction interrupt;
 
 	if (!g_ascii_string_to_unsigned(descriptor, 10, 0, G_MAXINT, &fd, NULL)) {
 		g_printerr("bacon: --subshell: %s: not a descriptor\n", descriptor);
@@ -322,6 +323,10 @@ bacon_subshell_main(const gchar *descriptor)
 	stages = g_variant_get_child_value(state, 3);
 	g_variant_get_child(state, 4, "v", &own);
 	g_variant_get_child(state, 5, "v", &variables);
+
+	/* Ignored is what a background job of a script finds them. */
+	if (sigaction(SIGINT, NULL, &interrupt) == 0 && interrupt.sa_handler == SIG_IGN)
+		bacon_child_ignore_interrupts();
 
 	/* A copy of a shell at a prompt is not stopped apart from it. */
 	if ((flags & (BACON_FLAG_INTERACTIVE | BACON_FLAG_MONITOR)) != 0)
