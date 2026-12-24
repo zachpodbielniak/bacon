@@ -240,6 +240,7 @@ $(OUTDIR)/test-lsp-%: $(OBJDIR)/tests/test-lsp-%.o $(LSP_LIB_OBJS) $(OUTDIR)/$(L
 
 # Core test binaries
 $(OBJDIR)/tests/test-bashrc-aliases.o: src/main.c src/bacon-version.h $(CRISPY_DIR)/src/crispy-version.h
+$(OBJDIR)/tests/test-structured-pipeline.o: $(wildcard modules/structured_pipeline/*.[ch])
 
 $(OUTDIR)/test-%: $(OBJDIR)/tests/test-%.o $(OUTDIR)/$(LIB_SHARED_FULL)
 	$(CC) -o $@ $< $(TEST_LDFLAGS)

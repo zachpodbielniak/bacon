@@ -580,7 +580,7 @@ handle_builtins(GPtrArray *argv, gint *exit_code)
 	    "ls --structured",    "Enumerate directory as structured data",     "GVariant",
 	    "where",              "Filter rows by column predicate",            "GVariant",
 	    "select",             "Project (pick) columns",                     "GVariant",
-	    "sort-by / sort",     "Sort rows by column [--desc]",              "GVariant",
+	    "sort-by",            "Sort rows by column [--desc]",              "GVariant",
 	    "from-json",          "Parse JSON from stdin into structured data", "GVariant",
 	    "to-json",            "Serialize structured data as JSON text",     "text",
 	    "to-table",           "Render structured data as ASCII table",      "text",
@@ -1220,7 +1220,6 @@ is_structured_command(GPtrArray *argv)
 	return (strcmp(cmd, "where") == 0 ||
 	        strcmp(cmd, "select") == 0 ||
 	        strcmp(cmd, "sort-by") == 0 ||
-	        strcmp(cmd, "sort") == 0 ||
 	        strcmp(cmd, "to-json") == 0 ||
 	        strcmp(cmd, "to-table") == 0 ||
 	        strcmp(cmd, "from-json") == 0);
@@ -1252,6 +1251,48 @@ is_ls_structured(GPtrArray *argv)
 	}
 
 	return FALSE;
+}
+
+/*
+ * is_structured_stage:
+ *
+ * Returns TRUE if stage @index of a pipeline is one of ours.
+ *
+ * `sort` is another name of sort-by where rows come in, and nowhere else: it
+ * is a program too, and `cmd | sort` was claimed for a command that no
+ * handler here ran, so it printed nothing.
+ */
+static gboolean
+is_structured_stage(GPtrArray *stages, guint index)
+{
+	GPtrArray *argv = bacon_pipeline_stage_get_argv(g_ptr_array_index(stages, index));
+	GPtrArray *before;
+	const gchar *cmd;
+	guint i;
+
+	if (is_structured_command(argv))
+		return TRUE;
+	if (index == 0 || argv == NULL || argv->len == 0 ||
+	    g_strcmp0(g_ptr_array_index(argv, 0), "sort") != 0)
+		return FALSE;
+
+	/* any other option is one of the program's */
+	for (i = 1; i < argv->len; i++)
+	{
+		const gchar *arg = g_ptr_array_index(argv, i);
+
+		if (arg != NULL && arg[0] == '-' && strcmp(arg, "--desc") != 0)
+			return FALSE;
+	}
+
+	/* what to-json and to-table give is text */
+	before = bacon_pipeline_stage_get_argv(g_ptr_array_index(stages, index - 1));
+	if (is_ls_structured(before))
+		return TRUE;
+	if (!is_structured_stage(stages, index - 1))
+		return FALSE;
+	cmd = g_ptr_array_index(before, 0);
+	return strcmp(cmd, "to-json") != 0 && strcmp(cmd, "to-table") != 0;
 }
 
 /* ── BaconModule virtual methods ────────────────────────────────────── */
@@ -1342,11 +1383,7 @@ bacon_structured_pipeline_module_intercept_command(BaconCommandInterceptor *self
 		/* Find the first structured verb. */
 		for (k = 1; k < stages->len; k++)
 		{
-			BaconPipelineStage *st;
-
-			st = g_ptr_array_index(stages, k);
-			if (is_structured_command(
-			        bacon_pipeline_stage_get_argv(st)))
+			if (is_structured_stage(stages, k))
 				break;
 		}
 
@@ -1359,11 +1396,7 @@ bacon_structured_pipeline_module_intercept_command(BaconCommandInterceptor *self
 
 			for (j = k; j < stages->len; j++)
 			{
-				BaconPipelineStage *st;
-
-				st = g_ptr_array_index(stages, j);
-				if (!is_structured_command(
-				        bacon_pipeline_stage_get_argv(st)))
+				if (!is_structured_stage(stages, j))
 				{
 					rest_structured = FALSE;
 					break;
@@ -1489,13 +1522,7 @@ bacon_structured_pipeline_module_intercept_command(BaconCommandInterceptor *self
 		structured_end = 1;
 		for (i = 1; i < stages->len; i++)
 		{
-			BaconPipelineStage *st;
-			GPtrArray *st_argv;
-
-			st = g_ptr_array_index(stages, i);
-			st_argv = bacon_pipeline_stage_get_argv(st);
-
-			if (!is_structured_command(st_argv))
+			if (!is_structured_stage(stages, i))
 				break;
 
 			structured_end = i + 1;
@@ -1757,7 +1784,7 @@ run_one_structured_stage(BaconPipelineStage *stage, gint *exit_code)
 		                    exit_code);
 	if (strcmp(cmd, "select") == 0)
 		return handle_select(argv, exit_code);
-	if (strcmp(cmd, "sort-by") == 0)
+	if (strcmp(cmd, "sort-by") == 0 || strcmp(cmd, "sort") == 0)
 		return handle_sort_by(argv, exit_code);
 	if (strcmp(cmd, "from-json") == 0)
 		return handle_from_json(argv, exit_code);
@@ -1850,7 +1877,7 @@ bacon_structured_pipeline_module_command_interceptor_init(BaconCommandIntercepto
  * Known command names provided by this module.
  */
 static const gchar *structured_commands[] = {
-	"where", "select", "sort-by", "sort",
+	"where", "select", "sort-by",
 	"from-json", "to-json", "to-table",
 	"builtins",
 	NULL
@@ -1954,8 +1981,7 @@ bacon_structured_pipeline_module_complete(BaconCompletionProvider *provider,
 	/*
 	 * After "sort-by " or "sort-by COLUMN ", complete --desc.
 	 */
-	if (g_str_has_prefix(trimmed, "sort-by ") ||
-	    g_str_has_prefix(trimmed, "sort "))
+	if (g_str_has_prefix(trimmed, "sort-by "))
 	{
 		gchar **tokens;
 		guint n_tokens;
@@ -1968,7 +1994,7 @@ bacon_structured_pipeline_module_complete(BaconCompletionProvider *provider,
 				n_tokens++;
 		}
 
-		/* "sort-by COLUMN " or "sort COLUMN " -> offer --desc */
+		/* "sort-by COLUMN " -> offer --desc */
 		if (n_tokens >= 2)
 		{
 			const gchar *last_tok = "";

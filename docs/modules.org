@@ -571,7 +571,7 @@ through a pipeline, with SQL/PowerShell-ish filter/select/sort verbs.
   where COLUMN OP VALUE           # OP: == != > < >= <= =~ (regex)
   where { .COLUMN OP VALUE }      # brace form, see gotcha below
   select COLUMN [COLUMN...]
-  sort-by COLUMN [--desc]         # "sort" also accepted as an alias
+  sort-by COLUMN [--desc]         # also "sort", right after rows
   from-json
   to-json [--pretty]
   to-table [--no-header]
@@ -579,6 +579,10 @@ through a pipeline, with SQL/PowerShell-ish filter/select/sort verbs.
   #+end_src
   =where= also understands size suffixes =K=/=M=/=G=/=T= (powers of
   1024) in the value, e.g. =where size > 1M=.
+  =sort= is =sort-by= only right after =ls --structured= or another of
+  these commands that gives rows, and without options but =--desc=.
+  Everywhere else (=ps | sort=, =... | to-table | sort -r=) it is the
+  program.
 - *Requirements:* none beyond GIO (used for =ls --structured='s
   directory enumeration).
 - *How it chains:* for a pipeline whose *leading* stages are all

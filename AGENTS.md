@@ -203,6 +203,7 @@ Test files:
 - `test-glob.c` — pathname glob expansion (per-token quote flag, no-match-literal, bracket/`?` classes, dot-rule)
 - `test-pipeline-exec.c` — end-to-end pipeline execution (multi-stage, `wc`, pipefail, `|&` merge, SIGPIPE, stdin-redir+pipe)
 - `test-job-runtime.c` — real background jobs (`&`, `wait`/`wait %N`, `kill %N`, `disown`, numbering, reaping)
+- `test-structured-pipeline.c` — the structured_pipeline module, whose source it includes: which pipelines it takes
 - `test-redirections.c` — I/O redirection, fd duplication, heredocs
 - `test-tab-complete.c` — tab completion engine, CDPATH completion
 - `test-environment.c` — environment variable operations

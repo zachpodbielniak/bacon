@@ -774,6 +774,11 @@ scan_compound(const gchar *p, gboolean *open, guint depth)
 	for (i = 0; i < G_N_ELEMENTS(kinds); i++) {
 		if (!at_word(p, kinds[i].open))
 			continue;
+		/* `ls --structured | select name size` picks columns; only with a
+		 * name and "in" is it the loop. */
+		if (strcmp(kinds[i].open, "select") == 0 &&
+		    !at_word(skip_space(bacon_scan_word(skip_space(p + strlen("select")))), "in"))
+			return NULL;
 		p = scan_list(p + strlen(kinds[i].open), kinds[i].close, LIST_WHOLE,
 		              open, depth);
 		*open = p == NULL;
