@@ -49,6 +49,7 @@
 #include <sys/wait.h>
 #include <errno.h>
 #include <dirent.h>
+#include <fnmatch.h>
 
 /**
  * SECTION:bacon-shell
@@ -100,7 +101,8 @@ struct _BaconShellPrivate
     int               sig_pipe[2];
     gboolean          in_input_filter; /* re-entrancy guard for the input-filter chain */
     gboolean          assignment_error; /* a subscript was not one */
-    gboolean          unbound_error;   /* set -u: an unset variable was referenced */
+	gint              error_status;    /* of the expansion that failed */
+    gboolean          unbound_error;   /* an expansion failed: ${x?}, or $x under set -u */
     gboolean          did_shutdown;    /* bacon_shell_shutdown() has run */
 };
 
@@ -718,6 +720,41 @@ bacon_shell_report_unbound_variable(BaconShell  *self,
     g_printerr("bacon: %s: unbound variable\n",
                name != NULL ? name : "");
     priv->unbound_error = TRUE;
+	priv->error_status = 127;
+}
+
+void
+bacon_shell_report_expansion_error(BaconShell *self, const gchar *parameter,
+                                   const gchar *message, gint status)
+{
+	BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
+
+	/* The first error is the one the command stops at. */
+	if (priv->unbound_error)
+		return;
+	g_printerr("bacon: %s: %s\n", parameter, message);
+	priv->unbound_error = TRUE;
+	priv->error_status = status;
+}
+
+/*
+ * expansion_failed:
+ * @status: (out): the status of the command, if so
+ *
+ * Returns: whether an expansion of the command failed, in which case it is
+ *   abandoned and, unless somebody types at it, the shell too
+ */
+static gboolean
+expansion_failed(BaconShellPrivate *priv, gint *status)
+{
+	if (!priv->unbound_error)
+		return FALSE;
+	priv->unbound_error = FALSE;
+	*status = priv->error_status;
+	priv->last_exit_code = *status;
+	if (!(priv->flags & BACON_FLAG_INTERACTIVE))
+		priv->running = FALSE;
+	return TRUE;
 }
 
 BaconCommand *
@@ -769,6 +806,14 @@ bacon_shell_register_builtin(BaconShell   *self,
 }
 
 /* ---- Command lookup ---- */
+
+gboolean
+bacon_shell_remove_function(BaconShell *self, const gchar *name)
+{
+	BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
+
+	return g_hash_table_remove(priv->shell_funcs, name);
+}
 
 gboolean
 bacon_shell_has_function(BaconShell *self, const gchar *name)
@@ -3204,6 +3249,7 @@ try_for_command(BaconShell  *self,
 
         /* Behind a word of its own, `x=$y` in the list is an argument
          * and splits; at the start it would be an assignment. */
+        priv->unbound_error = FALSE;
         command = g_strconcat("in ", list_str, NULL);
         braces = bacon_parser_expand_braces(priv->parser, command);
         tildes = bacon_parser_expand_tilde(priv->parser, braces);
@@ -3211,6 +3257,9 @@ try_for_command(BaconShell  *self,
         expanded_list = bacon_parser_expand_shell_words(priv->parser, tildes,
                                                         priv->env);
         g_free(tildes);
+
+        if (expansion_failed(priv, exit_code))
+            return TRUE;
 
         tokens = bacon_parser_tokenize(priv->parser, expanded_list);
         if (tokens == NULL) {
@@ -3335,6 +3384,7 @@ try_case_command(BaconShell  *self,
     const gchar *case_kw;
     const gchar *in_kw;
     const gchar *esac_kw;
+    BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
     gchar *word;
     const gchar *p;
 
@@ -3368,31 +3418,15 @@ try_case_command(BaconShell  *self,
      * by falling through the earlier arms rather than by comparison.
      */
     {
-        BaconShellPrivate *wpriv;
         gchar *expanded_word;
 
-        wpriv = bacon_shell_get_instance_private(self);
-        expanded_word = bacon_parser_expand_variables(wpriv->parser, word,
-                                                      wpriv->env);
-        if (expanded_word != NULL) {
+        priv->unbound_error = FALSE;
+        expanded_word = bacon_cond_expand(priv->parser, priv->env, word, FALSE);
+        g_free(word);
+        word = expanded_word;
+        if (expansion_failed(priv, exit_code)) {
             g_free(word);
-            word = g_strstrip(expanded_word);
-        }
-
-        /* `case "$V" in a*)` must compare abc, not "abc". */
-        {
-            gsize wlen;
-
-            wlen = strlen(word);
-            if (wlen >= 2 &&
-                ((word[0] == '"' && word[wlen - 1] == '"') ||
-                 (word[0] == '\'' && word[wlen - 1] == '\''))) {
-                gchar *unquoted;
-
-                unquoted = g_strndup(word + 1, wlen - 2);
-                g_free(word);
-                word = unquoted;
-            }
+            return TRUE;
         }
     }
 
@@ -3458,30 +3492,31 @@ try_case_command(BaconShell  *self,
             /* Match: * matches everything, glob match otherwise */
             matched = fallthrough; /* ;& carries forward */
             if (!matched) {
-                if (g_strcmp0(pattern, "*") == 0) {
-                    matched = TRUE;
-                } else {
-                    gchar **pats;
-                    gint j;
+				const gchar *start = pattern;
 
-                    pats = g_strsplit(pattern, "|", -1);
-                    for (j = 0; pats[j] != NULL; j++) {
-                        gchar *pat;
+				/* a|"b|c"|[d-f]: cut at the bars that are not quoted */
+				while (!matched) {
+					const gchar *bar = start;
+					g_autofree gchar *source = NULL;
+					g_autofree gchar *glob = NULL;
 
-                        pat = g_strstrip(g_strdup(pats[j]));
-                        if (g_pattern_match_simple(pat, word))
-                            matched = TRUE;
-                        g_free(pat);
-                        if (matched)
-                            break;
-                    }
-                    g_strfreev(pats);
-                }
+					while (*bar != '\0' && *bar != '|') {
+						const gchar *next = bacon_scan_word(bar);
+
+						bar = next > bar ? next : bar + 1;
+					}
+					source = extract_between(start, bar);
+					glob = bacon_cond_expand(priv->parser, priv->env, source, TRUE);
+					matched = fnmatch(glob, word, 0) == 0;
+					if (*bar == '\0')
+						break;
+					start = bar + 1;
+				}
             }
             fallthrough = FALSE;
 
             if (matched) {
-                *exit_code = bacon_shell_execute_line(self, body);
+                *exit_code = bacon_shell_run_script(self, body);
                 g_free(pattern);
                 g_free(body);
                 if (term_type == 1) {
@@ -3634,12 +3669,7 @@ try_double_bracket_test(BaconShell  *self,
 	*exit_code = bacon_cond_evaluate(priv->parser, priv->env, expression);
 
 	/* set -u, as for any other command */
-	if (priv->unbound_error) {
-		priv->unbound_error = FALSE;
-		*exit_code = 127;
-		if (!(priv->flags & BACON_FLAG_INTERACTIVE))
-			priv->running = FALSE;
-	}
+	expansion_failed(priv, exit_code);
 	return TRUE;
 }
 
@@ -4210,9 +4240,12 @@ try_compound_command(BaconShell  *self,
             priv = bacon_shell_get_instance_private(self);
             expr = g_strndup(expr_start,
                               (gsize)(expr_end - expr_start));
+            priv->unbound_error = FALSE;
             val = bacon_parser_eval_arithmetic(priv->parser, expr,
                                                priv->env);
             g_free(expr);
+            if (expansion_failed(priv, exit_code))
+                return TRUE;
             *exit_code = (val != 0) ? 0 : 1;
             return TRUE;
         }
@@ -4976,17 +5009,13 @@ execute_text(BaconShell *self, const gchar *text, gboolean typed)
     g_free(expanded);
 
     /*
-     * set -u: the expander raised an unbound-variable error.  bash
-     * abandons the command and, non-interactively, the shell.
+     * The expander raised an error: an unset variable under set -u, or
+     * ${x?}.  bash abandons the command and, non-interactively, the shell.
      */
-    if (priv->unbound_error) {
-        priv->unbound_error = FALSE;
-        g_free(var_expanded);
-        priv->last_exit_code = 127;
-        if (!(priv->flags & BACON_FLAG_INTERACTIVE))
-            priv->running = FALSE;
-        return 127;
-    }
+	if (expansion_failed(priv, &last_exit)) {
+		g_free(var_expanded);
+		return last_exit;
+	}
 
     /* Check for simple variable assignment (FOO=bar) */
     if (assignments > 0) {

@@ -524,6 +524,58 @@ bacon_environment_get_array_length(BaconEnvironment *self,
     return arr->len;
 }
 
+gboolean
+bacon_environment_unset_array(BaconEnvironment *self, const gchar *name)
+{
+	BaconEnvironmentPrivate *priv;
+	gboolean indexed;
+
+	g_return_val_if_fail(BACON_IS_ENVIRONMENT(self), FALSE);
+	g_return_val_if_fail(name != NULL, FALSE);
+
+	priv = bacon_environment_get_instance_private(self);
+	indexed = g_hash_table_remove(priv->arrays, name);
+	return g_hash_table_remove(priv->assoc_arrays, name) || indexed;
+}
+
+void
+bacon_environment_unset_array_element(BaconEnvironment *self,
+                                      const gchar *name, guint index)
+{
+	BaconEnvironmentPrivate *priv;
+	GPtrArray *arr;
+
+	g_return_if_fail(BACON_IS_ENVIRONMENT(self));
+	g_return_if_fail(name != NULL);
+
+	priv = bacon_environment_get_instance_private(self);
+	arr = g_hash_table_lookup(priv->arrays, name);
+	if (arr == NULL || index >= arr->len)
+		return;
+
+	g_clear_pointer(&arr->pdata[index], g_free);
+	/* a[-1] is the last element there is */
+	while (arr->len > 0 && arr->pdata[arr->len - 1] == NULL)
+		g_ptr_array_set_size(arr, (gint)arr->len - 1);
+}
+
+void
+bacon_environment_unset_assoc_element(BaconEnvironment *self,
+                                      const gchar *name, const gchar *key)
+{
+	BaconEnvironmentPrivate *priv;
+	GHashTable *ht;
+
+	g_return_if_fail(BACON_IS_ENVIRONMENT(self));
+	g_return_if_fail(name != NULL);
+	g_return_if_fail(key != NULL);
+
+	priv = bacon_environment_get_instance_private(self);
+	ht = g_hash_table_lookup(priv->assoc_arrays, name);
+	if (ht != NULL)
+		g_hash_table_remove(ht, key);
+}
+
 /* ---- Associative array API ---- */
 
 void

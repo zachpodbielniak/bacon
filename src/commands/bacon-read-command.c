@@ -14,7 +14,9 @@
  *   -t timeout time out and return failure if input not received
  *              within TIMEOUT seconds
  *
- * If no NAMEs supplied, the line is stored in $REPLY.
+ * The line is split at the characters of $IFS and the last NAME gets what
+ * is left of it.  If no NAMEs supplied, the line is stored in $REPLY as it
+ * is.  The status is 1 when the input ended before the line did.
  */
 
 #define BACON_COMPILATION
@@ -28,6 +30,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <poll.h>
+#include <errno.h>
 
 struct _BaconReadCommand
 {
@@ -57,6 +60,100 @@ bacon_read_command_get_help(BaconCommand *cmd)
 	return "Read a line from standard input and split into fields.";
 }
 
+/*
+ * read_byte:
+ *
+ * One byte from standard input, or EOF.  What follows the line is for the
+ * next command, and the descriptor may be another file by the next `read`,
+ * so nothing may be buffered.
+ */
+static gint
+read_byte(void)
+{
+	guchar byte;
+	gssize n;
+
+	do {
+		n = read(STDIN_FILENO, &byte, 1);
+	} while (n < 0 && errno == EINTR);
+	return n == 1 ? byte : EOF;
+}
+
+/* A line that was read; quoted[i] is 1 where a backslash stood before
+ * text[i], which then separates nothing. */
+typedef struct {
+	GString *text;
+	GString *quoted;
+	const gchar *ifs;
+} Line;
+
+static gboolean
+is_separator(const Line *line, gsize i)
+{
+	return i < line->text->len && line->quoted->str[i] == 0 &&
+	       line->text->str[i] != '\0' &&
+	       strchr(line->ifs, line->text->str[i]) != NULL;
+}
+
+/* The position after the blanks of $IFS that start at @i. */
+static gsize
+skip_blanks(const Line *line, gsize i)
+{
+	while (is_separator(line, i) && strchr(" \t\n", line->text->str[i]) != NULL)
+		i++;
+	return i;
+}
+
+/*
+ * next_field:
+ * @i: (inout): where the field starts, and then where the next one does
+ *
+ * Returns: the position after the field
+ */
+static gsize
+next_field(const Line *line, gsize *i)
+{
+	gsize end = *i;
+
+	while (end < line->text->len && !is_separator(line, end))
+		end++;
+	*i = skip_blanks(line, end);
+	/* Blanks around another separator belong to it. */
+	if (is_separator(line, *i) && strchr(" \t\n", line->text->str[*i]) == NULL)
+		*i = skip_blanks(line, *i + 1);
+	return end;
+}
+
+/* Splits @line among the @names, which are not none. */
+static void
+assign_fields(BaconEnvironment *env, const Line *line, gchar **names)
+{
+	gsize i = skip_blanks(line, 0);
+
+	for (; *names != NULL; names++) {
+		gsize start = i;
+		gsize end = next_field(line, &i);
+		g_autofree gchar *value = NULL;
+
+		if (names[1] == NULL && i < line->text->len) {
+			/* more than one field is left: all of it, as written */
+			end = line->text->len;
+			while (end > start && is_separator(line, end - 1) &&
+			       strchr(" \t\n", line->text->str[end - 1]) != NULL)
+				end--;
+		}
+		value = g_strndup(line->text->str + start, end - start);
+		bacon_environment_set(env, *names, value);
+	}
+}
+
+static gboolean
+is_name(const gchar *text)
+{
+	return (g_ascii_isalpha(*text) || *text == '_') &&
+	       text[strspn(text, G_CSET_A_2_Z G_CSET_a_2_z G_CSET_DIGITS "_")] == '\0';
+}
+
 static gint
 bacon_read_command_run(BaconCommand  *cmd,
                        gint          argc,
@@ -70,39 +167,55 @@ bacon_read_command_run(BaconCommand  *cmd,
 	gint nchars = -1;
 	gint timeout_secs = -1;
 	gint i;
-	gint name_start;
-	GString *line;
-	gint ch;
+	gint name;
+	gint count = 0;
+	gint ch = 0;
+	gboolean escaped = FALSE;
+	Line line;
 
 	(void)cmd;
 	(void)error;
 
 	env = bacon_shell_get_environment(BACON_SHELL(shell));
 
-	/* Parse options */
-	i = 1;
-	while (i < argc && argv[i][0] == '-' && argv[i][1] != '\0') {
-		if (g_strcmp0(argv[i], "-r") == 0) {
-			raw = TRUE;
-			i++;
-		} else if (g_strcmp0(argv[i], "-p") == 0 && i + 1 < argc) {
-			prompt = argv[i + 1];
-			i += 2;
-		} else if (g_strcmp0(argv[i], "-n") == 0 && i + 1 < argc) {
-			nchars = atoi(argv[i + 1]);
-			i += 2;
-		} else if (g_strcmp0(argv[i], "-t") == 0 && i + 1 < argc) {
-			timeout_secs = atoi(argv[i + 1]);
-			i += 2;
-		} else if (g_strcmp0(argv[i], "--") == 0) {
+	/* Parse options; they may be joined, as in -rp PROMPT */
+	for (i = 1; i < argc && argv[i][0] == '-' && argv[i][1] != '\0'; i++) {
+		const gchar *p;
+
+		if (g_strcmp0(argv[i], "--") == 0) {
 			i++;
 			break;
-		} else {
+		}
+		for (p = argv[i] + 1; *p != '\0'; p++) {
+			const gchar *value;
+
+			if (*p == 'r') {
+				raw = TRUE;
+				continue;
+			}
+			value = p[1] != '\0' ? p + 1 : i + 1 < argc ? argv[++i] : NULL;
+			if (strchr("pnt", *p) == NULL || value == NULL) {
+				g_printerr("bacon: read: -%c: %s\n", *p,
+				           value == NULL && strchr("pnt", *p) != NULL ?
+				           "option requires an argument" : "invalid option");
+				return 2;
+			}
+			if (*p == 'p')
+				prompt = value;
+			else if (*p == 'n')
+				nchars = atoi(value);
+			else
+				timeout_secs = atoi(value);
 			break;
 		}
 	}
 
-	name_start = i;
+	for (name = i; name < argc; name++) {
+		if (!is_name(argv[name])) {
+			g_printerr("bacon: read: `%s': not a valid identifier\n", argv[name]);
+			return 1;
+		}
+	}
 
 	/* Print prompt */
 	if (prompt != NULL) {
@@ -121,86 +234,39 @@ bacon_read_command_run(BaconCommand  *cmd,
 			return 1; /* timeout or error */
 	}
 
-	/* Read input */
-	line = g_string_new(NULL);
+	line.text = g_string_new(NULL);
+	line.quoted = g_string_new(NULL);
+	line.ifs = bacon_environment_get(env, "IFS");
+	if (line.ifs == NULL)
+		line.ifs = " \t\n";
 
-	if (nchars > 0) {
-		/* Read exactly N characters */
-		gint count = 0;
-
-		while (count < nchars && (ch = getchar()) != EOF) {
-			g_string_append_c(line, (gchar)ch);
-			count++;
+	while ((nchars < 0 || count < nchars) && (ch = read_byte()) != EOF) {
+		count++;
+		if (escaped) {
+			escaped = FALSE;
+			if (ch == '\n')
+				continue; /* line continuation */
+			g_string_append_c(line.quoted, 1);
+		} else if (ch == '\n') {
+			break;
+		} else if (ch == '\\' && !raw) {
+			escaped = TRUE;
+			continue;
+		} else {
+			g_string_append_c(line.quoted, 0);
 		}
-	} else {
-		/* Read until newline or EOF */
-		gboolean escaped = FALSE;
-
-		while ((ch = getchar()) != EOF) {
-			if (ch == '\n') {
-				if (escaped && !raw) {
-					escaped = FALSE;
-					continue; /* line continuation */
-				}
-				break;
-			}
-
-			if (!raw && ch == '\\' && !escaped) {
-				escaped = TRUE;
-				continue;
-			}
-
-			if (escaped) {
-				if (raw)
-					g_string_append_c(line, '\\');
-				escaped = FALSE;
-			}
-
-			g_string_append_c(line, (gchar)ch);
-		}
-
-		if (ch == EOF && line->len == 0) {
-			g_string_free(line, TRUE);
-			return 1;
-		}
+		g_string_append_c(line.text, (gchar)ch);
 	}
 
-	/* Assign to variables */
-	if (name_start >= argc) {
-		/* No variable names given — store in REPLY */
-		bacon_environment_set(env, "REPLY", line->str);
-	} else {
-		gchar **words;
-		gint nnames;
-		gint wi;
+	/* A line that the input ended is assigned too, but the status tells. */
+	if (i >= argc)
+		bacon_environment_set(env, "REPLY", line.text->str);
+	else
+		assign_fields(env, &line, argv + i);
 
-		nnames = argc - name_start;
-
-		/* Split into at most nnames words (last var gets the rest) */
-		words = g_strsplit(line->str, " ", nnames);
-
-		for (wi = 0; words[wi] != NULL && name_start + wi < argc; wi++) {
-			if (wi == nnames - 1 && words[wi + 1] != NULL) {
-				/* Last variable gets remaining words joined */
-				gchar *rest;
-
-				rest = g_strjoinv(" ", words + wi);
-				bacon_environment_set(env, argv[name_start + wi], rest);
-				g_free(rest);
-				break;
-			}
-			bacon_environment_set(env, argv[name_start + wi], words[wi]);
-		}
-
-		/* Set remaining vars to empty */
-		for (; name_start + wi < argc; wi++)
-			bacon_environment_set(env, argv[name_start + wi], "");
-
-		g_strfreev(words);
-	}
-
-	g_string_free(line, TRUE);
-	return 0;
+	g_string_free(line.text, TRUE);
+	g_string_free(line.quoted, TRUE);
+	return ch == EOF ? 1 : 0;
 }
 
 static void

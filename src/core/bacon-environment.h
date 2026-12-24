@@ -203,6 +203,43 @@ const gchar *bacon_environment_get_array_element (BaconEnvironment *self,
 guint bacon_environment_get_array_length (BaconEnvironment *self,
                                            const gchar     *name);
 
+/**
+ * bacon_environment_unset_array:
+ * @self: a #BaconEnvironment
+ * @name: the name of an indexed or associative array
+ *
+ * Removes the array @name with all its elements.
+ *
+ * Returns: %TRUE if there was one
+ */
+gboolean bacon_environment_unset_array (BaconEnvironment *self,
+                                        const gchar     *name);
+
+/**
+ * bacon_environment_unset_array_element:
+ * @self: a #BaconEnvironment
+ * @name: the array name
+ * @index: the element index
+ *
+ * Removes one element.  The others keep their indices, so inside the array
+ * a %NULL is left in its place.
+ */
+void bacon_environment_unset_array_element (BaconEnvironment *self,
+                                            const gchar     *name,
+                                            guint            index);
+
+/**
+ * bacon_environment_unset_assoc_element:
+ * @self: a #BaconEnvironment
+ * @name: the associative array name
+ * @key: the key
+ *
+ * Removes the entry @key from the associative array @name.
+ */
+void bacon_environment_unset_assoc_element (BaconEnvironment *self,
+                                            const gchar     *name,
+                                            const gchar     *key);
+
 /* ---- Associative array API ---- */
 
 /**

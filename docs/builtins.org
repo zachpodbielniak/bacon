@@ -286,9 +286,9 @@ $ pushd /tmp; pushd /var; dirs; popd; popd
 
 ** export
 
-*Synopsis:* =export [NAME[=value] ...]= (=src/commands/bacon-export-command.c:46=)
+*Synopsis:* =export [-p] [NAME[=value] ...]= (=src/commands/bacon-export-command.c:46=)
 
-*Description:* With no arguments, lists every variable in the
+*Description:* With no arguments or with =-p=, lists every variable in the
 environment as =declare -x NAME=VALUE= (one line per var — this
 prints the *entire* environment, not just explicitly-exported names,
 since bacon's environment object doesn't currently distinguish
@@ -296,8 +296,7 @@ since bacon's environment object doesn't currently distinguish
 for export, in both the shell's =BaconEnvironment= and the real
 process environment (=g_setenv=). Bare =NAME= (no =`=`=) marks an
 existing variable for export without creating it if unset, and
-doesn't error either way. No flags (=-p=, =-n=, =-f=) are parsed at
-all.
+doesn't error either way. =-n= and =-f= are not parsed.
 
 *Exit status:* always 0 — =run()= has no error return path.
 
@@ -451,19 +450,11 @@ instead.
 
 ** unset
 
-*Synopsis:* =unset [-fv] name [name ...]=
-(=src/commands/bacon-unset-command.c:40=)
+*Synopsis:* =unset [-fv] name|name[subscript] ...= (=src/commands/bacon-unset-command.c=)
 
-*Description:* =-v= is the explicit (and default) variable-unset
-mode. =-f= is meant to unset a shell *function*, but is a documented
-no-op placeholder — the source comment
-(=bacon-unset-command.c:100-107=) says function removal will be wired
-up "once the function table API is available"; =unset -f myfunc=
-does not actually remove the function. =--= ends option parsing.
+*Description:* Removes a variable or an array, =-f= a shell function. With neither option a name that is no variable is taken for a function; =-v= never is. =unset 'a[1]'= and =unset 'm[key]'= remove one element, and the others keep their indices. Quote it, or the shell may take it for a glob. =--= ends option parsing.
 
-*Exit status:* 0 on success (unsetting a nonexistent variable is not
-an error); 1 if no name operands were given; 2 on an unrecognized
-flag character.
+*Exit status:* 0 on success, also when there was nothing to remove; 1 if no name was given or a subscript is not one; 2 on an unrecognized flag character.
 
 ** read
 
@@ -475,48 +466,25 @@ flag character.
 |------+--------|
 | =-r= | Raw mode: backslash is not an escape character and does not continue a line |
 | =-p prompt= | Write =prompt= to stderr (no trailing newline) before reading |
-| =-n nchars= | Read exactly N characters instead of a line |
+| =-n nchars= | Stop after N bytes, or at the end of the line |
 | =-t timeout= | Integer-second timeout via =poll()=; times out to exit status 1 |
 | =--= | End option parsing |
 
-bash's =-a -N -s -d -u -e= are *not* implemented — do not document
-them.
+Flags may be joined (=-rp PROMPT=). =-a -N -s -d -u -e= are *not* implemented and are refused with status 2.
 
-*Description:* With no =name= operands, the line goes into =$REPLY=.
-With multiple names, the line is split on literal =' '= only
-(=g_strsplit(line, " ", ...)= — tabs are *not* IFS here), and the last
-name absorbs the remainder rejoined with spaces; extra names get
-=""=. Without =-r=, a trailing backslash before a newline is a line
-continuation; a backslash before any other character just consumes
-the backslash (there's no escape-table beyond that).
+*Description:* With no names the line goes into =$REPLY= as it is. With names it is split at the characters of =$IFS=: blanks around a field are dropped, any other separator delimits one, and the last name gets what is left of the line. Names without a field are set to the empty string. Without =-r= a backslash makes the next character an ordinary one that does not separate, and a backslash at the end of a line joins the next one to it.
 
-*Exit status:* 1 on EOF with nothing read, or on a =-t= timeout; 0
-otherwise.
+Input is read a byte at a time, so that what follows the line is left for the next command.
 
-*Known limitation, verified live:* =read= only reliably receives input
-from real file redirection (=<file=). Piped input and here-strings
-produced empty results in every test in this session:
+*Exit status:* 1 when the input ended before the line did (what was read is assigned all the same), on a =-t= timeout, or for a name that is not one; 2 for an option that is not known; 0 otherwise.
 
+*Examples:*
 #+begin_src sh
-$ printf 'hello\n' | bacon --norc -c 'read x; echo "GOT[$x]"'
-GOT[]                     # expected GOT[hello]
-
-$ cat r.strip
-read x <<< "hello"
-echo "GOT[$x]"
-$ bacon --norc r.strip
-GOT[]                     # also empty
+$ bacon --norc -c 'read -r a b <<< "  1  2 3 "; echo "$a|$b"'
+1|2 3
+$ bacon --norc -c 'printf "x:y\n" | { IFS=: read p q; echo "$q$p"; }'
+yx
 #+end_src
-
-versus real file redirection, which works correctly:
-#+begin_src sh
-$ printf 'one two three four\n' > f.txt
-$ bacon --norc -c 'read a b c < f.txt; echo "a=[$a] b=[$b] c=[$c]"'
-a=[one] b=[two] c=[three four]
-#+end_src
-
-Do not document =read= as working through a pipe or =<<<=/=<<= in
-this build — only genuine =<file= redirection was confirmed.
 
 ** printf
 
@@ -666,12 +634,14 @@ both names (=bacon-builtins.c:113-119=).
 live):*
 | Category | Operators |
 |----------+-----------|
-| File tests | =-e -f -d -r -w -x -s -L -h= (=-h= is an alias of =-L=) =-p -S -b -c= |
-| String | =-z -n=, bare =STRING= (true if non-empty), =`=`=/=`==`= (both accepted), =!==, =<=, =>= (raw =strcmp= ordering, not locale-aware) |
+| File tests | =-e -f -d -r -w -x -s -L -h= (=-h= is an alias of =-L=) =-p -S -b -c=, =-t FD=, =-nt -ot -ef= |
+| String | =-z -n=, bare =STRING= (true if non-empty), =`=`=/=`==`= (both accepted), =!==, =<=, =>= (raw =strcmp= ordering, not locale-aware), =-v NAME= |
 | Integer | =-eq -ne -lt -gt -le -ge= (via base-10 =strtol=) |
 | Logical | =!= (negation, binds to a single primary), =-a=/=-o= (correct bash precedence: =-a= binds tighter), =( ... )= grouping |
 
-*Exit status:* 0 = true, 1 = false, 2 = usage/syntax error — in
+*How the arguments are read:* with up to four of them their number decides, as POSIX has it. One is a string, and true if it is not empty; two are an operator and its operand; three with a binary operator in the middle are a comparison, whatever the first one reads. So =[ "$x" = y ]= is safe for any =$x=, =!= and =(= included, and =[ -n ]= is true.
+
+*Exit status:* 0 = true, 1 = false, 2 = usage/syntax error, such as =[ a b ]= or =[ x -eq 1 ]=, with a message — in
 particular, the =[= form requires a literal trailing =]= and returns
 2 with =[: missing closing ]= if it's absent; an empty expression is
 false (1), not an error.

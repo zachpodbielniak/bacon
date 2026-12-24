@@ -9,6 +9,8 @@
 #include "bacon-parser.h"
 #include "bacon-scan-private.h"
 #include "bacon-shell.h"
+#include "bacon-shell-private.h"
+#include "bacon-cond-private.h"
 #include "bacon-pipeline.h"
 #include "bacon-pipeline-stage.h"
 #include "bacon-environment.h"
@@ -540,6 +542,9 @@ bacon_parser_tokenize(BaconParser  *self,
 
 /* ---- Arithmetic expansion ---- */
 
+static gchar *expand_variables_internal(BaconParser *self, const gchar *text,
+                                        BaconEnvironment *env, gboolean protect);
+
 /*
  * Recursive descent parser for shell arithmetic expressions.
  * Supports: integers, variable references, +, -, *, /, %, **,
@@ -1041,18 +1046,36 @@ arith_parse_ternary(ArithCtx *ctx)
  * as a newly allocated string.
  */
 static gchar *
-arith_evaluate(const gchar      *expr,
+arith_evaluate(BaconParser      *self,
+               const gchar      *expr,
                BaconEnvironment *env)
 {
-	ArithCtx ctx = { NULL, NULL, FALSE, FALSE };
-	long long result;
+	return g_strdup_printf("%lld", bacon_parser_eval_arithmetic(self, expr, env));
+}
 
-	ctx.pos = expr;
-	ctx.env = env;
+/*
+ * arith_nests_deeply:
+ *
+ * The evaluator recurses at a parenthesis, a prefix, "**", "?" and "=".
+ * With values in the expression, how often is not up to who wrote it, and the
+ * stack is finite.  A long sum does not recurse.
+ */
+static gboolean
+arith_nests_deeply(const gchar *text)
+{
+	guint levels = 0;
+	gchar previous = '(';
 
-	result = arith_parse_ternary(&ctx);
-
-	return g_strdup_printf("%lld", result);
+	for (; *text != '\0' && levels <= 1024; text++) {
+		if (g_ascii_isspace(*text))
+			continue;
+		if (strchr("(!~?=", *text) != NULL || (*text == '*' && previous == '*') ||
+		    (strchr("+-", *text) != NULL && !g_ascii_isalnum(previous) &&
+		     strchr("_)]", previous) == NULL))
+			levels++;
+		previous = *text;
+	}
+	return levels > 1024;
 }
 
 /*
@@ -1067,9 +1090,15 @@ bacon_parser_eval_arithmetic(BaconParser      *self,
                               BaconEnvironment *env)
 {
 	ArithCtx ctx = { NULL, NULL, FALSE, FALSE };
+	g_autofree gchar *expanded = NULL;
 
-	(void)self;
-	ctx.pos = expr;
+	/* A name needs no "$" here, but may have one, and ${x:-1} is as good. */
+	expanded = expand_variables_internal(self, expr, env, FALSE);
+	if (arith_nests_deeply(expanded)) {
+		g_printerr("bacon: %.40s...: expression nests too deeply\n", expanded);
+		return 0;
+	}
+	ctx.pos = expanded;
 	ctx.env = env;
 
 	return arith_parse_ternary(&ctx);
@@ -1128,9 +1157,6 @@ bacon_parser_eval_subscript(BaconParser      *self,
 
 /* ---- Variable expansion ---- */
 
-static gchar *expand_variables_internal(BaconParser *self, const gchar *text,
-                                        BaconEnvironment *env, gboolean protect);
-
 /*
  * expand_subscript:
  *
@@ -1184,8 +1210,13 @@ get_parameter(BaconParser *self, BaconEnvironment *env, const gchar *parameter)
 	g_autofree gchar *subscript = NULL;
 	guint index;
 
-	if (bracket == NULL)
-		return bacon_environment_get(env, parameter);
+	if (bracket == NULL) {
+		const gchar *value = bacon_environment_get(env, parameter);
+
+		/* The name of an array alone is its first element. */
+		return value != NULL ? value :
+		       bacon_environment_get_array_element(env, parameter, 0);
+	}
 
 	name = g_strndup(parameter, (gsize)(bracket - parameter));
 	subscript = expand_subscript(self, bracket, env);
@@ -1298,7 +1329,7 @@ run_cmdsub_in_shell(BaconParser *self, const gchar *cmd)
 
             signal(SIGPIPE, SIG_DFL);
 
-            child_exit = bacon_shell_execute_line(pp->shell, cmd);
+            child_exit = bacon_shell_run_script(pp->shell, cmd);
             fflush(stdout);
             _exit(child_exit);
         }
@@ -1571,7 +1602,7 @@ static gboolean
 is_lone_quoted_word(const gchar *text, const gchar *start, const gchar *end)
 {
 	return start > text && start[-1] == '"' && end[0] == '"' &&
-	       (start - 1 == text || g_ascii_isspace(start[-2])) &&
+	       (start - 1 == text || g_ascii_isspace(start[-2]) || start[-2] == '(') &&
 	       (end[1] == '\0' || g_ascii_isspace(end[1]) || is_operator_start(end[1]));
 }
 
@@ -1645,6 +1676,563 @@ static const gchar *
 field_ifs(BaconEnvironment *env, gboolean in_assignment)
 {
 	return in_assignment ? "" : bacon_environment_get(env, "IFS");
+}
+
+/* ---- ${parameter} and its operators ---- */
+
+/* Where the value of an expansion goes, and as what. */
+typedef struct {
+	BaconParser      *parser;
+	BaconEnvironment *env;
+	GString          *out;
+	gboolean          quoted;
+	gboolean          protect;
+	gboolean          assignment;
+} Expansion;
+
+static void
+add_value(Expansion *x, const gchar *value, gssize length)
+{
+	append_expansion(x->out, value, length, x->quoted, x->protect,
+	                 field_ifs(x->env, x->assignment));
+}
+
+static void
+expansion_error(Expansion *x, const gchar *parameter, const gchar *message,
+                gint status)
+{
+	BaconParserPrivate *priv = bacon_parser_get_instance_private(x->parser);
+
+	if (priv->shell != NULL)
+		bacon_shell_report_expansion_error(priv->shell, parameter, message, status);
+	else
+		g_printerr("bacon: %s: %s\n", parameter, message);
+}
+
+/*
+ * add_source:
+ * @quoted: whether the @length bytes at @source stand between double quotes
+ *
+ * Expands a piece of the word of ${x:-word}.
+ */
+static void
+add_source(Expansion *x, const gchar *source, gsize length, gboolean quoted)
+{
+	g_autofree gchar *text = g_strndup(source, length);
+	g_autofree gchar *expanded = NULL;
+	gsize size;
+
+	if (!quoted && !x->assignment) {
+		expanded = expand_variables_internal(x->parser, text, x->env, TRUE);
+		g_string_append(x->out, expanded);
+		return;
+	}
+	if (*source != '\'' && *source != '"') {
+		gchar *between = g_strconcat("\"", text, "\"", NULL);
+
+		g_free(text);
+		text = between;
+	}
+	expanded = expand_variables_internal(x->parser, text, x->env, TRUE);
+	size = strlen(expanded);
+	/* Quotes that are open already are not opened again; "$@" with no
+	 * parameters has lost its own. */
+	if (!quoted)
+		g_string_append(x->out, expanded);
+	else if (size >= 2)
+		g_string_append_len(x->out, expanded + 1, (gssize)size - 2);
+}
+
+/*
+ * add_word:
+ *
+ * Adds the word of ${x:-word} or ${x:+word}.  It is source like the text
+ * around it: its quotes group, and what is not quoted is split.
+ */
+static void
+add_word(Expansion *x, const gchar *word)
+{
+	g_autofree gchar *source = NULL;
+	const gchar *p;
+
+	source = x->quoted ? g_strdup(word) :
+	         bacon_parser_expand_tilde(x->parser, word);
+	p = word = source;
+
+	if (!x->protect) {
+		g_autofree gchar *expanded = NULL;
+
+		expanded = expand_variables_internal(x->parser, word, x->env, FALSE);
+		add_value(x, expanded, -1);
+		return;
+	}
+
+	while (*p != '\0') {
+		const gchar *end = bacon_scan_expansion(p, x->quoted);
+
+		if (end == NULL && !x->quoted && (*p == '\'' || *p == '"'))
+			end = bacon_scan_quoted(p);
+		if (end != NULL) {
+			add_source(x, p, (gsize)(end - p), x->quoted);
+			p = end;
+		} else if (x->quoted && *p == '"') {
+			p++; /* within quotes already */
+		} else if (*p == '\\' && p[1] != '\0' &&
+		           (!x->quoted || strchr("$`\"\\}", p[1]) != NULL)) {
+			if (x->quoted)
+				add_value(x, p + 1, 1);
+			else
+				g_string_append_len(x->out, p, 2);
+			p += 2;
+		} else {
+			add_value(x, p, 1);
+			p++;
+		}
+	}
+}
+
+/* The value of the word of ${x:=word}, which is assigned as well. */
+static gchar *
+word_value(Expansion *x, const gchar *word)
+{
+	Expansion copy = *x;
+	g_autofree gchar *serialized = NULL;
+	g_autoptr(GPtrArray) tokens = NULL;
+	BaconToken *token;
+
+	if (!x->protect)
+		return expand_variables_internal(x->parser, word, x->env, FALSE);
+
+	/* As the value of an assignment, where nothing is split. */
+	copy.out = g_string_new(x->quoted ? "\"" : NULL);
+	copy.assignment = TRUE;
+	add_word(&copy, word);
+	if (x->quoted)
+		g_string_append_c(copy.out, '"');
+	serialized = g_string_free(copy.out, FALSE);
+	tokens = bacon_parser_tokenize(x->parser, serialized);
+	token = tokens != NULL && tokens->len > 0 ? g_ptr_array_index(tokens, 0) : NULL;
+	return g_strdup(token != NULL && token->type == BACON_TOKEN_WORD ? token->text : "");
+}
+
+/* The position after the name or special parameter at @p and its
+ * subscript: the operator is there and nowhere else. */
+static const gchar *
+parameter_end(const gchar *p)
+{
+	const gchar *end = p;
+
+	if (*p != '\0' && strchr("@*?$!#-", *p) != NULL)
+		return p + 1;
+	if (g_ascii_isdigit(*p)) {
+		while (g_ascii_isdigit(*end))
+			end++;
+		return end;
+	}
+	while (g_ascii_isalnum(*end) || *end == '_')
+		end++;
+	if (end > p && *end == '[' && bacon_scan_index(end) != NULL)
+		end = bacon_scan_index(end);
+	return end;
+}
+
+/*
+ * parameter_values:
+ * @name: a parameter as it is written
+ * @list: whether it stands for all the elements of something
+ *
+ * Returns: its values; a parameter that is not set has none
+ */
+static GPtrArray *
+parameter_values(Expansion *x, const gchar *name, gboolean list)
+{
+	GPtrArray *values = g_ptr_array_new_with_free_func(g_free);
+	const gchar *bracket = strchr(name, '[');
+	guint i;
+
+	if (!list) {
+		const gchar *value;
+
+		if (strchr("?$!-", *name) != NULL) {
+			g_autofree gchar *source = g_strconcat("$", name, NULL);
+			gchar *special = expand_variables_internal(x->parser, source,
+			                                           x->env, FALSE);
+
+			if (*special != '\0' || *name != '!')
+				g_ptr_array_add(values, special);
+			else
+				g_free(special);
+			return values;
+		}
+		value = get_parameter(x->parser, x->env, name);
+		if (value != NULL)
+			g_ptr_array_add(values, g_strdup(value));
+	} else if (bracket == NULL) {
+		for (i = 1; ; i++) {
+			gchar key[16];
+			const gchar *value;
+
+			g_snprintf(key, sizeof(key), "%u", i);
+			value = bacon_environment_get(x->env, key);
+			if (value == NULL)
+				break;
+			g_ptr_array_add(values, g_strdup(value));
+		}
+	} else {
+		g_autofree gchar *array_name = g_strndup(name, (gsize)(bracket - name));
+		GPtrArray *array = bacon_environment_get_array(x->env, array_name);
+		GHashTable *map = bacon_environment_get_assoc(x->env, array_name);
+
+		for (i = 0; array != NULL && i < array->len; i++) {
+			if (g_ptr_array_index(array, i) != NULL)
+				g_ptr_array_add(values, g_strdup(g_ptr_array_index(array, i)));
+		}
+		if (array == NULL && map != NULL) {
+			GHashTableIter iter;
+			gpointer value;
+
+			g_hash_table_iter_init(&iter, map);
+			while (g_hash_table_iter_next(&iter, NULL, &value))
+				g_ptr_array_add(values, g_strdup(value));
+		}
+	}
+	return values;
+}
+
+/*
+ * eval_offset:
+ * @source: an offset or a length in ${x:offset:length}
+ *
+ * An arithmetic expression that, like a subscript, only reads.
+ */
+static gboolean
+eval_offset(Expansion *x, const gchar *source, long long *value)
+{
+	g_autofree gchar *text = NULL;
+	ArithCtx ctx = { NULL, NULL, TRUE, FALSE };
+
+	text = expand_variables_internal(x->parser, source, x->env, FALSE);
+	*value = 0;
+	ctx.pos = text;
+	ctx.env = x->env;
+	if (strlen(text) <= SUBSCRIPT_MAX_LENGTH) {
+		*value = arith_parse_ternary(&ctx);
+		arith_skip_ws(&ctx);
+		if (!ctx.error && *ctx.pos == '\0')
+			return TRUE;
+	}
+	expansion_error(x, source, "bad substring expression", 1);
+	return FALSE;
+}
+
+/*
+ * cut_values:
+ * @range: OFFSET or OFFSET:LENGTH
+ * @positional: whether the values are "$@", which counts from $1
+ *
+ * Leaves the elements or, of a single value, the characters asked for.
+ */
+static gboolean
+cut_values(Expansion *x, GPtrArray *values, const gchar *range, gboolean list,
+           gboolean positional)
+{
+	g_autofree gchar *offset_source = NULL;
+	const gchar *p = range;
+	long long offset;
+	long long length = 0;
+	long long total;
+	long long end;
+	guint level = 0;
+
+	/* The ":" of (a ? b : c) and of ${y:1} are not this one. */
+	while (*p != '\0' && (*p != ':' || level > 0)) {
+		const gchar *next = bacon_scan_substitution(p, x->quoted);
+
+		if (*p == '(' || *p == '?')
+			level++;
+		else if ((*p == ')' || *p == ':') && level > 0)
+			level--;
+		p = next != NULL ? next : p + 1;
+	}
+	offset_source = g_strndup(range, (gsize)(p - range));
+	if (!eval_offset(x, offset_source, &offset) ||
+	    (*p == ':' && !eval_offset(x, p + 1, &length)))
+		return FALSE;
+
+	if (positional) {
+		const gchar *zero = bacon_environment_get(x->env, "0");
+
+		g_ptr_array_insert(values, 0, g_strdup(zero != NULL ? zero : "bacon"));
+	}
+	total = list ? (long long)values->len :
+	        values->len > 0 ? (long long)strlen(g_ptr_array_index(values, 0)) : 0;
+	if (offset < 0)
+		offset += total;
+	if (offset < 0 || offset > total)
+		offset = end = total;
+	else if (*p != ':' || length > total - offset)
+		end = total;
+	else
+		end = length < 0 ? total + length : offset + length;
+	if (end < offset || (list && *p == ':' && length < 0)) {
+		if (values->len == 0)
+			return TRUE;
+		expansion_error(x, p + 1, "substring expression < 0", 1);
+		return FALSE;
+	}
+
+	if (list) {
+		g_ptr_array_set_size(values, (gint)end);
+		if (offset > 0)
+			g_ptr_array_remove_range(values, 0, (guint)offset);
+	} else if (values->len > 0) {
+		gchar *value = g_ptr_array_index(values, 0);
+
+		values->pdata[0] = g_strndup(value + offset, (gsize)(end - offset));
+		g_free(value);
+	}
+	return TRUE;
+}
+
+/* What is left of @value without the prefix or suffix @pattern matches,
+ * the longest one or the shortest. */
+static gchar *
+strip_match(const gchar *value, const gchar *pattern, gboolean suffix,
+            gboolean longest)
+{
+	gsize length = strlen(value);
+	gsize i;
+
+	for (i = 0; i <= length; i++) {
+		gsize size = longest ? length - i : i;
+		g_autofree gchar *part = NULL;
+
+		part = suffix ? g_strdup(value + length - size) : g_strndup(value, size);
+		if (glob_match_substr(pattern, part))
+			return suffix ? g_strndup(value, length - size) :
+			                g_strdup(value + size);
+	}
+	return g_strdup(value);
+}
+
+/* ${x^pattern} and ${x,pattern}; an empty pattern matches any character. */
+static gchar *
+change_case(const gchar *value, const gchar *pattern, gboolean upper,
+            gboolean all)
+{
+	gchar *changed = g_strdup(value);
+	gchar *p;
+
+	for (p = changed; *p != '\0' && (all || p == changed); p++) {
+		gchar one[2] = { *p, '\0' };
+
+		if (*pattern == '\0' || glob_match_substr(pattern, one))
+			*p = upper ? g_ascii_toupper(*p) : g_ascii_tolower(*p);
+	}
+	return changed;
+}
+
+/* ${x/pattern/replacement}; @spec is what follows the first slash. */
+static gchar *
+replace_match(Expansion *x, const gchar *value, const gchar *spec)
+{
+	g_autofree gchar *source = NULL;
+	g_autofree gchar *pattern = NULL;
+	g_autofree gchar *replacement = NULL;
+	gboolean global = *spec == '/';
+	gchar anchor = 0;
+	const gchar *slash;
+
+	if (global)
+		spec++;
+	/* '#' and '%' tie the match to the start or the end of the value */
+	if (*spec == '#' || *spec == '%')
+		anchor = *spec++;
+
+	for (slash = spec; *slash != '\0' && *slash != '/';) {
+		const gchar *end = bacon_scan_substitution(slash, FALSE);
+
+		if (end != NULL)
+			slash = end;
+		else if (*slash == '\'' || *slash == '"')
+			slash = bacon_scan_quoted(slash);
+		else
+			slash += *slash == '\\' && slash[1] != '\0' ? 2 : 1;
+	}
+	source = g_strndup(spec, (gsize)(slash - spec));
+	pattern = bacon_cond_expand(x->parser, x->env, source, TRUE);
+	replacement = bacon_cond_expand(x->parser, x->env,
+	                                *slash == '/' ? slash + 1 : "", FALSE);
+	return glob_replace(value, pattern, replacement, global, anchor);
+}
+
+/*
+ * expand_braced:
+ * @start: what follows the "${", which is not "#" or "!" before a name
+ * @close: the "}"
+ *
+ * Returns: FALSE when it is a list without elements, which between two
+ *   quotes of its own is no word at all
+ */
+static gboolean
+expand_braced(Expansion *x, const gchar *start, const gchar *close)
+{
+	g_autofree gchar *source = g_strndup(start, (gsize)(close - start));
+	g_autofree gchar *name = NULL;
+	g_autoptr(GPtrArray) values = NULL;
+	const gchar *op = parameter_end(source);
+	const gchar *ifs = bacon_environment_get(x->env, "IFS");
+	gboolean at;
+	gboolean star;
+	guint i;
+
+	name = g_strndup(source, (gsize)(op - source));
+	at = strcmp(name, "@") == 0 || g_str_has_suffix(name, "[@]");
+	star = strcmp(name, "*") == 0 || g_str_has_suffix(name, "[*]");
+	if (*name == '\0' || (*op != '\0' && strchr(":-+=?#%/^,", *op) == NULL)) {
+		g_autofree gchar *whole = g_strdup_printf("${%s}", source);
+
+		expansion_error(x, whole, "bad substitution", 1);
+		return TRUE;
+	}
+	values = parameter_values(x, name, at || star);
+
+	/* With a colon an empty value counts as none. */
+	if (*op != '\0' && (strchr("-+=?", *op) != NULL ||
+	                    (*op == ':' && op[1] != '\0' && strchr("-+=?", op[1]) != NULL))) {
+		gboolean colon = *op == ':';
+		const gchar *word = op + (colon ? 2 : 1);
+		gchar action = word[-1];
+		gboolean set;
+
+		set = values->len > 0 &&
+		      (!colon || values->len > 1 ||
+		       *(const gchar *)g_ptr_array_index(values, 0) != '\0');
+		if (action == '+') {
+			if (set)
+				add_word(x, word);
+			return set || !at;
+		}
+		if (!set && action == '-') {
+			add_word(x, word);
+			return TRUE;
+		}
+		if (!set && action == '=') {
+			g_autofree gchar *value = NULL;
+
+			if (at || star || !(g_ascii_isalpha(*name) || *name == '_')) {
+				expansion_error(x, name, "cannot assign in this way", 1);
+				return TRUE;
+			}
+			value = word_value(x, word);
+			set_parameter(x->parser, x->env, name, value);
+			add_value(x, value, -1);
+			return TRUE;
+		}
+		if (!set) {
+			g_autofree gchar *message = word_value(x, word);
+
+			expansion_error(x, name, *message != '\0' ? message :
+			                colon ? "parameter null or not set" :
+			                "parameter not set", 127);
+			return TRUE;
+		}
+	} else if (*op == ':') {
+		if (!cut_values(x, values, op + 1, at || star, strlen(name) == 1 && (at || star)))
+			return TRUE;
+	} else {
+		if (values->len == 0 && !at && !star) {
+			BaconParserPrivate *priv = bacon_parser_get_instance_private(x->parser);
+
+			if (priv->shell != NULL && *name != '!' &&
+			    (bacon_shell_get_flags(priv->shell) & BACON_FLAG_NOUNSET))
+				bacon_shell_report_unbound_variable(priv->shell, name);
+		}
+		if (*op != '\0' && *op != '/') {
+			gboolean twice = op[1] == *op;
+			g_autofree gchar *pattern = NULL;
+
+			pattern = bacon_cond_expand(x->parser, x->env, op + (twice ? 2 : 1), TRUE);
+			for (i = 0; i < values->len; i++) {
+				gchar *value = g_ptr_array_index(values, i);
+
+				values->pdata[i] = *op == '#' || *op == '%' ?
+					strip_match(value, pattern, *op == '%', twice) :
+					change_case(value, pattern, *op == '^', twice);
+				g_free(value);
+			}
+		}
+		for (i = 0; *op == '/' && i < values->len; i++) {
+			gchar *value = g_ptr_array_index(values, i);
+
+			values->pdata[i] = replace_match(x, value, op + 1);
+			g_free(value);
+		}
+	}
+
+	for (i = 0; i < values->len; i++) {
+		if (i > 0)
+			append_field_break(x->out, star && ifs != NULL && *ifs != '\0' ? *ifs : ' ',
+			                   at && !x->assignment, x->quoted, x->protect,
+			                   field_ifs(x->env, x->assignment));
+		add_value(x, g_ptr_array_index(values, i), -1);
+	}
+	return !at || values->len > 0;
+}
+
+/* The names of the variables that start with @prefix, for ${!prefix*}. */
+static void
+add_names(Expansion *x, const gchar *prefix, gboolean fields)
+{
+	g_auto(GStrv) variables = bacon_environment_to_strv(x->env);
+	g_autoptr(GPtrArray) names = g_ptr_array_new();
+	guint i;
+
+	for (i = 0; variables != NULL && variables[i] != NULL; i++) {
+		gchar *equals = strchr(variables[i], '=');
+
+		if (equals == NULL || !g_str_has_prefix(variables[i], prefix))
+			continue;
+		*equals = '\0';
+		if (*parameter_end(variables[i]) == '\0')
+			g_ptr_array_add(names, variables[i]);
+	}
+	g_ptr_array_sort_values(names, (GCompareFunc)strcmp);
+	for (i = 0; i < names->len; i++) {
+		if (i > 0)
+			append_field_break(x->out, ' ', fields && !x->assignment, x->quoted,
+			                   x->protect, field_ifs(x->env, x->assignment));
+		add_value(x, g_ptr_array_index(names, i), -1);
+	}
+}
+
+/*
+ * expand_indirection:
+ * @start: what follows the "${!"
+ * @close: the "}"
+ *
+ * Returns: (nullable): the name found in the variable, with the operator
+ *   that follows; NULL when that is all, or was an error
+ */
+static gchar *
+expand_indirection(Expansion *x, const gchar *start, const gchar *close)
+{
+	const gchar *op = parameter_end(start);
+	g_autofree gchar *name = g_strndup(start, (gsize)(op - start));
+	g_autofree gchar *rest = g_strndup(op, (gsize)(close - op));
+	const gchar *target;
+
+	if (strcmp(rest, "*") == 0 || strcmp(rest, "@") == 0) {
+		add_names(x, name, *rest == '@');
+		return NULL;
+	}
+	target = get_parameter(x->parser, x->env, name);
+	if (target == NULL || *target == '\0' || *parameter_end(target) != '\0') {
+		expansion_error(x, target != NULL ? target : name, target != NULL ?
+		                "invalid variable name" : "invalid indirect expansion", 1);
+		return NULL;
+	}
+	return g_strconcat(target, rest, NULL);
 }
 
 static gchar *
@@ -1808,6 +2396,18 @@ expand_variables_internal(BaconParser      *self,
                     continue;
                 }
 
+                /* ${#}, ${#@} and ${#*} — number of positional parameters */
+                if (*start == '#' &&
+                    (close_brace == start + 1 ||
+                     (close_brace == start + 2 && strchr("@*", start[1]) != NULL))) {
+                    g_autofree gchar *nparams = NULL;
+
+                    nparams = expand_variables_internal(self, "$#", env, FALSE);
+                    g_string_append(result, nparams);
+                    p = close_brace + 1;
+                    continue;
+                }
+
                 /* ${#arr[@]} — array length */
                 if (*start == '#') {
                     const gchar *bracket;
@@ -1835,8 +2435,13 @@ expand_variables_internal(BaconParser      *self,
                             arr = bacon_environment_get_array(env, aname);
                             assoc = bacon_environment_get_assoc(env, aname);
                             if (arr != NULL) {
-                                g_string_append_printf(result, "%u",
-                                                       arr->len);
+                                guint count = 0;
+                                guint ai;
+
+                                /* an element that was unset is NULL */
+                                for (ai = 0; ai < arr->len; ai++)
+                                    count += g_ptr_array_index(arr, ai) != NULL;
+                                g_string_append_printf(result, "%u", count);
                             } else if (assoc != NULL) {
                                 g_string_append_printf(
                                     result, "%u",
@@ -1874,7 +2479,7 @@ expand_variables_internal(BaconParser      *self,
                 }
 
                 /* ${!arr[@]} — array indices / associative keys */
-                if (*start == '!') {
+                if (*start == '!' && close_brace > start + 1) {
                     const gchar *bracket;
 
                     bracket = memchr(start + 1, '[',
@@ -1902,11 +2507,16 @@ expand_variables_internal(BaconParser      *self,
                             if (arr != NULL) {
                                 guint ai;
 
+                                gboolean first = TRUE;
+
                                 for (ai = 0; ai < arr->len; ai++) {
-                                    if (ai > 0)
+                                    if (g_ptr_array_index(arr, ai) == NULL)
+                                        continue;
+                                    if (!first)
 										append_field_break(result, ' ', *subscript == '@' && !in_assignment, in_double_quote, protect, field_ifs(env, in_assignment));
                                     g_string_append_printf(result, "%u",
                                                            ai);
+                                    first = FALSE;
                                 }
                             } else if (assoc != NULL) {
                                 GHashTableIter hi;
@@ -1932,505 +2542,39 @@ expand_variables_internal(BaconParser      *self,
                         continue;
                     }
 
-                    /*
-                     * ${!var} — scalar indirect: look up @var, treat its
-                     * value as the name of another variable, and expand
-                     * that variable (one level, matching bash).  Unset
-                     * @var or an unset target yields the empty string.
-                     */
-                    {
-                        g_autofree gchar *iname = NULL;
-                        const gchar *ref_val;
+				}
 
-                        iname = g_strndup(start + 1,
-                                          (gsize)(close_brace - start - 1));
-                        ref_val = get_parameter(self, env, iname);
-                        if (ref_val != NULL && ref_val[0] != '\0') {
-                            const gchar *target;
+				{
+					Expansion x = { NULL, NULL, NULL, FALSE, FALSE, FALSE };
+					g_autofree gchar *named = NULL;
+					gboolean word = TRUE;
 
-                            target = bacon_environment_get(env, ref_val);
-                            if (target != NULL)
-								append_expansion(result, target, -1, in_double_quote, protect, field_ifs(env, in_assignment));
-                        }
-                        p = close_brace + 1;
-                        continue;
-                    }
-                }
+					x.parser = self;
+					x.env = env;
+					x.out = result;
+					x.quoted = in_double_quote;
+					x.protect = protect;
+					x.assignment = in_assignment;
 
-                /* ${arr[N]}, ${arr[@]}, ${arr[*]}, ${map[key]} */
-                {
-                    const gchar *bracket;
+					/* ${!var}: the parameter that @var names, with the
+					 * operator that follows, if any */
+					if (*start == '!' && close_brace > start + 1 &&
+					    parameter_end(start + 1) > start + 1)
+						named = expand_indirection(&x, start + 1, close_brace);
+					if (named != NULL)
+						word = expand_braced(&x, named, named + strlen(named));
+					else if (*start != '!' || close_brace == start + 1 ||
+					         parameter_end(start + 1) == start + 1)
+						word = expand_braced(&x, start, close_brace);
 
-                    bracket = parameter_subscript(start);
-                    if (bracket != NULL && bracket < close_brace &&
-                        bacon_scan_index(bracket) == close_brace)
-                    {
-                        gchar *aname;
-                        gchar *subscript;
-                        GPtrArray *arr;
-                        GHashTable *assoc;
-
-                        aname = g_strndup(start,
-                                          (gsize)(bracket - start));
-                        subscript = g_strndup(
-                            bracket + 1,
-                            (gsize)(close_brace - 1 - bracket - 1));
-
-                        arr = bacon_environment_get_array(env, aname);
-                        assoc = bacon_environment_get_assoc(env, aname);
-
-                        /* As written: "@" in quotes, or as the value of a
-                         * variable, is a key. */
-                        if (g_strcmp0(subscript, "@") == 0 ||
-                            g_strcmp0(subscript, "*") == 0)
-                        {
-                            /* All elements */
-                            if (arr != NULL) {
-                                guint ai;
-
-                                for (ai = 0; ai < arr->len; ai++) {
-                                    const gchar *elem;
-
-                                    elem = g_ptr_array_index(arr, ai);
-                                    if (ai > 0)
-										append_field_break(result, ' ', *subscript == '@' && !in_assignment, in_double_quote, protect, field_ifs(env, in_assignment));
-                                    if (elem != NULL)
-										append_expansion(result, elem, -1, in_double_quote, protect, field_ifs(env, in_assignment));
-                                }
-                            } else if (assoc != NULL) {
-                                GHashTableIter hi;
-                                gpointer hv;
-                                gboolean first;
-
-                                first = TRUE;
-                                g_hash_table_iter_init(&hi, assoc);
-                                while (g_hash_table_iter_next(&hi,
-                                                              NULL, &hv))
-                                {
-                                    if (!first)
-										append_field_break(result, ' ', *subscript == '@' && !in_assignment, in_double_quote, protect, field_ifs(env, in_assignment));
-									append_expansion(result, (const gchar *)hv, -1, in_double_quote, protect, field_ifs(env, in_assignment));
-                                    first = FALSE;
-                                }
-                            }
-                        } else {
-                            g_autofree gchar *element = NULL;
-
-                            element = g_strndup(start, (gsize)(close_brace - start));
-                            value = get_parameter(self, env, element);
-                            if (value != NULL)
-								append_expansion(result, value, -1, in_double_quote, protect, field_ifs(env, in_assignment));
-                        }
-
-						/* As for "$@": no elements, no word. */
-						if (g_strcmp0(subscript, "@") == 0 && protect && in_double_quote &&
-							(arr == NULL || arr->len == 0) &&
-							(assoc == NULL || g_hash_table_size(assoc) == 0) &&
-							is_lone_quoted_word(text, start - 2, close_brace + 1)) {
-							g_string_truncate(result, result->len - 1);
-							in_double_quote = FALSE;
-							close_brace++;
-						}
-
-                        g_free(aname);
-                        g_free(subscript);
-                        p = close_brace + 1;
-                        continue;
-                    }
-                }
-
-                /* Find the operator position inside ${...} */
-                {
-                    const gchar *scan;
-                    const gchar *op_pos = NULL;
-                    gchar op_char = '\0';
-                    gchar op_char2 = '\0';
-
-                    /* `%` and `#` in a subscript are not operators here */
-                    scan = parameter_subscript(start);
-                    scan = scan != NULL ? bacon_scan_index(scan) : start;
-                    for (; scan < close_brace; scan++) {
-                        if (*scan == ':') {
-                            if ((scan + 1) < close_brace) {
-                                gchar nc;
-
-                                nc = *(scan + 1);
-                                if (nc == '-' || nc == '+' ||
-                                    nc == '=' || nc == '?')
-                                {
-                                    op_pos = scan;
-                                    op_char = ':';
-                                    op_char2 = nc;
-                                    break;
-                                }
-                                /* ${var:offset} or ${var:offset:length} */
-                                if (g_ascii_isdigit(nc) || nc == '-') {
-                                    op_pos = scan;
-                                    op_char = 'S'; /* substring */
-                                    break;
-                                }
-                            }
-                        }
-                        if (*scan == '%' || *scan == '#') {
-                            op_pos = scan;
-                            op_char = *scan;
-                            if ((scan + 1) < close_brace &&
-                                *(scan + 1) == *scan)
-                            {
-                                op_char2 = *scan;
-                            }
-                            break;
-                        }
-                        if (*scan == '/' && scan > start) {
-                            op_pos = scan;
-                            op_char = '/';
-                            if ((scan + 1) < close_brace &&
-                                *(scan + 1) == '/')
-                            {
-                                op_char2 = '/';
-                            }
-                            break;
-                        }
-                        if (*scan == '^' && scan > start) {
-                            op_pos = scan;
-                            op_char = '^';
-                            if ((scan + 1) < close_brace &&
-                                *(scan + 1) == '^')
-                            {
-                                op_char2 = '^';
-                            }
-                            break;
-                        }
-                        if (*scan == ',' && scan > start) {
-                            op_pos = scan;
-                            op_char = ',';
-                            if ((scan + 1) < close_brace &&
-                                *(scan + 1) == ',')
-                            {
-                                op_char2 = ',';
-                            }
-                            break;
-                        }
-                    }
-
-                    if (op_pos == NULL) {
-                        /* Simple ${VAR} */
-                        var_name = g_strndup(start,
-                                             (gsize)(close_brace - start));
-                        value = get_parameter(self, env, var_name);
-                        if (value != NULL)
-							append_expansion(result, value, -1, in_double_quote, protect, field_ifs(env, in_assignment));
-                        g_free(var_name);
-                    } else if (op_char == ':' && op_char2 == '-') {
-                        /* ${VAR:-default} */
-                        gchar *def_value;
-
-                        var_name = g_strndup(start,
-                                             (gsize)(op_pos - start));
-                        def_value = g_strndup(op_pos + 2,
-                                              (gsize)(close_brace - op_pos - 2));
-                        value = get_parameter(self, env, var_name);
-                        if (value != NULL && value[0] != '\0')
-							append_expansion(result, value, -1, in_double_quote, protect, field_ifs(env, in_assignment));
-						else {
-							g_autofree gchar *fallback = expand_variables_internal(self, def_value, env, FALSE);
-							append_expansion(result, fallback, -1, in_double_quote, protect, field_ifs(env, in_assignment));
-						}
-                        g_free(var_name);
-                        g_free(def_value);
-                    } else if (op_char == ':' && op_char2 == '+') {
-                        /* ${VAR:+value} — use value if VAR is set */
-                        gchar *alt_value;
-
-                        var_name = g_strndup(start,
-                                             (gsize)(op_pos - start));
-                        alt_value = g_strndup(op_pos + 2,
-                                              (gsize)(close_brace - op_pos - 2));
-                        value = get_parameter(self, env, var_name);
-						if (value != NULL && value[0] != '\0') {
-							g_autofree gchar *alternate = expand_variables_internal(self, alt_value, env, FALSE);
-							append_expansion(result, alternate, -1, in_double_quote, protect, field_ifs(env, in_assignment));
-						}
-                        g_free(var_name);
-                        g_free(alt_value);
-                    } else if (op_char == ':' && op_char2 == '=') {
-                        /* ${VAR:=default} — assign default if unset */
-                        gchar *def_value;
-
-                        var_name = g_strndup(start,
-                                             (gsize)(op_pos - start));
-                        def_value = g_strndup(op_pos + 2,
-                                              (gsize)(close_brace - op_pos - 2));
-                        value = get_parameter(self, env, var_name);
-                        if (value != NULL && value[0] != '\0') {
-							append_expansion(result, value, -1, in_double_quote, protect, field_ifs(env, in_assignment));
-                        } else {
-							g_autofree gchar *fallback = expand_variables_internal(self, def_value, env, FALSE);
-							set_parameter(self, env, var_name, fallback);
-							append_expansion(result, fallback, -1, in_double_quote, protect, field_ifs(env, in_assignment));
-                        }
-                        g_free(var_name);
-                        g_free(def_value);
-                    } else if (op_char == ':' && op_char2 == '?') {
-                        /* ${VAR:?message} — error if unset */
-                        gchar *msg;
-
-                        var_name = g_strndup(start,
-                                             (gsize)(op_pos - start));
-                        msg = g_strndup(op_pos + 2,
-                                        (gsize)(close_brace - op_pos - 2));
-                        value = get_parameter(self, env, var_name);
-                        if (value != NULL && value[0] != '\0') {
-							append_expansion(result, value, -1, in_double_quote, protect, field_ifs(env, in_assignment));
-                        } else {
-                            g_printerr("%s: %s\n", var_name,
-                                       msg[0] ? msg : "parameter null or not set");
-                        }
-                        g_free(var_name);
-                        g_free(msg);
-                    } else if (op_char == 'S') {
-                        /* ${var:offset} or ${var:offset:length} */
-                        gchar *rest;
-                        glong offset;
-                        glong len;
-                        gsize val_len;
-
-                        var_name = g_strndup(start,
-                                             (gsize)(op_pos - start));
-                        rest = g_strndup(op_pos + 1,
-                                         (gsize)(close_brace - op_pos - 1));
-                        value = get_parameter(self, env, var_name);
-
-                        if (value != NULL) {
-                            gchar *colon2;
-
-                            val_len = strlen(value);
-                            colon2 = strchr(rest, ':');
-                            if (colon2 != NULL) {
-                                *colon2 = '\0';
-                                offset = strtol(rest, NULL, 10);
-                                len = strtol(colon2 + 1, NULL, 10);
-                            } else {
-                                offset = strtol(rest, NULL, 10);
-                                len = (glong)val_len;
-                            }
-                            if (offset < 0)
-                                offset = (glong)val_len + offset;
-                            if (offset < 0) offset = 0;
-                            if (offset < (glong)val_len) {
-                                glong avail;
-
-                                avail = (glong)val_len - offset;
-                                if (len > avail) len = avail;
-                                if (len > 0)
-									append_expansion(result, value + offset, len, in_double_quote, protect, field_ifs(env, in_assignment));
-                            }
-                        }
-                        g_free(var_name);
-                        g_free(rest);
-                    } else if (op_char == '#') {
-                        /* ${var#pattern} or ${var##pattern} */
-                        gchar *pattern;
-                        gboolean greedy;
-
-                        var_name = g_strndup(start,
-                                             (gsize)(op_pos - start));
-                        greedy = (op_char2 == '#');
-                        pattern = g_strndup(
-                            op_pos + (greedy ? 2 : 1),
-                            (gsize)(close_brace - op_pos - (greedy ? 2 : 1)));
-                        value = get_parameter(self, env, var_name);
-                        if (value != NULL) {
-                            gsize vlen;
-                            gsize i;
-                            gboolean matched;
-
-                            vlen = strlen(value);
-                            matched = FALSE;
-                            if (greedy) {
-                                for (i = vlen; i > 0; i--) {
-                                    gchar *sub;
-
-                                    sub = g_strndup(value, i);
-                                    if (g_pattern_match_simple(pattern, sub)) {
-										append_expansion(result, value + i, -1, in_double_quote, protect, field_ifs(env, in_assignment));
-                                        matched = TRUE;
-                                        g_free(sub);
-                                        break;
-                                    }
-                                    g_free(sub);
-                                }
-                            } else {
-                                for (i = 1; i <= vlen; i++) {
-                                    gchar *sub;
-
-                                    sub = g_strndup(value, i);
-                                    if (g_pattern_match_simple(pattern, sub)) {
-										append_expansion(result, value + i, -1, in_double_quote, protect, field_ifs(env, in_assignment));
-                                        matched = TRUE;
-                                        g_free(sub);
-                                        break;
-                                    }
-                                    g_free(sub);
-                                }
-                            }
-                            if (!matched)
-								append_expansion(result, value, -1, in_double_quote, protect, field_ifs(env, in_assignment));
-                        }
-                        g_free(var_name);
-                        g_free(pattern);
-                    } else if (op_char == '%') {
-                        /* ${var%pattern} or ${var%%pattern} */
-                        gchar *pattern;
-                        gboolean greedy;
-
-                        var_name = g_strndup(start,
-                                             (gsize)(op_pos - start));
-                        greedy = (op_char2 == '%');
-                        pattern = g_strndup(
-                            op_pos + (greedy ? 2 : 1),
-                            (gsize)(close_brace - op_pos - (greedy ? 2 : 1)));
-                        value = get_parameter(self, env, var_name);
-                        if (value != NULL) {
-                            gsize vlen;
-                            gsize i;
-                            gboolean matched;
-
-                            vlen = strlen(value);
-                            matched = FALSE;
-                            if (greedy) {
-                                for (i = 0; i < vlen; i++) {
-                                    if (g_pattern_match_simple(pattern,
-                                                               value + i))
-                                    {
-										append_expansion(result, value, (gssize)i, in_double_quote, protect, field_ifs(env, in_assignment));
-                                        matched = TRUE;
-                                        break;
-                                    }
-                                }
-                            } else {
-                                for (i = vlen; i > 0; i--) {
-                                    if (g_pattern_match_simple(pattern,
-                                                               value + i))
-                                    {
-										append_expansion(result, value, (gssize)i, in_double_quote, protect, field_ifs(env, in_assignment));
-                                        matched = TRUE;
-                                        break;
-                                    }
-                                }
-                                /* Try offset 0 last for shortest suffix */
-                                if (!matched &&
-                                    g_pattern_match_simple(pattern, value))
-                                {
-                                    matched = TRUE;
-                                }
-                            }
-                            if (!matched)
-								append_expansion(result, value, -1, in_double_quote, protect, field_ifs(env, in_assignment));
-                        }
-                        g_free(var_name);
-                        g_free(pattern);
-                    } else if (op_char == '/') {
-                        /* ${var/pattern/replacement}
-                         * ${var//pattern/replacement}
-                         * ${var/#pattern/replacement}  (anchor to start)
-                         * ${var/%pattern/replacement}  (anchor to end) */
-                        gchar *spec;
-                        gchar *slash;
-                        gchar *pattern;
-                        gchar *replacement;
-                        gboolean global;
-                        gchar anchor;
-
-                        var_name = g_strndup(start,
-                                             (gsize)(op_pos - start));
-                        global = (op_char2 == '/');
-                        spec = g_strndup(
-                            op_pos + (global ? 2 : 1),
-                            (gsize)(close_brace - op_pos - (global ? 2 : 1)));
-
-                        /*
-                         * A leading '#' or '%' in the pattern anchors
-                         * the match to the start or end of the value,
-                         * matching bash ${var/#pat/rep} / ${var/%pat/rep}.
-                         */
-                        anchor = 0;
-                        if (spec[0] == '#' || spec[0] == '%') {
-                            gchar *shifted;
-
-                            anchor = spec[0];
-                            shifted = g_strdup(spec + 1);
-                            g_free(spec);
-                            spec = shifted;
-                        }
-
-                        slash = strchr(spec, '/');
-                        if (slash != NULL) {
-                            pattern = g_strndup(spec,
-                                                (gsize)(slash - spec));
-                            replacement = g_strdup(slash + 1);
-                        } else {
-                            pattern = g_strdup(spec);
-                            replacement = g_strdup("");
-                        }
-
-                        value = get_parameter(self, env, var_name);
-                        if (value != NULL) {
-                            gchar *res;
-
-                            res = glob_replace(value, pattern,
-                                               replacement, global, anchor);
-							append_expansion(result, res, -1, in_double_quote, protect, field_ifs(env, in_assignment));
-                            g_free(res);
-                        }
-                        g_free(var_name);
-                        g_free(spec);
-                        g_free(pattern);
-                        g_free(replacement);
-                    } else if (op_char == '^') {
-                        /* ${var^} uppercase first, ${var^^} uppercase all */
-                        var_name = g_strndup(start,
-                                             (gsize)(op_pos - start));
-                        value = get_parameter(self, env, var_name);
-                        if (value != NULL) {
-                            if (op_char2 == '^') {
-                                gchar *upper;
-
-                                upper = g_ascii_strup(value, -1);
-								append_expansion(result, upper, -1, in_double_quote, protect, field_ifs(env, in_assignment));
-                                g_free(upper);
-                            } else {
-                                if (value[0] != '\0') {
-									gchar initial[2] = { g_ascii_toupper(value[0]), '\0' };
-									append_expansion(result, initial, 1, in_double_quote, protect, field_ifs(env, in_assignment));
-									append_expansion(result, value + 1, -1, in_double_quote, protect, field_ifs(env, in_assignment));
-                                }
-                            }
-                        }
-                        g_free(var_name);
-                    } else if (op_char == ',') {
-                        /* ${var,} lowercase first, ${var,,} lowercase all */
-                        var_name = g_strndup(start,
-                                             (gsize)(op_pos - start));
-                        value = get_parameter(self, env, var_name);
-                        if (value != NULL) {
-                            if (op_char2 == ',') {
-                                gchar *lower;
-
-                                lower = g_ascii_strdown(value, -1);
-								append_expansion(result, lower, -1, in_double_quote, protect, field_ifs(env, in_assignment));
-                                g_free(lower);
-                            } else {
-                                if (value[0] != '\0') {
-									gchar initial[2] = { g_ascii_tolower(value[0]), '\0' };
-									append_expansion(result, initial, 1, in_double_quote, protect, field_ifs(env, in_assignment));
-									append_expansion(result, value + 1, -1, in_double_quote, protect, field_ifs(env, in_assignment));
-                                }
-                            }
-                        }
-                        g_free(var_name);
-                    }
-                }
+					/* As for "$@": no elements, no word. */
+					if (!word && protect && in_double_quote &&
+					    is_lone_quoted_word(text, start - 2, close_brace + 1)) {
+						g_string_truncate(result, result->len - 1);
+						in_double_quote = FALSE;
+						close_brace++;
+					}
+				}
 
                 p = close_brace + 1;
                 continue;
@@ -2479,7 +2623,7 @@ expand_variables_internal(BaconParser      *self,
                                      (gsize)(p - expr_start));
                 }
 
-                val_str = arith_evaluate(expr, env);
+                val_str = arith_evaluate(self, expr, env);
                 g_string_append(result, val_str);
                 g_free(val_str);
                 g_free(expr);
@@ -2563,8 +2707,8 @@ expand_variables_internal(BaconParser      *self,
                 guint pi;
 
                 nparams = 0;
-                for (pi = 1; pi <= 99; pi++) {
-                    gchar key[4];
+                for (pi = 1; ; pi++) {
+                    gchar key[16];
 
                     g_snprintf(key, sizeof(key), "%u", pi);
                     if (bacon_environment_get(env, key) == NULL)
@@ -2582,8 +2726,8 @@ expand_variables_internal(BaconParser      *self,
                 gboolean first;
 
                 first = TRUE;
-                for (pi = 1; pi <= 99; pi++) {
-                    gchar key[4];
+                for (pi = 1; ; pi++) {
+                    gchar key[16];
                     const gchar *value;
 
                     g_snprintf(key, sizeof(key), "%u", pi);
@@ -2618,8 +2762,8 @@ expand_variables_internal(BaconParser      *self,
                 ifs = bacon_environment_get(env, "IFS");
                 sep = (ifs != NULL && ifs[0] != '\0') ? ifs[0] : ' ';
                 first = TRUE;
-                for (pi = 1; pi <= 99; pi++) {
-                    gchar key[4];
+                for (pi = 1; ; pi++) {
+                    gchar key[16];
                     const gchar *value;
 
                     g_snprintf(key, sizeof(key), "%u", pi);
@@ -2672,7 +2816,7 @@ expand_variables_internal(BaconParser      *self,
             }
 
             /* $_ — last argument of previous command */
-            if (*p == '_') {
+            if (*p == '_' && !g_ascii_isalnum(p[1]) && p[1] != '_') {
                 const gchar *value;
 
                 value = bacon_environment_get(env, "_");
@@ -2697,7 +2841,7 @@ expand_variables_internal(BaconParser      *self,
             }
 
             /* $VAR — plain variable reference */
-            if (g_ascii_isalpha(*p)) {
+            if (g_ascii_isalpha(*p) || *p == '_') {
                 const gchar *start;
                 gchar *var_name;
                 const gchar *value;
@@ -2709,7 +2853,7 @@ expand_variables_internal(BaconParser      *self,
                 }
 
                 var_name = g_strndup(start, (gsize)(p - start));
-                value = bacon_environment_get(env, var_name);
+                value = get_parameter(self, env, var_name);
                 if (value != NULL) {
 					append_expansion(result, value, -1, in_double_quote, protect, field_ifs(env, in_assignment));
                 } else {
@@ -2842,8 +2986,8 @@ expand_variables_internal(BaconParser      *self,
                         gint child_exit;
 
                         fflush(stdout);
-                        child_exit = bacon_shell_execute_line(pp->shell,
-                                                               cmd);
+                        child_exit = bacon_shell_run_script(pp->shell,
+                                                             cmd);
                         fflush(stdout);
                         _exit(child_exit);
                     }

@@ -70,7 +70,7 @@ bacon_export_command_run(BaconCommand  *cmd,
     shell = (shell_ptr != NULL) ? BACON_SHELL(shell_ptr) : NULL;
     env = (shell != NULL) ? bacon_shell_get_environment(shell) : NULL;
 
-    if (argc < 2) {
+    if (argc < 2 || (argc == 2 && g_strcmp0(argv[1], "-p") == 0)) {
         /* List all exported variables */
         if (env != NULL) {
             gchar **strv;

@@ -32,6 +32,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
+#include <limits.h>
 #include <termios.h>
 
 extern char **environ;
@@ -221,6 +222,46 @@ bacon_pipeline_set_operator(BaconPipeline         *self,
     priv->op = op;
 }
 
+/*
+ * open_text:
+ *
+ * Returns a descriptor the content of a here-string or here-document can
+ * be read from, or -1.  Only what a pipe takes at once goes into one:
+ * nobody reads it yet, so a longer write would never return.
+ */
+static int
+open_text(const gchar *text, gboolean newline)
+{
+	gsize length = strlen(text);
+	FILE *file;
+	int fd = -1;
+
+	if (length < PIPE_BUF) {
+		int fds[2];
+		gboolean written;
+
+		if (pipe(fds) < 0)
+			return -1;
+		written = write(fds[1], text, length) == (gssize)length &&
+		          (!newline || write(fds[1], "\n", 1) == 1);
+		close(fds[1]);
+		if (written)
+			return fds[0];
+		close(fds[0]);
+		return -1;
+	}
+
+	file = tmpfile();
+	if (file == NULL)
+		return -1;
+	if (fwrite(text, 1, length, file) == length &&
+	    (!newline || putc('\n', file) != EOF) && fflush(file) == 0 &&
+	    lseek(fileno(file), 0, SEEK_SET) == 0)
+		fd = dup(fileno(file));
+	fclose(file);
+	return fd;
+}
+
 /**
  * apply_redir_fd:
  * @redir: a redirection descriptor
@@ -237,14 +278,17 @@ apply_redir_fd(BaconRedirection *redir)
     int fd;
     int flags;
 
-	if (g_str_equal(redir->target, "&-")) {
+	if (g_str_equal(redir->target, "&-") &&
+	    redir->mode != BACON_REDIR_HEREDOC &&
+	    redir->mode != BACON_REDIR_HERESTRING) {
 		if (close(redir->source_fd) < 0 && errno != EBADF)
 			return -2;
 		return -1;
 	}
 
     /* fd-to-fd duplication: target starts with & */
-    if (redir->target[0] == '&' && g_ascii_isdigit(redir->target[1])) {
+    if (redir->mode != BACON_REDIR_HEREDOC &&
+        redir->mode != BACON_REDIR_HERESTRING && redir->target[0] == '&' && g_ascii_isdigit(redir->target[1])) {
         gint64 dest_fd;
 
         dest_fd = g_ascii_strtoll(redir->target + 1, NULL, 10);
@@ -282,12 +326,23 @@ apply_redir_fd(BaconRedirection *redir)
         fd = open(redir->target, O_WRONLY | O_CREAT | O_APPEND, 0644);
         break;
 
+    case BACON_REDIR_HEREDOC:
+    case BACON_REDIR_HERESTRING:
+        fd = open_text(redir->target, redir->mode == BACON_REDIR_HERESTRING);
+        if (fd < 0) {
+            g_printerr("bacon: here-document: %s\n", g_strerror(errno));
+            return -2;
+        }
+        break;
+
     default:
         return -2;
     }
 
-    if (fd < 0)
+    if (fd < 0) {
+        g_printerr("bacon: %s: %s\n", redir->target, g_strerror(errno));
         return -2;
+    }
 
     if (dup2(fd, redir->source_fd) < 0) {
         close(fd);
@@ -328,6 +383,10 @@ apply_redirections_inprocess(BaconPipelineStage *stage,
         return TRUE;
     }
 
+    /* What is buffered was written before the redirection. */
+    fflush(stdout);
+    fflush(stderr);
+
     /* Save each unique source_fd before redirecting */
     saves = g_new(int, redirs->len * 2);
     count = 0;
@@ -335,7 +394,9 @@ apply_redirections_inprocess(BaconPipelineStage *stage,
 	/* Saved copies must not occupy an fd named by a later redirection. */
 	for (i = 0; i < redirs->len; i++) {
 		BaconRedirection *redir = g_ptr_array_index(redirs, i);
-		gint64 target = redir->target[0] == '&'
+		gint64 target = redir->target[0] == '&' &&
+		                redir->mode != BACON_REDIR_HEREDOC &&
+		                redir->mode != BACON_REDIR_HERESTRING
 					  ? g_ascii_strtoll(redir->target + 1, NULL, 10) : -1;
 		if (redir->source_fd == G_MAXINT || target >= G_MAXINT) {
 			g_free(saves);
@@ -394,10 +455,6 @@ apply_redirections_inprocess(BaconPipelineStage *stage,
         if (result >= 0)
             close(result);
     }
-
-    /* Flush stdout/stderr so buffered data goes to the original fd */
-    fflush(stdout);
-    fflush(stderr);
 
     *saved_fds = saves;
     *n_saved = count;
@@ -462,49 +519,11 @@ apply_redirections_child(BaconPipelineStage *stage)
 
         redir = g_ptr_array_index(redirs, i);
 
-        switch (redir->mode) {
-        case BACON_REDIR_INPUT:
-        case BACON_REDIR_OUTPUT:
-        case BACON_REDIR_APPEND:
-        case BACON_REDIR_ERR_OUTPUT:
-        case BACON_REDIR_ERR_APPEND:
-            result = apply_redir_fd(redir);
-            if (result == -2)
-                return FALSE;
-            if (result >= 0)
-                close(result);
-            break;
-
-        case BACON_REDIR_HEREDOC:
-        case BACON_REDIR_HERESTRING:
-            {
-                int pipefd[2];
-
-                if (pipe(pipefd) < 0)
-                    return FALSE;
-
-                /* Write the content into the pipe */
-                {
-                    gsize target_len;
-                    gssize written;
-
-                    target_len = strlen(redir->target);
-                    written = write(pipefd[1], redir->target, target_len);
-                    /* Here-strings get a trailing newline */
-                    if (redir->mode == BACON_REDIR_HERESTRING)
-                        written = write(pipefd[1], "\n", 1);
-                    (void)written;
-                }
-                close(pipefd[1]);
-
-                if (dup2(pipefd[0], redir->source_fd) < 0) {
-                    close(pipefd[0]);
-                    return FALSE;
-                }
-                close(pipefd[0]);
-            }
-            break;
-        }
+        result = apply_redir_fd(redir);
+        if (result == -2)
+            return FALSE;
+        if (result >= 0)
+            close(result);
     }
 
     return TRUE;

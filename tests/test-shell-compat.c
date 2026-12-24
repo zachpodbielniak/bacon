@@ -207,17 +207,89 @@ static const ShellCase cases[] = {
 	{ "bracket-operand", "x=abc; echo ${x/[b]/Z} ${nope:-a[1]}" },
 
 	/* A "!" that nobody typed at a prompt is no history. */
+	{ "exclamation-1", "echo \"alert !touch\" [!a-c] '!x' \"a!b\" \\!x \"\\!\"; case x in [!a-c]) echo y;; esac; x=abd; echo ${x/[!d]/Z}; [[ x == [!a-c] ]] && echo z" },
 	{ "exclamation-2", "echo hi!; echo \"a!b\" !x '!y'; [ ! -e /nope ] && echo ok; case x in [!a-z]*) echo no;; *) echo z;; esac" },
 	{ "exclamation-3", "f() { echo \"f!! $1\"; }; f a!b; echo !$; echo !!:p" },
 	{ "exclamation-4", "echo \"$(echo \"a!b\")\" $(echo '!!'); [[ ! a == b ]] && echo n; [[ -n $! ]] || echo e" },
 	{ "exclamation-5", "a=\"x!y\"; echo ${a#*!} ${a/!/.} \"${a%!*}\"" },
+
+	/* ${...} and its operators. */
+	{ "parameter-1", "x=1; echo \"${x+set}\" ${y+no} ${y-def} \"${x-def}\" ${y=asg} $y" },
+	{ "parameter-2", "x=; echo \"[${x+set}][${x-def}][${x=q}][${x:-n}]\"" },
+	{ "parameter-3", "x=abcd; echo \"${x: -2}\" ${x: 1:2} ${x:1:-1} ${x:(-3):2} ${x:0} ${x:1}" },
+	{ "parameter-4", "x=abcd; i=1; echo ${x:$i} ${x:i:2} ${x:$((i+1))} ${x:$i:$i+1}" },
+	{ "parameter-5", "set -- a b c d; echo \"${@:2}\" \"${@:2:2}\" ${*:3}" },
+	{ "parameter-6", "a=(a 'b c' d); echo \"${a[@]:1}\" \"${a[@]:0:2}\" ${a[@]: -1}" },
+	{ "parameter-7", "a=(a 'b c'); printf '<%s>' \"${a[@]+\"${a[@]}\"}\"; echo; unset b; printf '<%s>' ${b[@]+\"${b[@]}\"}; echo" },
+	{ "parameter-8", "a=(a b); echo \"${a[@]:-none}\" \"${b[@]:-none}\" \"${a+set}\" \"${a[1]+set}\" \"${a[5]+set}\" \"${a[5]-d}\"" },
+	{ "parameter-9", "printf '<%s>' ${x:-\"a b\"} \"${x:-\"a b\"}\" ${x:-'c d'} ${x:-a b}; echo" },
+	{ "parameter-10", "x=1; printf '<%s>' ${x:+\"a b\"} ${x:+a b}; echo" },
+	{ "parameter-11", "echo ${x?msg}; echo no" },
+	{ "parameter-12", "echo ${x:?msg}; echo no" },
+	{ "parameter-13", "set -u; echo ${x}; echo no" },
+	{ "parameter-14", "set -u; echo ${x-ok} ${x:-ok} ${x+ok}; echo yes" },
+	{ "parameter-15", "v=x; x=1; echo ${!v}; echo \"$!\"" },
+	{ "parameter-16", "unset x; echo \"${x-$(echo a b)}\" ${x+$(echo WRONG >&2)}; echo \"${x-a}b\" ${x--1}" },
+	{ "parameter-17", "x=a+b; echo ${x} ${x+a:-b} ${x-a#b}; y=a-b; echo ${y%-*} ${y/-/+} ${y#*-}" },
+	{ "parameter-18", "x=5; echo $((x+${x-1})) ${x:+$x}" },
+	{ "parameter-19", "x=5; echo ${x+w} ${y+w} ${y-d} ${x:+a b} ${y:=z} $y ${#y} \"${x+a  b}\" ${n=q} $n" },
+	{ "parameter-20", "echo ${x?} ; echo no" },
+	{ "parameter-21", "echo ${x:?custom message}; echo no" },
+	{ "parameter-22", "x=; echo \"${x?ok}|${x:-e}|${x-e}|${x:+n}|${x+s}\"; echo \"${x:?}\"; echo no" },
+	{ "parameter-23", "set -u; echo ${x-ok} ${x:-ok2}; echo ${x}; echo no" },
+	{ "parameter-24", "set -u; x=(a); echo ${x[0]} ${#x[@]}; echo ${x[3]}; echo no" },
+	{ "parameter-25", "x=abcdef; echo ${x:2} ${x:2:2} ${x: -2} ${x:(-3):2} ${x:1:-1} ${x:9}. ${x:0:0}. ${x:1+1:x?1:2}" },
+	{ "parameter-26", "x=abcdef; i=2; echo ${x:$i} ${x:i} ${x:$((i+1)):1} ${x:i:i} \"${x:$i:1}\"; echo ${x:2:-9}; echo no" },
+	{ "parameter-27", "set -- a b c d; echo ${@:2} ${@:2:2} \"${@: -1}\" ${*:3} ${#} ${#@} ${#*} ${@} \"${*}\" ${1} ${4}" },
+	{ "parameter-28", "set -- a \"b c\"; for i in \"${@:1}\"; do echo \"<$i>\"; done; for i in \"${@-x}\"; do echo \"[$i]\"; done; for i in \"${@+\"$@\"}\"; do echo \"{$i}\"; done" },
+	{ "parameter-29", "set --; for i in \"${@}\" \"${@:1}\" \"${@+x}\"; do echo \"<$i>\"; done; echo \"${@-none}\" ${1-one} $#" },
+	{ "parameter-30", "a=(1 \"2 3\" 4); for i in \"${a[@]:1}\"; do echo \"<$i>\"; done; echo ${a[@]:0:2} ${a[*]: -1} ${a} ${#a} ${a[@]#1} \"${a[@]/2/x}\"" },
+	{ "parameter-31", "a=(); echo \"${a[@]:-none}\" ${a[@]+yes} \"n${a[@]}\"; b=(\"${a[@]+\"${a[@]}\"}\"); echo ${#b[@]}; a=(x y); b=(\"${a[@]+\"${a[@]}\"}\"); echo ${#b[@]}" },
+	{ "parameter-32", "x=\"a b\"; for i in ${y:-\"a b\" c}; do echo \"<$i>\"; done; for i in ${y:-$x}; do echo \"[$i]\"; done; for i in \"${y:-$x 'q'}\"; do echo \"{$i}\"; done" },
+	{ "parameter-33", "echo ${y:-'a  b'} \"${y:-'a  b'}\" ${y:-\\}} \"${y:-\\}}\" \"${y:-\"a  b\"}\" ${y:-${z:-deep}} ${y:-$(echo sub)} ${y:-*nope}" },
+	{ "parameter-34", "x=foo.tar.gz; e=.gz; echo ${x%.*} ${x%%.*} ${x#*.} ${x##*.} ${x%$e} ${x%\"$e\"} ${x%[z]} ${x%%[.]*} ${x/tar/zip} ${x//[ao]/_}" },
+	{ "parameter-35", "x='a*b*c'; echo \"${x#a\\*}\" \"${x%'*c'}\" \"${x//\\*/-}\" \"${x//'*'/+}\" \"${x/%c/d}\" \"${x/#a/d}\" \"${x/b}\" \"${x//b/}\"" },
+	{ "parameter-36", "x=/usr/bin/foo; echo ${x//\\//:} ${x##*/} ${x%/*} ${x/\\/usr/\"/opt x\"} \"${x//\"/\"/ }\"; p=/usr; echo ${x#$p} ${x/$p/~}" },
+	{ "parameter-37", "x=hello; echo ${x^} ${x^^} ${x^^[el]} ${x,} ; y=HELLO; echo ${y,} ${y,,} ${y,,[HE]}; a=(ab cd); echo ${a[@]^} ${a[@]%b}" },
+	{ "parameter-38", "x=y; y=v; echo ${!x} ${!x-n} ${!z-n}; echo $! ; xy=1; xz=2; echo ${!x*}" },
+	{ "parameter-39", "echo ${x!y}; echo no" },
+	{ "parameter-40", "echo ${}; echo no" },
+	{ "parameter-41", "true; echo ${?} ${$} | grep -c '^0 [0-9]*$'; false; echo ${?:-x}; _a=1; echo $_a ${_a}" },
+	{ "parameter-42", "echo $((x+1)) ; x=3; echo $(($x*2)) $((${x}+${y:-4})) $((x>2?1:0)); ((x==3)) && echo eq" },
+	{ "parameter-43", "for i in ${q?gone}; do echo $i; done; echo no" },
+	{ "parameter-45", "echo ${x:=5} ${x:=6}; : ${v:=\"a b\"}; echo \"$v\"; : \"${w:=$v c}\"; echo \"$w\"; : ${t:=~}; [ \"$t\" = \"$HOME\" ] && echo tilde; b[2]=; : ${b[2]:=k}; echo ${b[2]}" },
+	{ "parameter-46", "IFS=:; x=a:b; for i in ${x} ${y-$x} \"${y-$x}\"; do echo \"<$i>\"; done; set -- p q; echo \"$*\" \"${*:1}\"" },
+
+	/* read */
+	{ "read-1", "read a b <<< \"1 2 3\"; echo \"$a|$b\"" },
+	{ "read-2", "read -r a b <<< \"  1   2  3  \"; echo \"$a|$b\"" },
+	{ "read-3", "IFS=: read a b c <<< \"x::y:z\"; echo \"$a|$b|$c\"" },
+	{ "read-4", "read <<< \"  hi  there \"; echo \"[$REPLY]\"" },
+	{ "read-5", "read a <<< 'x\\ y\\\\z'; echo \"[$a]\"; read -r a <<< 'x\\ y'; echo \"[$a]\"" },
+	{ "read-6", "read a b <<< 'x\\ y z'; echo \"[$a][$b]\"" },
+	{ "read-7", "read a <<< x; read b <<< y; echo $a$b" },
+	{ "read-8", "echo a b | read x; echo \"[$x]\"" },
+	{ "read-11", "cat <<< \"&1\"; cat <<< 'it'\"'\"'s'; read x <<< '&-'; echo \"$x\"" },
+
+	/* unset of arrays, elements and functions. */
+	{ "unset-1", "set -- a b c d; echo ${#} ${@} ${*} ${1} ${#@} ${?} \"${1+set}\" \"${9-unset}\"" },
+	{ "unset-2", "declare -A m; m[a]=1; m[b]=2; unset \"m[a]\"; echo ${#m[@]} ${m[b]}" },
+	{ "unset-3", "a=(x y z); unset 'a[1]'; echo \"${a[@]}\" ${#a[@]}" },
+	{ "unset-4", "a=(x y); unset a; echo \"[${a[@]}]\" ${#a[@]}" },
+	{ "unset-5", "declare -A m; m[a]=1; unset m; echo ${#m[@]}" },
+	{ "unset-9", "declare -A m; m[a]=1; m[b]=2; unset 'm[a]'; echo ${#m[@]} ${m[b]}. ${m[a]}.; unset m; echo ${#m[@]}." },
+	{ "unset-10", "a=(1 2 3); unset 'a[1]'; echo ${#a[@]} ${a[@]} ${!a[@]} ${a[2]} ${a[1]-hole}; a[1]=x; echo ${a[@]}; unset a; echo ${a[@]-none}; unset nosuch; echo $?" },
+	{ "unset-11", "a=(1 2 3); unset 'a[2]'; echo ${a[-1]} ${#a[@]}; for i in \"${a[@]}\"; do echo $i; done" },
 
 	/* [ ] by the number of its arguments. */
 	{ "test-1", "[ \"!\" = \"!\" ] && echo y; [ \"(\" = \"(\" ] && echo y; [ -f = -f ] && echo y; [ -n = -n ] && echo y; [ \"!\" ] && echo y; [ -n ] && echo y; [ ! \"\" ] && echo y; [ ! -n ] || echo n" },
 	{ "test-2", "[ \"\" = \"\" ] && echo y; [ a = a -a b = b ] && echo y; [ ! a = b ] && echo y; [ \"(\" a = a \")\" ] && echo y" },
 	{ "test-3", "[ a b ] 2>/dev/null; echo $?; [ a b c ] 2>/dev/null; echo $?; [ x -eq 1 ] 2>/dev/null; echo $?" },
 	{ "test-4", "[ ]; echo $?; [ x ]; echo $?; [ -n ]; echo $?; [ -z \"\" ]; echo $?; [ \"(\" ]; echo $?; [ ! ]; echo $?; [ ! \"\" ]; echo $?; [ -f = -f ]; echo $?" },
-	{ "test-6", "[ \"\" -a x ]; echo $?; [ \"\" -o x ]; echo $?; [ -z \"\" -a -n x ]; echo $?; test -d / -a ! -f /; echo $?; [ / -ef /. ]; echo $?; x=\"!\"; [ \"$x\" = a ]; echo $?" }
+	{ "test-6", "[ \"\" -a x ]; echo $?; [ \"\" -o x ]; echo $?; [ -z \"\" -a -n x ]; echo $?; test -d / -a ! -f /; echo $?; [ / -ef /. ]; echo $?; x=\"!\"; [ \"$x\" = a ]; echo $?" },
+
+	/* case patterns, quoted and not. */
+	{ "case-1", "x=\"a b\"; case $x in \"a b\") echo 1;; esac; case \"*\" in \"*\") echo star;; esac; case ab in \"a*\") echo no;; a[bc]) echo br;; esac; p='a*'; case abc in $p) echo v;; esac; case abc in \"$p\") echo no;; *) echo lit;; esac" }
 };
 
 /* Read a capture after flushing all C/GLib output. The shell runs with
@@ -344,6 +416,7 @@ test_typed_history(void)
 		{ "f() { r='x'\\!mark; }; f", "x!mark" },
 		{ "g", "!mark" },
 		{ "eval \"$text\"", "!mark" },
+		{ "x=y; y=v; r=${!x}", "v" },
 		{ "[[ b == [!mark] ]] && r=in", "in" },
 		{ "set +H; r=!mark", "mark=1" },
 		{ "r=!mark", "!mark" },
@@ -406,6 +479,7 @@ test_index_is_not_code(void)
 	/* Neither ends the process. */
 	bacon_environment_set(env, "i", deep);
 	g_assert_cmpint(bacon_shell_execute_line(shell, "r=\"${a[$i]}\""), ==, 0);
+	g_assert_cmpint(bacon_shell_execute_line(shell, "r=\"$(($i))${victim:$i}\""), ==, 1);
 	bacon_environment_set(env, "i", "(-9223372036854775807-1)/-1*0");
 	g_assert_cmpint(bacon_shell_execute_line(shell, "r=\"${a[$i]}\""), ==, 0);
 	g_assert_cmpstr(bacon_environment_get(env, "r"), ==, "x");

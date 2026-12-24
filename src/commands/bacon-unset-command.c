@@ -9,11 +9,16 @@
  *   unset VAR       remove a shell variable
  *   unset -v VAR    remove a shell variable (explicit)
  *   unset -f FUNC   remove a shell function
+ *   unset 'A[SUB]'  remove one element of an array
+ *
+ * A bare NAME that is no variable is a function.
  */
 
 #define BACON_COMPILATION
 #include "bacon-unset-command.h"
 #include "../core/bacon-shell.h"
+#include "../core/bacon-shell-private.h"
+#include "../core/bacon-parser.h"
 #include "../core/bacon-environment.h"
 #include "../bacon-types.h"
 
@@ -37,7 +42,7 @@ static const gchar *
 bacon_unset_command_get_usage(BaconCommand *cmd)
 {
 	(void)cmd;
-	return "unset [-fv] name [name ...]";
+	return "unset [-fv] name|name[subscript] ...";
 }
 
 static const gchar *
@@ -45,6 +50,38 @@ bacon_unset_command_get_help(BaconCommand *cmd)
 {
 	(void)cmd;
 	return "Unset shell variables or functions.";
+}
+
+/*
+ * unset_element:
+ * @bracket: the "[" in @operand, which is NAME[SUBSCRIPT]
+ *
+ * Returns: whether the subscript is one; when not, that has been reported
+ */
+static gboolean
+unset_element(BaconEnvironment *env, const gchar *operand, const gchar *bracket)
+{
+	g_autofree gchar *name = g_strndup(operand, (gsize)(bracket - operand));
+	g_autofree gchar *subscript = NULL;
+	GPtrArray *array = bacon_environment_get_array(env, name);
+	guint index;
+
+	/* The operand has been expanded: up to the last bracket is the key. */
+	subscript = g_strndup(bracket + 1, strlen(bracket) - 2);
+	if (bacon_environment_get_assoc(env, name) != NULL) {
+		bacon_environment_unset_assoc_element(env, name, subscript);
+		return TRUE;
+	}
+	if (g_strcmp0(subscript, "@") == 0 || g_strcmp0(subscript, "*") == 0) {
+		bacon_environment_unset_array(env, name);
+		return TRUE;
+	}
+	if (array == NULL)
+		return TRUE;
+	if (!bacon_parser_eval_subscript(NULL, name, subscript, env, &index))
+		return FALSE;
+	bacon_environment_unset_array_element(env, name, index);
+	return TRUE;
 }
 
 static gint
@@ -57,6 +94,8 @@ bacon_unset_command_run(BaconCommand  *cmd,
 	BaconShell *shell;
 	BaconEnvironment *env;
 	gboolean unset_func = FALSE;
+	gboolean unset_var = FALSE;
+	gint ret = 0;
 	gint i;
 
 	(void)cmd;
@@ -80,7 +119,7 @@ bacon_unset_command_run(BaconCommand  *cmd,
 				unset_func = TRUE;
 				break;
 			case 'v':
-				unset_func = FALSE;
+				unset_var = TRUE;
 				break;
 			default:
 				g_set_error(error, BACON_ERROR, BACON_ERROR_EXEC,
@@ -98,22 +137,31 @@ bacon_unset_command_run(BaconCommand  *cmd,
 	}
 
 	for (; i < argc; i++) {
+		const gchar *bracket = strchr(argv[i], '[');
+		gboolean found;
+
 		if (unset_func) {
-			/*
-			 * TODO: implement shell function removal once the
-			 * function table API is available.  For now, this
-			 * is a no-op placeholder.
-			 */
-			(void)argv[i];
-		} else {
-			if (env != NULL)
-				bacon_environment_unset(env, argv[i]);
-			else
-				g_unsetenv(argv[i]);
+			if (shell != NULL)
+				bacon_shell_remove_function(shell, argv[i]);
+			continue;
 		}
+		if (env == NULL) {
+			g_unsetenv(argv[i]);
+			continue;
+		}
+		if (bracket != NULL && bracket > argv[i] && g_str_has_suffix(bracket, "]")) {
+			if (!unset_element(env, argv[i], bracket))
+				ret = 1;
+			continue;
+		}
+		found = bacon_environment_get(env, argv[i]) != NULL;
+		bacon_environment_unset(env, argv[i]);
+		found = bacon_environment_unset_array(env, argv[i]) || found;
+		if (!found && !unset_var)
+			bacon_shell_remove_function(shell, argv[i]);
 	}
 
-	return 0;
+	return ret;
 }
 
 static void
