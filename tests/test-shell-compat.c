@@ -453,6 +453,9 @@ static const ShellCase scripts[] = {
 	{ "tilde-list", "HOME=/h; for i in ~/a; do echo $i; done; case ~/a in ~/a) echo m;; esac; echo ${n:-~/d}\n" },
 	{ "ansi-assignment", "x=$'a\\tb'; echo \"$x\"; y=$'c\\nd'e z=$'it\\'s $x'; echo \"$y|$z\"; export Q=$'q\\tr'; echo \"$Q\"\n" },
 	{ "ansi-array", "a=($'p\\tq' r); echo \"${a[0]}|${#a[@]}\"; a[1]=$'s\\tt'; echo \"${a[1]}\"; declare -A m; m[$'k\\t1']=v; echo \"${m[$'k\\t1']}\"\n" },
+	/* The home directory is a value, whatever is in it */
+	{ "tilde-is-a-value", "HOME='/h h;echo $x`y`'\\''*'; x=~/a; echo \"$x\"; echo ~/b ${n:-~/c}; PATH_=~/d:~; echo \"$PATH_\"; set -- ~ ~/e; echo $#\nif [[ $HOME/f == ~/f ]]; then echo m; fi; case ~ in ~) echo n;; esac; for i in ~; do echo \"$i\"; done\n" },
+	{ "tilde-empty", "HOME=; set -- ~ ~/a; echo \"$#$1|$2\"; x=~; echo \"[$x]\"\n" },
 	{ "ansi-word", "echo $'a\\\\b' \"$'x'\" 'a$'b # $'c'\ncase $'a\\tb' in $'a\\tb') echo m;; esac\n" },
 	{ "ansi-prefix", "V=$'a\\tb' sh -c 'echo \"$V\"'; IFS=$'\\n'; x=$(printf 'a b\\nc'); set -- $x; echo $#\n" },
 	{ "quoted-value", "x=\"a\\zb\\$c\\\"d\\\\e\"; printf '%s\\n' \"$x\"; a=(\"c\\d\"); printf '%s\\n' \"${a[0]}\"\n" },

@@ -607,7 +607,7 @@ The =!= of =$!=, =${!name}= and =[!a-z]= is never history, and =!string= that ma
 
 * Tilde Expansion
 
-Bare =~= and =~/path= are replaced by =$HOME= at the start of a word. In a word that reads =NAME=value=, an assignment or an argument such as that of =export=, it is replaced at the start of the value and after each unquoted =:= in it too, so =PATH=~/bin:$PATH= is what it looks like. =~user=, =~-= and =~+= are left as literal text.
+Bare =~= and =~/path= are replaced by =$HOME= at the start of a word. In a word that reads =NAME=value=, an assignment or an argument such as that of =export=, it is replaced at the start of the value and after each unquoted =:= in it too, so =PATH=~/bin:$PATH= is what it looks like. What =$HOME= holds is a value: a blank or a =$= in it is not read as source. =~user=, =~-= and =~+= are left as literal text.
 
 #+begin_example
 $ bacon --norc -c 'echo ~'

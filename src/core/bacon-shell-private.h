@@ -50,6 +50,7 @@ G_GNUC_INTERNAL gint bacon_shell_run_eval (BaconShell  *self,
                                            const gchar *text);
 
 /* In bacon-parser.c. */
+G_GNUC_INTERNAL const gchar *bacon_parser_get_home (BaconParser *self);
 G_GNUC_INTERNAL gchar *bacon_parser_decode_ansi_c (const gchar *text);
 
 /* Whether the commands being registered are the ones bacon itself has. */

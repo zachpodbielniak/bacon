@@ -3170,11 +3170,24 @@ bacon_parser_expand_shell_words(BaconParser *self, const gchar *text,
 	return expand_variables_internal(self, text, env, TRUE);
 }
 
+/* What "~" stands for; HOME may have been set by the script. */
+const gchar *
+bacon_parser_get_home(BaconParser *self)
+{
+	BaconParserPrivate *priv = bacon_parser_get_instance_private(self);
+	const gchar *home = NULL;
+
+	if (priv->shell != NULL)
+		home = bacon_environment_get(bacon_shell_get_environment(priv->shell), "HOME");
+	return home != NULL ? home : g_get_home_dir();
+}
+
 gchar *
 bacon_parser_expand_tilde(BaconParser  *self,
                           const gchar *text)
 {
     const gchar *home;
+	g_autofree gchar *quoted = NULL;
     GString *result;
     const gchar *p;
     gboolean in_single_quote;
@@ -3185,17 +3198,25 @@ bacon_parser_expand_tilde(BaconParser  *self,
     g_return_val_if_fail(BACON_IS_PARSER(self), NULL);
     g_return_val_if_fail(text != NULL, NULL);
 
-	/* HOME may have been set by the script; no home, the system's */
-	home = priv->shell != NULL ?
-	       bacon_environment_get(bacon_shell_get_environment(priv->shell), "HOME") : NULL;
+	home = bacon_parser_get_home(self);
 	if (home == NULL)
-		home = g_get_home_dir();
-    if (home == NULL)
-        return g_strdup(text);
+		return g_strdup(text);
 
     /* Fast path: no tilde anywhere */
-    if (strchr(text, '~') == NULL)
-        return g_strdup(text);
+	if (strchr(text, '~') == NULL)
+		return g_strdup(text);
+
+	/* It becomes a part of the source.  It is a value there: a blank, a
+	 * "$" or a ";" in it is a character, and an empty one is a word. */
+	if (*home == '\0' ||
+	    home[strspn(home, G_CSET_A_2_Z G_CSET_a_2_z G_CSET_DIGITS "/._-+,@%")] != '\0') {
+		gchar **parts = g_strsplit(home, "'", -1);
+		g_autofree gchar *joined = g_strjoinv("'\\''", parts);
+
+		g_strfreev(parts);
+		quoted = g_strconcat("'", joined, "'", NULL);
+		home = quoted;
+	}
 
     result = g_string_sized_new(strlen(text));
     p = text;

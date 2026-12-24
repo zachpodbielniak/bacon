@@ -9,6 +9,7 @@
 #define BACON_COMPILATION
 #include "bacon-cond-private.h"
 #include "bacon-scan-private.h"
+#include "bacon-shell-private.h"
 #include "../boxed/bacon-token.h"
 
 #include <fnmatch.h>
@@ -146,17 +147,12 @@ expand_operand(Cond *cond, const gchar *p, const gchar *end, OperandKind kind)
 	gboolean in_dquote = FALSE;
 
 	/* ~ and ~/path */
-	if (*p == '~') {
-		const gchar *rest = p + 1;
+	if (*p == '~' && (p + 1 == end || p[1] == '/')) {
+		const gchar *home = bacon_parser_get_home(cond->parser);
 
-		while (rest < end && (g_ascii_isalnum(*rest) || strchr("_-.+", *rest) != NULL))
-			rest++;
-		if (rest == end || *rest == '/') {
-			g_autofree gchar *source = g_strndup(p, (gsize)(rest - p));
-			g_autofree gchar *home = bacon_parser_expand_tilde(cond->parser, source);
-
+		if (home != NULL) {
 			add_text(out, home, strlen(home), TRUE, kind);
-			p = rest;
+			p++;
 		}
 	}
 

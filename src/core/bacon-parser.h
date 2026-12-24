@@ -142,11 +142,13 @@ GPtrArray *bacon_parser_expand_glob (BaconParser  *self,
 /**
  * bacon_parser_expand_tilde:
  * @self: a #BaconParser
- * @text: a string possibly starting with ~
+ * @text: shell source
  *
- * Expands a leading ~ to the user's home directory.
+ * Replaces each ~ that starts a word of @text, or a part of a value like
+ * that of PATH, by the home directory.  The result is source as well: a
+ * directory with a character that means something in one is quoted in it.
  *
- * Returns: (transfer full): the expanded string.  Free with g_free().
+ * Returns: (transfer full): the source.  Free with g_free().
  */
 gchar *bacon_parser_expand_tilde (BaconParser  *self,
                                    const gchar *text);
