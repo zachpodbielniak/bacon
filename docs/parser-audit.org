@@ -47,6 +47,7 @@ This audit follows command input through completion, shell/C selection, statemen
 | Nested compound commands | =done=, =fi= and =esac= were matched by counting one keyword, so a nested loop, or =echo done=, ended the outer one | =bacon-scan.c= steps over a nested command whole and reads a reserved word only where a command may start |
 | =break= and =continue= | The rest of the body ran on, and =continue 2= stayed in the inner loop | The rest of the list is not run, and what is left of a level goes to the loop around |
 | Operands of =[[ ]]= | The text was expanded and split after, so =&&=, === or =)= in a value was read as part of the expression, and a quoted pattern still matched as one | =bacon-cond.c= splits the source and expands each operand when it is needed; what was quoted stands for itself in a pattern or a regular expression |
+| Subscripts | =${arr[$i]}=, =${m[$k]}= and =${#arr[$i]}= took the subscript as it was written, an index was the number the text started with, and =${x:-a[1]}= was read as an array | A subscript is expanded without splitting; an index is arithmetic that only reads, a key is the text; operators such as =:-= and =%= apply to an element |
 | Test coverage | =test-parser.c= implemented its own substitute lexer and expanders | Its existing assertions now call production APIs |
 
 * Architectural findings
@@ -74,6 +75,7 @@ These are not claims of Bash parity. The wider language implementation still nee
 - A script file is read a line at a time: the lines of an open compound command are gathered, but not those of a quote, a =$( )=, a list operator, a pipe or a trailing backslash that goes on to the next line outside one.  A line that is only ={= starts C there.
 - Under =set -e= a failing condition, or a command before =&&= or =||=, ends the shell; bash ignores it there.
 - A pipe, a =&= or a redirection after =done=, =fi=, =esac= or =}= is ignored.
+- =$name= is not expanded inside =$(( ))= and =(( ))=; write the name alone.
 - Assignment-value expansion and adjacent expansions still use a serialized-word representation rather than a complete Bash word AST; the splitting regressions do not certify all array contexts. In =a=1 b=$a= every value is expanded before the first is assigned.
 - =[[ ]]= matches ==~= with PCRE and not POSIX extended regular expressions, and compares integers without evaluating arithmetic in the operands.
 

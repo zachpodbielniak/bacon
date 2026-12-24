@@ -553,6 +553,8 @@ typedef struct
 {
 	const gchar      *pos;
 	BaconEnvironment *env;
+	gboolean read_only;  /* nothing may be assigned */
+	gboolean error;      /* something was to be */
 } ArithCtx;
 
 static long long arith_parse_ternary(ArithCtx *ctx);
@@ -573,6 +575,19 @@ arith_lookup_var(ArithCtx *ctx, const gchar *name)
 	if (val == NULL)
 		return 0;
 	return strtoll(val, NULL, 0);
+}
+
+/* Whether an assignment operator comes next. */
+static gboolean
+arith_at_assignment(ArithCtx *ctx)
+{
+	const gchar *p = ctx->pos;
+
+	if ((p[0] == '<' && p[1] == '<') || (p[0] == '>' && p[1] == '>'))
+		return p[2] == '=';
+	if (*p != '\0' && strchr("+-*/%&^|", *p) != NULL)
+		return p[1] == '=';
+	return p[0] == '=' && p[1] != '=';
 }
 
 static long long
@@ -616,6 +631,11 @@ arith_parse_atom(ArithCtx *ctx)
 
 		/* Check for assignment operators */
 		arith_skip_ws(ctx);
+		if (ctx->read_only && arith_at_assignment(ctx)) {
+			ctx->error = TRUE;
+			g_free(name);
+			return 0;
+		}
 		if (*ctx->pos == '=' && ctx->pos[1] != '=') {
 			gchar buf[32];
 
@@ -765,13 +785,16 @@ arith_parse_mul(ArithCtx *ctx)
 
 			ctx->pos++;
 			right = arith_parse_power(ctx);
-			left = (right != 0) ? left / right : 0;
+			/* the smallest number has no positive counterpart, and
+			 * the processor traps on it */
+			left = right == 0 ? 0 : right == -1 ?
+			       (long long)-(unsigned long long)left : left / right;
 		} else if (*ctx->pos == '%' && ctx->pos[1] != '=') {
 			long long right;
 
 			ctx->pos++;
 			right = arith_parse_power(ctx);
-			left = (right != 0) ? left % right : 0;
+			left = (right != 0 && right != -1) ? left % right : 0;
 		} else {
 			break;
 		}
@@ -1021,7 +1044,7 @@ static gchar *
 arith_evaluate(const gchar      *expr,
                BaconEnvironment *env)
 {
-	ArithCtx ctx;
+	ArithCtx ctx = { NULL, NULL, FALSE, FALSE };
 	long long result;
 
 	ctx.pos = expr;
@@ -1043,7 +1066,7 @@ bacon_parser_eval_arithmetic(BaconParser      *self,
                               const gchar     *expr,
                               BaconEnvironment *env)
 {
-	ArithCtx ctx;
+	ArithCtx ctx = { NULL, NULL, FALSE, FALSE };
 
 	(void)self;
 	ctx.pos = expr;
@@ -1052,7 +1075,148 @@ bacon_parser_eval_arithmetic(BaconParser      *self,
 	return arith_parse_ternary(&ctx);
 }
 
+/* What a subscript may be at most: elements are stored without gaps, and
+ * the expression is parsed by recursion. */
+#define SUBSCRIPT_MAX_INDEX  (1 << 24)
+#define SUBSCRIPT_MAX_LENGTH (1024)
+
+/*
+ * bacon_parser_eval_subscript:
+ * @self: a parser
+ * @name: the array
+ * @subscript: the subscript with everything in it expanded
+ * @env: the variables
+ * @index: (out): the element meant
+ *
+ * An index is an arithmetic expression, and part of it is the value of a
+ * variable.  So it only reads: `i='PATH=0'; ${a[$i]}` assigns nothing, and
+ * a variable named in it is its number and is not evaluated again.
+ *
+ * Returns: whether it is an index; when not, that has been reported
+ */
+gboolean
+bacon_parser_eval_subscript(BaconParser      *self,
+                            const gchar      *name,
+                            const gchar      *subscript,
+                            BaconEnvironment *env,
+                            guint            *index)
+{
+	ArithCtx ctx = { NULL, NULL, TRUE, FALSE };
+	GPtrArray *array = bacon_environment_get_array(env, name);
+	long long value = 0;
+
+	(void)self;
+	ctx.pos = subscript;
+	ctx.env = env;
+	if (strlen(subscript) > SUBSCRIPT_MAX_LENGTH)
+		ctx.error = TRUE;
+	else
+		value = arith_parse_ternary(&ctx);
+	arith_skip_ws(&ctx);
+
+	/* a[-1] is the last one */
+	if (value < 0 && array != NULL)
+		value += array->len;
+	if (ctx.error || *ctx.pos != '\0' || value < 0 || value > SUBSCRIPT_MAX_INDEX) {
+		g_printerr("bacon: %s[%.*s]: bad array subscript\n", name,
+		           SUBSCRIPT_MAX_LENGTH, subscript);
+		return FALSE;
+	}
+	*index = (guint)value;
+	return TRUE;
+}
+
 /* ---- Variable expansion ---- */
+
+static gchar *expand_variables_internal(BaconParser *self, const gchar *text,
+                                        BaconEnvironment *env, gboolean protect);
+
+/*
+ * expand_subscript:
+ *
+ * Expands the subscript whose "[" is at @bracket and removes its quotes.
+ * What a value holds is neither a quote nor the end of the subscript.
+ */
+static gchar *
+expand_subscript(BaconParser *self, const gchar *bracket, BaconEnvironment *env)
+{
+	g_autofree gchar *source = NULL;
+	g_autofree gchar *quoted = NULL;
+	g_autofree gchar *expanded = NULL;
+	gchar *subscript = NULL;
+	const gchar *end = bacon_scan_index(bracket);
+
+	/* as the target of an assignment, where nothing is split */
+	source = g_strdup_printf("a%.*s=", (gint)(end - bracket), bracket);
+	quoted = bacon_scan_quote_subscripts(source);
+	expanded = expand_variables_internal(self, quoted, env, TRUE);
+	if (bacon_scan_subscript(expanded + 1, &subscript) == NULL)
+		return g_strdup("");
+	return subscript;
+}
+
+/*
+ * parameter_subscript:
+ *
+ * Returns the "[" of @parameter when it is written name[subscript].
+ */
+static const gchar *
+parameter_subscript(const gchar *parameter)
+{
+	const gchar *p = parameter;
+
+	while (g_ascii_isalnum(*p) || *p == '_')
+		p++;
+	return p > parameter && *p == '[' && bacon_scan_index(p) != NULL ? p : NULL;
+}
+
+/*
+ * get_parameter:
+ * @parameter: a name, or name[subscript] as it is written
+ *
+ * Returns: (nullable) (transfer none): its value, or NULL when it has none
+ */
+static const gchar *
+get_parameter(BaconParser *self, BaconEnvironment *env, const gchar *parameter)
+{
+	const gchar *bracket = parameter_subscript(parameter);
+	g_autofree gchar *name = NULL;
+	g_autofree gchar *subscript = NULL;
+	guint index;
+
+	if (bracket == NULL)
+		return bacon_environment_get(env, parameter);
+
+	name = g_strndup(parameter, (gsize)(bracket - parameter));
+	subscript = expand_subscript(self, bracket, env);
+	if (bacon_environment_get_assoc(env, name) != NULL)
+		return bacon_environment_get_assoc_element(env, name, subscript);
+	if (!bacon_parser_eval_subscript(self, name, subscript, env, &index))
+		return NULL;
+	return bacon_environment_get_array_element(env, name, index);
+}
+
+/* The other way about, for ${name:=value}. */
+static void
+set_parameter(BaconParser *self, BaconEnvironment *env, const gchar *parameter,
+              const gchar *value)
+{
+	const gchar *bracket = parameter_subscript(parameter);
+	g_autofree gchar *name = NULL;
+	g_autofree gchar *subscript = NULL;
+	guint index;
+
+	if (bracket == NULL) {
+		bacon_environment_set(env, parameter, value);
+		return;
+	}
+	name = g_strndup(parameter, (gsize)(bracket - parameter));
+	subscript = expand_subscript(self, bracket, env);
+	if (bacon_environment_get_assoc(env, name) != NULL)
+		bacon_environment_set_assoc_element(env, name, subscript, value);
+	else if (bacon_parser_eval_subscript(self, name, subscript, env, &index))
+		bacon_environment_set_array_element(env, name, index, value);
+}
 
 /*
  * run_cmdsub_in_shell:
@@ -1685,7 +1849,7 @@ expand_variables_internal(BaconParser      *self,
                             var_name = g_strndup(start + 1,
                                                  (gsize)(close_brace
                                                          - start - 1));
-                            value = bacon_environment_get(env, var_name);
+                            value = get_parameter(self, env, var_name);
                             g_string_append_printf(result, "%zu",
                                                    value
                                                    ? strlen(value) : 0);
@@ -1701,7 +1865,7 @@ expand_variables_internal(BaconParser      *self,
                     /* ${#VAR} — plain string length */
                     var_name = g_strndup(start + 1,
                                          (gsize)(close_brace - start - 1));
-                    value = bacon_environment_get(env, var_name);
+                    value = get_parameter(self, env, var_name);
                     g_string_append_printf(result, "%zu",
                                            value ? strlen(value) : 0);
                     g_free(var_name);
@@ -1780,7 +1944,7 @@ expand_variables_internal(BaconParser      *self,
 
                         iname = g_strndup(start + 1,
                                           (gsize)(close_brace - start - 1));
-                        ref_val = bacon_environment_get(env, iname);
+                        ref_val = get_parameter(self, env, iname);
                         if (ref_val != NULL && ref_val[0] != '\0') {
                             const gchar *target;
 
@@ -1797,17 +1961,14 @@ expand_variables_internal(BaconParser      *self,
                 {
                     const gchar *bracket;
 
-                    bracket = memchr(start, '[',
-                                     (gsize)(close_brace - start));
-                    if (bracket != NULL &&
-                        close_brace > bracket + 1 &&
-                        *(close_brace - 1) == ']')
+                    bracket = parameter_subscript(start);
+                    if (bracket != NULL && bracket < close_brace &&
+                        bacon_scan_index(bracket) == close_brace)
                     {
                         gchar *aname;
                         gchar *subscript;
                         GPtrArray *arr;
                         GHashTable *assoc;
-						gboolean literal_key = FALSE;
 
                         aname = g_strndup(start,
                                           (gsize)(bracket - start));
@@ -1818,23 +1979,10 @@ expand_variables_internal(BaconParser      *self,
                         arr = bacon_environment_get_array(env, aname);
                         assoc = bacon_environment_get_assoc(env, aname);
 
-						/* m["a b"] is the element a b, here as in m["a b"]=1;
-						 * a quoted "@" is a key and not every element. */
-						if (strpbrk(subscript, "'\"\\") != NULL) {
-							gchar *key = NULL;
-
-							if (bacon_scan_subscript(bracket, &key) == close_brace) {
-								g_free(subscript);
-								subscript = key;
-							} else {
-								g_free(key);
-							}
-							literal_key = TRUE;
-						}
-
-                        if (!literal_key &&
-                            (g_strcmp0(subscript, "@") == 0 ||
-                             g_strcmp0(subscript, "*") == 0))
+                        /* As written: "@" in quotes, or as the value of a
+                         * variable, is a key. */
+                        if (g_strcmp0(subscript, "@") == 0 ||
+                            g_strcmp0(subscript, "*") == 0)
                         {
                             /* All elements */
                             if (arr != NULL) {
@@ -1865,29 +2013,17 @@ expand_variables_internal(BaconParser      *self,
                                     first = FALSE;
                                 }
                             }
-                        } else if (arr != NULL) {
-                            /* Indexed element access */
-                            guint idx;
+                        } else {
+                            g_autofree gchar *element = NULL;
 
-                            idx = (guint)strtoul(subscript, NULL, 10);
-                            if (idx < arr->len) {
-                                const gchar *elem;
-
-                                elem = g_ptr_array_index(arr, idx);
-                                if (elem != NULL)
-									append_expansion(result, elem, -1, in_double_quote, protect, field_ifs(env, in_assignment));
-                            }
-                        } else if (assoc != NULL) {
-                            /* Associative key access */
-                            const gchar *val;
-
-                            val = g_hash_table_lookup(assoc, subscript);
-                            if (val != NULL)
-								append_expansion(result, val, -1, in_double_quote, protect, field_ifs(env, in_assignment));
+                            element = g_strndup(start, (gsize)(close_brace - start));
+                            value = get_parameter(self, env, element);
+                            if (value != NULL)
+								append_expansion(result, value, -1, in_double_quote, protect, field_ifs(env, in_assignment));
                         }
 
 						/* As for "$@": no elements, no word. */
-						if (!literal_key && g_strcmp0(subscript, "@") == 0 && protect && in_double_quote &&
+						if (g_strcmp0(subscript, "@") == 0 && protect && in_double_quote &&
 							(arr == NULL || arr->len == 0) &&
 							(assoc == NULL || g_hash_table_size(assoc) == 0) &&
 							is_lone_quoted_word(text, start - 2, close_brace + 1)) {
@@ -1910,7 +2046,10 @@ expand_variables_internal(BaconParser      *self,
                     gchar op_char = '\0';
                     gchar op_char2 = '\0';
 
-                    for (scan = start; scan < close_brace; scan++) {
+                    /* `%` and `#` in a subscript are not operators here */
+                    scan = parameter_subscript(start);
+                    scan = scan != NULL ? bacon_scan_index(scan) : start;
+                    for (; scan < close_brace; scan++) {
                         if (*scan == ':') {
                             if ((scan + 1) < close_brace) {
                                 gchar nc;
@@ -1978,7 +2117,7 @@ expand_variables_internal(BaconParser      *self,
                         /* Simple ${VAR} */
                         var_name = g_strndup(start,
                                              (gsize)(close_brace - start));
-                        value = bacon_environment_get(env, var_name);
+                        value = get_parameter(self, env, var_name);
                         if (value != NULL)
 							append_expansion(result, value, -1, in_double_quote, protect, field_ifs(env, in_assignment));
                         g_free(var_name);
@@ -1990,7 +2129,7 @@ expand_variables_internal(BaconParser      *self,
                                              (gsize)(op_pos - start));
                         def_value = g_strndup(op_pos + 2,
                                               (gsize)(close_brace - op_pos - 2));
-                        value = bacon_environment_get(env, var_name);
+                        value = get_parameter(self, env, var_name);
                         if (value != NULL && value[0] != '\0')
 							append_expansion(result, value, -1, in_double_quote, protect, field_ifs(env, in_assignment));
 						else {
@@ -2007,7 +2146,7 @@ expand_variables_internal(BaconParser      *self,
                                              (gsize)(op_pos - start));
                         alt_value = g_strndup(op_pos + 2,
                                               (gsize)(close_brace - op_pos - 2));
-                        value = bacon_environment_get(env, var_name);
+                        value = get_parameter(self, env, var_name);
 						if (value != NULL && value[0] != '\0') {
 							g_autofree gchar *alternate = expand_variables_internal(self, alt_value, env, FALSE);
 							append_expansion(result, alternate, -1, in_double_quote, protect, field_ifs(env, in_assignment));
@@ -2022,12 +2161,12 @@ expand_variables_internal(BaconParser      *self,
                                              (gsize)(op_pos - start));
                         def_value = g_strndup(op_pos + 2,
                                               (gsize)(close_brace - op_pos - 2));
-                        value = bacon_environment_get(env, var_name);
+                        value = get_parameter(self, env, var_name);
                         if (value != NULL && value[0] != '\0') {
 							append_expansion(result, value, -1, in_double_quote, protect, field_ifs(env, in_assignment));
                         } else {
 							g_autofree gchar *fallback = expand_variables_internal(self, def_value, env, FALSE);
-							bacon_environment_set(env, var_name, fallback);
+							set_parameter(self, env, var_name, fallback);
 							append_expansion(result, fallback, -1, in_double_quote, protect, field_ifs(env, in_assignment));
                         }
                         g_free(var_name);
@@ -2040,7 +2179,7 @@ expand_variables_internal(BaconParser      *self,
                                              (gsize)(op_pos - start));
                         msg = g_strndup(op_pos + 2,
                                         (gsize)(close_brace - op_pos - 2));
-                        value = bacon_environment_get(env, var_name);
+                        value = get_parameter(self, env, var_name);
                         if (value != NULL && value[0] != '\0') {
 							append_expansion(result, value, -1, in_double_quote, protect, field_ifs(env, in_assignment));
                         } else {
@@ -2060,7 +2199,7 @@ expand_variables_internal(BaconParser      *self,
                                              (gsize)(op_pos - start));
                         rest = g_strndup(op_pos + 1,
                                          (gsize)(close_brace - op_pos - 1));
-                        value = bacon_environment_get(env, var_name);
+                        value = get_parameter(self, env, var_name);
 
                         if (value != NULL) {
                             gchar *colon2;
@@ -2100,7 +2239,7 @@ expand_variables_internal(BaconParser      *self,
                         pattern = g_strndup(
                             op_pos + (greedy ? 2 : 1),
                             (gsize)(close_brace - op_pos - (greedy ? 2 : 1)));
-                        value = bacon_environment_get(env, var_name);
+                        value = get_parameter(self, env, var_name);
                         if (value != NULL) {
                             gsize vlen;
                             gsize i;
@@ -2151,7 +2290,7 @@ expand_variables_internal(BaconParser      *self,
                         pattern = g_strndup(
                             op_pos + (greedy ? 2 : 1),
                             (gsize)(close_brace - op_pos - (greedy ? 2 : 1)));
-                        value = bacon_environment_get(env, var_name);
+                        value = get_parameter(self, env, var_name);
                         if (value != NULL) {
                             gsize vlen;
                             gsize i;
@@ -2235,7 +2374,7 @@ expand_variables_internal(BaconParser      *self,
                             replacement = g_strdup("");
                         }
 
-                        value = bacon_environment_get(env, var_name);
+                        value = get_parameter(self, env, var_name);
                         if (value != NULL) {
                             gchar *res;
 
@@ -2252,7 +2391,7 @@ expand_variables_internal(BaconParser      *self,
                         /* ${var^} uppercase first, ${var^^} uppercase all */
                         var_name = g_strndup(start,
                                              (gsize)(op_pos - start));
-                        value = bacon_environment_get(env, var_name);
+                        value = get_parameter(self, env, var_name);
                         if (value != NULL) {
                             if (op_char2 == '^') {
                                 gchar *upper;
@@ -2273,7 +2412,7 @@ expand_variables_internal(BaconParser      *self,
                         /* ${var,} lowercase first, ${var,,} lowercase all */
                         var_name = g_strndup(start,
                                              (gsize)(op_pos - start));
-                        value = bacon_environment_get(env, var_name);
+                        value = get_parameter(self, env, var_name);
                         if (value != NULL) {
                             if (op_char2 == ',') {
                                 gchar *lower;

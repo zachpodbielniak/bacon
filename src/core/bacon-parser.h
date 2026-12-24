@@ -108,6 +108,25 @@ long long bacon_parser_eval_arithmetic (BaconParser      *self,
                                          BaconEnvironment *env);
 
 /**
+ * bacon_parser_eval_subscript:
+ * @self: a #BaconParser
+ * @name: the name of the array
+ * @subscript: its subscript, expanded
+ * @env: the #BaconEnvironment for variable lookups
+ * @index: (out): the element meant
+ *
+ * Evaluates the subscript of an indexed array.  Nothing is assigned by it,
+ * and a negative one counts from the end.
+ *
+ * Returns: %TRUE if it is an index; otherwise the error has been printed
+ */
+gboolean bacon_parser_eval_subscript (BaconParser      *self,
+                                      const gchar      *name,
+                                      const gchar      *subscript,
+                                      BaconEnvironment *env,
+                                      guint            *index);
+
+/**
  * bacon_parser_expand_glob:
  * @self: a #BaconParser
  * @pattern: a glob pattern

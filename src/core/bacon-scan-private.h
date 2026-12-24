@@ -34,6 +34,8 @@ G_GNUC_INTERNAL const gchar *bacon_scan_paren (const gchar *p);
 
 G_GNUC_INTERNAL const gchar *bacon_scan_word (const gchar *p);
 
+G_GNUC_INTERNAL const gchar *bacon_scan_index (const gchar *p);
+
 G_GNUC_INTERNAL const gchar *bacon_scan_assignment (const gchar *p);
 
 G_GNUC_INTERNAL const gchar *bacon_scan_subscript (const gchar  *p,

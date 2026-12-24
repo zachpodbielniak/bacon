@@ -183,6 +183,26 @@ static const ShellCase cases[] = {
 	{ "test-brackets", "[[ 'a ]] b' == a* ]] && echo a; [[ 'x]]' == *\"]]\" ]] && echo b; x=']]'; [[ $x == ']]' ]] && echo c" },
 	{ "test-lines", "[[ a == a &&\nb == b\n]] && echo yes" },
 	{ "test-set", "x=; [[ -v x ]] && echo set; [[ -v nope ]] || echo unset" },
+
+	/* A subscript is expanded and not split; what a value holds does not
+	 * end it. */
+	{ "index-variable", "arr=(a b c); i=1; echo ${arr[$i]} ${arr[${i}]} ${arr[i]} \"${arr[$i]}\"" },
+	{ "index-arithmetic", "arr=(a b c); i=1; echo ${arr[$((i+1))]} ${arr[$i+1]} ${arr[i-1]} ${arr[$(echo 2)]}" },
+	{ "index-in-loop", "arr=(a b c); i=0; while [ $i -lt 3 ]; do echo ${arr[$i]}; i=$((i+1)); done" },
+	{ "index-assignment", "i=1; arr[$((i+1))]=x; arr[i]=y; arr[$i-1]=z; arr[i + 2]=w; echo ${arr[0]}${arr[1]}${arr[2]}${arr[3]}" },
+	{ "index-assignments", "i=1; arr[$i]=a arr[$i+1]=\"b c\"; echo ${arr[1]} \"${arr[2]}\"; for i in 3 4; do arr[$i]=v$i; done; echo ${arr[3]} ${arr[4]}" },
+	{ "index-negative", "arr=(a b c); i=-2; echo ${arr[-1]} ${arr[$i]}; arr[-1]=z; echo ${arr[2]}" },
+	{ "index-of-value", "arr=(a b c); n=2; i=n; echo ${arr[$i]}; i='1+1'; echo ${arr[$i]}; i=; echo ${arr[$i]}" },
+	{ "index-splitting", "arr=('a b' c); i=0; for x in \"${arr[$i]}\" ${arr[$i]}; do echo \"[$x]\"; done; x=${arr[$i]}; echo \"$x\"" },
+	{ "element-length", "arr=(one three fifteen); i=2; echo ${#arr[$i]} ${#arr[i-1]} ${#arr[0]} ${#arr[9]} ${#arr[@]}; declare -A m; k='a b'; m[$k]=hello; echo ${#m[$k]} ${#m[\"a b\"]} ${#m[no]}" },
+	{ "element-operators", "arr=(foo.c bar.txt); i=1; echo ${arr[$i]%.txt} ${arr[i]/bar/x} ${arr[$i]:1:2} ${arr[$i]^^} ${arr[9]:-none} ${arr[$i]:+set}; : ${arr[2]:=dd}; echo ${arr[2]}" },
+	{ "key-variable", "declare -A m; k='a b'; m[$k]=1; m[\"c d\"]=2; m[e]=3; echo ${m[$k]} \"${m[$k]}\" \"${m[\"$k\"]}\" ${m[\"c d\"]} ${m['c d']} ${m[e]}" },
+	{ "key-parts", "declare -A m; a=x; b=y; m[$a.$b]=1; m[$a\"$b\"]=2; m[${a}-${b}]=3; echo ${m[x.y]} ${m[xy]} ${m[$a-$b]}; for k in p q; do m[$k]=v$k; done; echo ${m[p]} ${m[q]}" },
+	{ "key-operators", "declare -A m; k=a/b; m[$k]=1; m[c%d]=2; m[e:-f]=3; echo ${m[$k]} ${m[a/b]} ${m[c%d]} ${m[e:-f]} ${m[no]:-none}" },
+	{ "key-is-data", "declare -A m; k='$(echo WRONG >&2)`echo WRONG >&2`'; m[$k]=v; echo \"${m[$k]}\"; k='x]=y; echo WRONG'; m[$k]=w; echo \"${m[$k]}\" ${#m[@]}" },
+	{ "key-quotes", "declare -A m; k=\"it's\"; m[$k]=1; k='\"q\"'; m[$k]=2; k='a\\b'; m[$k]=3; for k in \"it's\" '\"q\"' 'a\\b'; do echo \"${m[$k]}\"; done" },
+	{ "key-all", "declare -A m; k=@; m[$k]=at; k='*'; m[$k]=star; echo \"${m[$k]}\" \"${m[\"@\"]}\"" },
+	{ "bracket-operand", "x=abc; echo ${x/[b]/Z} ${nope:-a[1]}" },
 };
 
 /* Read a capture after flushing all C/GLib output. The shell runs with
@@ -291,6 +311,41 @@ test_script_lines(void)
 	g_assert_cmpstr(actual, ==, "one\noo\ntwo2\n3\n");
 }
 
+/*
+ * Where bash is not followed: an index that comes from data only reads.
+ * There `i='victim=1'` or `i='a[$(command)]'` is evaluated.
+ */
+static void
+test_index_is_not_code(void)
+{
+	static const gchar *const values[] = {
+		"victim=1", "victim+=1", "victim<<=1", "0,victim=1", "a[$(exit 1)]",
+		"1 2", "x y", "99999999999", "-9", NULL
+	};
+	g_autoptr(BaconShell) shell = bacon_shell_new(0);
+	BaconEnvironment *env = bacon_shell_get_environment(shell);
+	g_autofree gchar *deep = g_strnfill(1 << 20, '(');
+	guint i;
+
+	bacon_shell_register_default_builtins(shell);
+	bacon_shell_execute_line(shell, "a=(x y); victim=safe");
+	for (i = 0; values[i] != NULL; i++) {
+		bacon_environment_set(env, "i", values[i]);
+		g_assert_cmpint(bacon_shell_execute_line(shell, "r=\"${a[$i]}\""), ==, 0);
+		g_assert_cmpstr(bacon_environment_get(env, "r"), ==, "");
+		g_assert_cmpint(bacon_shell_execute_line(shell, "a[$i]=z"), ==, 1);
+		g_assert_cmpstr(bacon_environment_get(env, "victim"), ==, "safe");
+		g_assert_cmpuint(bacon_environment_get_array(env, "a")->len, ==, 2);
+	}
+
+	/* Neither ends the process. */
+	bacon_environment_set(env, "i", deep);
+	g_assert_cmpint(bacon_shell_execute_line(shell, "r=\"${a[$i]}\""), ==, 0);
+	bacon_environment_set(env, "i", "(-9223372036854775807-1)/-1*0");
+	g_assert_cmpint(bacon_shell_execute_line(shell, "r=\"${a[$i]}\""), ==, 0);
+	g_assert_cmpstr(bacon_environment_get(env, "r"), ==, "x");
+}
+
 /* Use the production tokenizer, including the zero-length WORD tokens
  * that a substitute lexer cannot prove are retained by BaconParser. */
 static void
@@ -391,6 +446,7 @@ main(int argc, char **argv)
 		g_autofree gchar *path = g_strconcat("/shell-compat/", cases[i].name, NULL);
 		g_test_add_data_func(path, &cases[i], compare_bash);
 	}
+	g_test_add_func("/shell-compat/index-is-not-code", test_index_is_not_code);
 	g_test_add_func("/shell-compat/script-lines", test_script_lines);
 	g_test_add_func("/shell-compat/real-tokenizer", test_real_tokenizer);
 	g_test_add_func("/shell-compat/discriminator", test_discriminator);

@@ -97,6 +97,7 @@ struct _BaconShellPrivate
      */
     int               sig_pipe[2];
     gboolean          in_input_filter; /* re-entrancy guard for the input-filter chain */
+    gboolean          assignment_error; /* a subscript was not one */
     gboolean          unbound_error;   /* set -u: an unset variable was referenced */
     gboolean          did_shutdown;    /* bacon_shell_shutdown() has run */
 };
@@ -1510,9 +1511,12 @@ try_variable_assignment(BaconShellPrivate *priv, const gchar *text,
         } else {
             guint idx;
 
-            idx = (guint)strtoul(subscript, NULL, 10);
-            bacon_environment_set_array_element(priv->env, name,
-                                                 idx, value);
+            if (bacon_parser_eval_subscript(priv->parser, name, subscript,
+                                            priv->env, &idx))
+                bacon_environment_set_array_element(priv->env, name,
+                                                     idx, value);
+            else
+                priv->assignment_error = TRUE;
         }
 
         while (*p == ' ' || *p == '\t')
@@ -4981,6 +4985,7 @@ bacon_shell_execute_line(BaconShell   *self,
 
         assign_rest = NULL;
         saved = g_ptr_array_new_with_free_func(g_free);
+        priv->assignment_error = FALSE;
 
         if (try_variable_assignment(priv, var_expanded, assignments,
                                     &assign_rest, saved)) {
@@ -4995,7 +5000,9 @@ bacon_shell_execute_line(BaconShell   *self,
              * consumed as the value and nothing ran at all.
              */
             {
-				if (assign_rest != NULL && *assign_rest != '\0') {
+				if (priv->assignment_error) {
+					rc = 1; /* and the command is not run */
+				} else if (assign_rest != NULL && *assign_rest != '\0') {
 					priv->expanded_command = TRUE;
 					rc = bacon_shell_execute_line(self, assign_rest);
 				}

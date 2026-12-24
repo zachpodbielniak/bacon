@@ -340,6 +340,37 @@ bacon_scan_word(const gchar *p)
 }
 
 /*
+ * bacon_scan_index:
+ * @p: the "[" of a subscript in unexpanded source
+ *
+ * Returns: (nullable): the position after the "]" that closes it, or NULL
+ */
+const gchar *
+bacon_scan_index(const gchar *p)
+{
+	guint level = 0;
+
+	while (*p != '\0' && *p != '\n') {
+		const gchar *end = bacon_scan_substitution(p, FALSE);
+
+		if (end != NULL) {
+			p = end;
+			continue;
+		}
+		if (*p == '\'' || *p == '"') {
+			p = bacon_scan_quoted(p);
+			continue;
+		}
+		if (*p == '[')
+			level++;
+		else if (*p == ']' && --level == 0)
+			return p + 1;
+		p += *p == '\\' && p[1] != '\0' ? 2 : 1;
+	}
+	return NULL;
+}
+
+/*
  * bacon_scan_assignment:
  * @p: the first character of a word
  *
@@ -354,23 +385,10 @@ bacon_scan_assignment(const gchar *p)
 	while (g_ascii_isalnum(*p) || *p == '_')
 		p++;
 
-	if (*p == '[') {
-		while (*p != '\0' && *p != ']' && !g_ascii_isspace(*p)) {
-			const gchar *end = bacon_scan_substitution(p, FALSE);
+	if (*p == '[')
+		p = bacon_scan_index(p);
 
-			if (end != NULL)
-				p = end;
-			else if (*p == '\'' || *p == '"')
-				p = bacon_scan_quoted(p);
-			else
-				p += *p == '\\' && p[1] != '\0' ? 2 : 1;
-		}
-		if (*p != ']')
-			return NULL;
-		p++;
-	}
-
-	return *p == '=' ? p + 1 : NULL;
+	return p != NULL && *p == '=' ? p + 1 : NULL;
 }
 
 /*

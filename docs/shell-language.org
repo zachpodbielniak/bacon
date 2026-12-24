@@ -715,13 +715,18 @@ $ bacon --norc -c 'cd /tmp/globtest; echo "*.txt"'
 
 * Arrays
 
-Indexed arrays only (no associative-array literal syntax observed in
-the shell-level assignment path, though =${!arr[@]}=/env-level
-=bacon_environment_get_assoc()= plumbing exists for module/embedding
-use). Declared with =declare -a= or a literal =arr=(a b c)=; elements
-read with =${arr[i]}=; =${arr[@]}= and =${arr[*]}= both expand to all
-elements (space-joined in this context); =${#arr[@]}= is the count;
-=${!arr[@]}= is the list of indices.
+An indexed array is made with =arr=(a b c)=, =declare -a= or by assigning an element, an associative one with =declare -A=. =${arr[@]}= and =${arr[*]}= are all elements, =${#arr[@]}= is the count and =${!arr[@]}= the indices or keys.
+
+A subscript is expanded before it is used, in =${arr[...]}=, in =${#arr[...]}= (the length of an element) and in =arr[...]=value=. It is not split, and quotes in it are removed, so a key may hold blanks. The index of an indexed array is an arithmetic expression, and a negative one counts from the end. Operators apply to an element: =${arr[$i]:-none}=, =${arr[$i]%.txt}=.
+
+#+begin_example
+$ bacon --norc -c 'arr=(a b c); i=1; echo ${arr[$i]} ${arr[$((i+1))]} ${arr[-1]}'
+b c c
+$ bacon --norc -c 'declare -A m; k="a b"; m[$k]=1; echo ${m[$k]} ${m["a b"]}'
+1 1
+#+end_example
+
+*Divergence:* an index only reads. In bash the value of =$i= in =${arr[$i]}= is evaluated as code, so ~i='x=1'~ assigns =x= and =i='a[$(cmd)]'= runs =cmd=. Here both are an error, and so is an index above 16777216.
 
 #+begin_example
 $ cat > /tmp/arr.sh <<'EOF'
@@ -757,23 +762,6 @@ EOF
 $ bacon --norc /tmp/arr2.sh
 x 6
 []
-#+end_example
-
-*Divergence:* negative indices (=${arr[-1]}= for "last element") are
-*not* supported — they silently expand to empty rather than counting
-from the end:
-
-#+begin_example
-$ cat > /tmp/arrneg.sh <<'EOF'
-arr=(a b c)
-echo START
-echo ${arr[-1]}
-echo END
-EOF
-$ bacon --norc /tmp/arrneg.sh
-START
-
-END
 #+end_example
 
 * Control Flow
@@ -1134,8 +1122,7 @@ it will bite:
    before the minus) is not supported; use =${VAR:offset:length}= with
    a non-negative offset, or compute the offset yourself.
 
-8. **Negative array indices** (=${arr[-1]}=) are not supported; they
-   expand to empty rather than indexing from the end.
+8. *(Fixed.)* Negative array indices count from the end.
 
 9. **Arrays are not truly sparse** — the backing store is a dense
    =GPtrArray=; assigning a high index materializes all the lower
