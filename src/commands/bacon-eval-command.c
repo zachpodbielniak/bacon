@@ -14,6 +14,7 @@
 #define BACON_COMPILATION
 #include "bacon-eval-command.h"
 #include "../core/bacon-shell.h"
+#include "../core/bacon-shell-private.h"
 #include "../bacon-types.h"
 
 #include <string.h>
@@ -66,7 +67,7 @@ bacon_eval_command_run(BaconCommand  *cmd,
 
 	/* Execute via the shell's execute method */
 	(void)error;
-	result = bacon_shell_execute_line(BACON_SHELL(shell), combined);
+	result = bacon_shell_run_script(BACON_SHELL(shell), combined);
 
 	g_free(combined);
 	return result;

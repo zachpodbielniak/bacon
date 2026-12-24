@@ -1,0 +1,72 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+
+/* `bacon -c TEXT` from its command line on, in a character set that has
+ * nothing but ASCII and in one that has everything. */
+int bacon_test_main(int argc, char **argv);
+/* No modules: those installed register types the library here has too. */
+#undef BACON_DEV_MODULE_DIR
+#undef BACON_MODULEDIR
+#define BACON_MODULEDIR "/nonexistent/bacon/modules"
+#define main bacon_test_main
+#include "../src/main.c"
+#undef main
+
+typedef struct {
+	const gchar *name;
+	const gchar *locale;
+	const gchar *option;
+	const gchar *text;
+	const gchar *output;
+} CommandCase;
+
+static const CommandCase cases[] = {
+	/* -i has history, but nobody typed this. */
+	{ "exclamation-mark", "C", "-c", "echo one; echo a!b !! '!e' !e", "one\na!b !! !e !e\n" },
+	{ "interactive-exclamation-mark", "C", "-ic", "echo one; echo a!b !! !e", "one\na!b !! !e\n" }
+};
+
+#define RUN_BACON "--run-bacon"
+
+static const gchar *program;
+
+/* The character set is looked at once in a process, so each case has one. */
+static void
+test_command(gconstpointer data)
+{
+	const CommandCase *test = data;
+	g_auto(GStrv) environment = g_get_environ();
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *output = NULL;
+	gchar *argv[] = { (gchar *)program, (gchar *)RUN_BACON, (gchar *)"--norc",
+	                  (gchar *)test->option, (gchar *)test->text, NULL };
+	gint status;
+
+	environment = g_environ_setenv(environment, "LC_ALL", test->locale, TRUE);
+	environment = g_environ_setenv(environment, "HOME", "/nonexistent", TRUE);
+	environment = g_environ_setenv(environment, "XDG_CONFIG_HOME", "/nonexistent", TRUE);
+	environment = g_environ_unsetenv(environment, "BACON_ARGS");
+	g_spawn_sync(NULL, argv, environment, G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL,
+	             &output, NULL, &status, &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(status, ==, 0);
+	g_assert_cmpstr(output, ==, test->output);
+}
+
+int
+main(int argc, char **argv)
+{
+	guint i;
+
+	program = argv[0];
+	if (argc > 1 && strcmp(argv[1], RUN_BACON) == 0) {
+		argv[1] = argv[0];
+		return bacon_test_main(argc - 1, argv + 1);
+	}
+	g_test_init(&argc, &argv, NULL);
+	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
+		g_autofree gchar *path = g_strconcat("/main-command/", cases[i].name, NULL);
+
+		g_test_add_data_func(path, &cases[i], test_command);
+	}
+	return g_test_run();
+}

@@ -7,6 +7,7 @@
 
 #define BACON_COMPILATION
 #include "bacon-shell.h"
+#include "bacon-shell-private.h"
 #include "bacon-environment.h"
 #include "bacon-history.h"
 #include "bacon-job-manager.h"
@@ -87,6 +88,7 @@ struct _BaconShellPrivate
     gint               last_exit_code;
     gboolean           running;
     guint              loop_depth;        /* loops around this command */
+	guint              line_depth;        /* texts being run; the first may be typed */
 
     /*
      * Self-pipe used to defer module signal-handler dispatch out of the
@@ -593,6 +595,9 @@ bacon_shell_new(BaconFlags flags)
     priv->in_input_filter = FALSE;
     priv->unbound_error = FALSE;
     priv->did_shutdown = FALSE;
+	/* On for what is typed, as in bash, until `set +H`. */
+	if (priv->flags & BACON_FLAG_INTERACTIVE)
+		priv->flags |= BACON_FLAG_HISTEXPAND;
     priv->main_loop = g_main_loop_new(NULL, FALSE);
 
     /* Bridge core signals into the module hook chains. */
@@ -4568,9 +4573,14 @@ mask_substitutions(const gchar *text)
 	return g_string_free(out, FALSE);
 }
 
-gint
-bacon_shell_execute_line(BaconShell   *self,
-                         const gchar *text)
+/*
+ * execute_text:
+ * @typed: whether somebody typed @text, so that "!" recalls history
+ *
+ * Runs a command line.
+ */
+static gint
+execute_text(BaconShell *self, const gchar *text, gboolean typed)
 {
     BaconShellPrivate *priv;
     gchar *expanded;
@@ -4580,9 +4590,6 @@ bacon_shell_execute_line(BaconShell   *self,
     guint assignments;
     gint last_exit;
     GError *error = NULL;
-
-    g_return_val_if_fail(BACON_IS_SHELL(self), -1);
-    g_return_val_if_fail(text != NULL, -1);
 
     priv = bacon_shell_get_instance_private(self);
 
@@ -4618,7 +4625,7 @@ bacon_shell_execute_line(BaconShell   *self,
             /* Re-enter with the rewritten line.  The guard stays set
              * for that call so a filter cannot rewrite its own output
              * forever. */
-            rc = bacon_shell_execute_line(self, filtered);
+            rc = execute_text(self, filtered, typed);
             g_free(filtered);
             priv->in_input_filter = FALSE;
             return rc;
@@ -4651,8 +4658,11 @@ bacon_shell_execute_line(BaconShell   *self,
         gchar *hist_expanded;
 		g_autofree gchar *uncommented = strip_command_comments(text);
 
-		hist_expanded = bacon_parser_expand_history(priv->parser, uncommented,
-                                                     priv->history);
+		/* What a script, a function or a trap says is not typed: a "!"
+		 * there is itself, whatever was run before. */
+		hist_expanded = !typed ? g_strdup(uncommented) :
+			bacon_parser_expand_history(priv->parser, uncommented,
+			                            priv->history);
         expanded = expand_alias(priv, hist_expanded);
         g_free(hist_expanded);
     }
@@ -5533,6 +5543,49 @@ pipeline_done:
     return last_exit;
 }
 
+/*
+ * run_text:
+ *
+ * execute_text() in a shell that is running, so that whatever stops it is
+ * seen by every list and loop around the command that did.
+ */
+static gint
+run_text(BaconShell *self, const gchar *text, gboolean typed)
+{
+	BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
+	gboolean was_running = priv->running;
+	gint status;
+
+	if (priv->line_depth == 0)
+		priv->running = TRUE;
+	priv->line_depth++;
+	status = execute_text(self, text, typed);
+	priv->line_depth--;
+	if (priv->line_depth == 0 && priv->running)
+		priv->running = was_running;
+	return status;
+}
+
+gint
+bacon_shell_execute_line(BaconShell *self, const gchar *text)
+{
+	const BaconFlags recalls = BACON_FLAG_INTERACTIVE | BACON_FLAG_HISTEXPAND;
+	BaconShellPrivate *priv;
+
+	g_return_val_if_fail(BACON_IS_SHELL(self), -1);
+	g_return_val_if_fail(text != NULL, -1);
+
+	priv = bacon_shell_get_instance_private(self);
+	return run_text(self, text, priv->line_depth == 0 &&
+	                            (priv->flags & recalls) == recalls);
+}
+
+gint
+bacon_shell_run_script(BaconShell *self, const gchar *text)
+{
+	return run_text(self, text, FALSE);
+}
+
 /* ---- Forward declarations for C block support ---- */
 
 static void flush_c_region(BaconShell *self, GString *c_accum);
@@ -6114,7 +6167,7 @@ bacon_shell_run(BaconShell *self)
 
             /* Flush any accumulated */
             if (repl_shell_accum != NULL) {
-                bacon_shell_execute_line(self, repl_shell_accum->str);
+                bacon_shell_run_script(self, repl_shell_accum->str);
                 g_string_free(repl_shell_accum, TRUE);
                 repl_shell_accum = NULL;
             }
@@ -6130,11 +6183,33 @@ bacon_shell_run(BaconShell *self)
         if (line[0] != '\0') {
             gchar *stripped;
 
-            /* Add to history */
-            add_history(line);
-            bacon_history_add(priv->history, line);
-
             stripped = g_strstrip(g_strdup(line));
+
+			/* Recall what "!" names before this line is in the history
+			 * itself: `!!` was the last entry, so it ran `!!`.  What was
+			 * recalled is shown, and is what the history keeps.  In C
+			 * and in the rest of a here-document "!" is itself. */
+			if (repl_c_accum == NULL &&
+			    (priv->flags & BACON_FLAG_HISTEXPAND) &&
+			    !is_repl_c_input(self, stripped)) {
+				gchar *recalled;
+
+				recalled = bacon_parser_expand_history(priv->parser, stripped,
+				                                       priv->history);
+				if (strcmp(recalled, stripped) != 0) {
+					g_printerr("%s\n", recalled);
+					add_history(recalled);
+					bacon_history_add(priv->history, recalled);
+				} else {
+					add_history(line);
+					bacon_history_add(priv->history, line);
+				}
+				g_free(stripped);
+				stripped = recalled;
+			} else {
+				add_history(line);
+				bacon_history_add(priv->history, line);
+			}
 
             if (repl_c_accum != NULL) {
                 g_string_append(repl_c_accum, stripped);
@@ -6152,7 +6227,7 @@ bacon_shell_run(BaconShell *self)
                 g_string_append_c(repl_shell_accum, '\n');
                 g_string_append(repl_shell_accum, stripped);
                 if (!needs_compound_continuation(repl_shell_accum->str)) {
-                    bacon_shell_execute_line(self,
+                    bacon_shell_run_script(self,
                                               repl_shell_accum->str);
                     g_string_free(repl_shell_accum, TRUE);
                     repl_shell_accum = NULL;
@@ -6240,11 +6315,11 @@ bacon_shell_run(BaconShell *self)
                             g_ptr_array_free(bodies, TRUE);
                             g_array_unref(occs);
 
-                            bacon_shell_execute_line(self, rewritten);
+                            bacon_shell_run_script(self, rewritten);
                             g_free(rewritten);
                         } else {
                             g_array_unref(occs);
-                            bacon_shell_execute_line(self, stripped);
+                            bacon_shell_run_script(self, stripped);
                         }
                     }
                 }
@@ -6324,7 +6399,7 @@ bacon_shell_shutdown(BaconShell *self)
             saved_exit = priv->last_exit_code;
             priv->running = TRUE;
 
-            bacon_shell_execute_line(self, action);
+            bacon_shell_run_script(self, action);
 
             /* $? belongs to the command that ended the shell, not to
              * the trap. */
@@ -6565,7 +6640,7 @@ bacon_shell_execute_lines(BaconShell  *self,
             g_string_append_c(shell_accum, '\n');
             g_string_append(shell_accum, line);
             if (!needs_compound_continuation(shell_accum->str)) {
-                bacon_shell_execute_line(self, shell_accum->str);
+                bacon_shell_run_script(self, shell_accum->str);
                 g_string_free(shell_accum, TRUE);
                 shell_accum = NULL;
             }
@@ -6678,7 +6753,7 @@ bacon_shell_execute_lines(BaconShell  *self,
                         c_accum = NULL;
                         brace_depth = 0;
                     }
-                    bacon_shell_execute_line(self, line);
+                    bacon_shell_run_script(self, line);
                     continue;
                 }
             }
@@ -6691,7 +6766,7 @@ bacon_shell_execute_lines(BaconShell  *self,
                     c_accum = NULL;
                     brace_depth = 0;
                 }
-                bacon_shell_execute_line(self, line);
+                bacon_shell_run_script(self, line);
                 continue;
             }
 
@@ -6705,7 +6780,7 @@ bacon_shell_execute_lines(BaconShell  *self,
                     c_accum = NULL;
                     brace_depth = 0;
                 }
-                bacon_shell_execute_line(self, line);
+                bacon_shell_run_script(self, line);
                 continue;
             }
         }
@@ -6730,7 +6805,7 @@ bacon_shell_execute_lines(BaconShell  *self,
                         c_accum = NULL;
                         brace_depth = 0;
                     }
-                    bacon_shell_execute_line(self, line);
+                    bacon_shell_run_script(self, line);
                     continue;
                 }
             }
@@ -6756,7 +6831,7 @@ bacon_shell_execute_lines(BaconShell  *self,
                         c_accum = NULL;
                         brace_depth = 0;
                     }
-                    bacon_shell_execute_line(self, line);
+                    bacon_shell_run_script(self, line);
                     continue;
                 }
                 g_free(c_expr);
@@ -6858,14 +6933,14 @@ bacon_shell_execute_lines(BaconShell  *self,
                 g_ptr_array_free(bodies, TRUE);
                 g_array_unref(occs);
 
-                bacon_shell_execute_line(self, rewritten);
+                bacon_shell_run_script(self, rewritten);
                 g_free(rewritten);
                 continue;
             }
             g_array_unref(occs);
         }
 
-        bacon_shell_execute_line(self, line);
+        bacon_shell_run_script(self, line);
     }
 
     /* If the script ran to completion, leave the running flag as we
@@ -6877,7 +6952,7 @@ bacon_shell_execute_lines(BaconShell  *self,
      * sees a real parse error rather than silence. */
     if (shell_accum != NULL) {
         g_warning("bacon: unterminated compound command");
-        bacon_shell_execute_line(self, shell_accum->str);
+        bacon_shell_run_script(self, shell_accum->str);
         g_string_free(shell_accum, TRUE);
     }
 

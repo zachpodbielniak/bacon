@@ -292,6 +292,8 @@ one-shot entry point an embedder will typically use instead, feeding
 one command string at a time and reading =bacon_shell_get_last_exit_code()=
 or the return value for status.
 
+A shell made with =BACON_FLAG_INTERACTIVE= takes the text of =bacon_shell_execute_line()= as typed by a person: =!!= and =!string= recall history there, until =set +H=. Without the flag, and in =bacon_shell_execute_lines()= always, a =!= is an ordinary character. Every part of a pipeline is run by a child of the embedding process; for a loop, a function or a builtin that child goes on in the shell without an =exec=.
+
 ** =BaconParser= (=src/core/bacon-parser.h=)
 
 #+begin_src c

@@ -258,7 +258,7 @@ as implemented in =src/core/bacon-shell.c= and =src/main.c=.
     │
     ├─ 1. g_signal_emit(LINE_RECEIVED)         bacon-shell.c:4967
     ├─ 2. skip blank/`#` lines, set -v/-n       bacon-shell.c:4972-4985
-    ├─ 3. history expansion                     bacon_parser_expand_history()   bacon-shell.c:4993
+    ├─ 3. history expansion, if typed           bacon_parser_expand_history()   bacon-shell.c:4993
     ├─ 4. alias expansion                       expand_alias()                  bacon-shell.c:713,4995
     ├─ 5. `time` keyword unwrap (recurses)       bacon-shell.c:5007-5107
     ├─ 6. compound-command check (raw text)      try_compound_command()         bacon-shell.c:5115
@@ -527,7 +527,7 @@ knowing if a fourth expansion pass is ever added.
   ~!~; suppresses expansion inside ~'...'~ and honors ~\!~; then dispatches
   ~!!~ (3008-3020), ~!$~ (3021-3040), ~!^~ (from 3041), and further down
   ~!*~/~!N~/~!-N~/~!string~, all resolved against the =BaconHistory= object
-  passed in.
+  passed in. Only a line that was typed gets there: =bacon_shell_execute_line()= at the outermost level of a shell with =BACON_FLAG_INTERACTIVE= and =BACON_FLAG_HISTEXPAND=, and the prompt itself. Everything else runs through =bacon_shell_run_script()=.
 
 ** C/crispy detection
 

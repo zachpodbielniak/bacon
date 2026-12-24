@@ -13,6 +13,7 @@
 #include "../src/core/bacon-shell.h"
 #include "../src/core/bacon-builtins.h"
 #include "../src/core/bacon-environment.h"
+#include "../src/core/bacon-history.h"
 #include "../src/core/bacon-parser.h"
 #include "../src/core/bacon-c-detect.h"
 #include "../src/boxed/bacon-token.h"
@@ -203,6 +204,12 @@ static const ShellCase cases[] = {
 	{ "key-quotes", "declare -A m; k=\"it's\"; m[$k]=1; k='\"q\"'; m[$k]=2; k='a\\b'; m[$k]=3; for k in \"it's\" '\"q\"' 'a\\b'; do echo \"${m[$k]}\"; done" },
 	{ "key-all", "declare -A m; k=@; m[$k]=at; k='*'; m[$k]=star; echo \"${m[$k]}\" \"${m[\"@\"]}\"" },
 	{ "bracket-operand", "x=abc; echo ${x/[b]/Z} ${nope:-a[1]}" },
+
+	/* A "!" that nobody typed at a prompt is no history. */
+	{ "exclamation-2", "echo hi!; echo \"a!b\" !x '!y'; [ ! -e /nope ] && echo ok; case x in [!a-z]*) echo no;; *) echo z;; esac" },
+	{ "exclamation-3", "f() { echo \"f!! $1\"; }; f a!b; echo !$; echo !!:p" },
+	{ "exclamation-4", "echo \"$(echo \"a!b\")\" $(echo '!!'); [[ ! a == b ]] && echo n; [[ -n $! ]] || echo e" },
+	{ "exclamation-5", "a=\"x!y\"; echo ${a#*!} ${a/!/.} \"${a%!*}\"" }
 };
 
 /* Read a capture after flushing all C/GLib output. The shell runs with
@@ -309,6 +316,56 @@ test_script_lines(void)
 	actual = read_capture(output);
 	fclose(output);
 	g_assert_cmpstr(actual, ==, "one\noo\ntwo2\n3\n");
+}
+
+/*
+ * A "!" recalls history in what is typed and in nothing that is run on its
+ * account: a function, an eval or a script.
+ */
+static void
+test_typed_history(void)
+{
+	static const struct {
+		const gchar *typed;
+		const gchar *value; /* of $r then */
+	} lines[] = {
+		{ "r='!!'", "!!" },
+		{ "r=!mark", "mark=1" },
+		{ "r=!nosuch", "!nosuch" },
+		{ "r=\"$(echo '!mark')\"", "!mark" },
+		{ "f() { r='x'\\!mark; }; f", "x!mark" },
+		{ "g", "!mark" },
+		{ "eval \"$text\"", "!mark" },
+		{ "[[ b == [!mark] ]] && r=in", "in" },
+		{ "set +H; r=!mark", "mark=1" },
+		{ "r=!mark", "!mark" },
+		{ "set -H", "!mark" },
+		{ "r=!mark", "mark=1" }
+	};
+	g_auto(GStrv) script = g_strsplit("g() { r=!mark; }\nr=!mark\ntext='r=!mark'", "\n", -1);
+	g_autoptr(BaconShell) shell = bacon_shell_new(BACON_FLAG_INTERACTIVE);
+	BaconEnvironment *env = bacon_shell_get_environment(shell);
+	guint i;
+
+	bacon_shell_register_default_builtins(shell);
+	bacon_history_add(bacon_shell_get_history(shell), "mark=1");
+	bacon_shell_execute_lines(shell, script);
+	g_assert_cmpstr(bacon_environment_get(env, "r"), ==, "!mark");
+	for (i = 0; i < G_N_ELEMENTS(lines); i++) {
+		bacon_shell_execute_line(shell, lines[i].typed);
+		g_assert_cmpstr(bacon_environment_get(env, "r"), ==, lines[i].value);
+	}
+
+	/* A shell nobody types at has history, but nothing recalls it. */
+	{
+		g_autoptr(BaconShell) embedded = bacon_shell_new(BACON_FLAG_NONE);
+
+		bacon_shell_register_default_builtins(embedded);
+		bacon_history_add(bacon_shell_get_history(embedded), "mark=1");
+		bacon_shell_execute_line(embedded, "r=!mark");
+		g_assert_cmpstr(bacon_environment_get(
+			bacon_shell_get_environment(embedded), "r"), ==, "!mark");
+	}
 }
 
 /*
@@ -446,6 +503,7 @@ main(int argc, char **argv)
 		g_autofree gchar *path = g_strconcat("/shell-compat/", cases[i].name, NULL);
 		g_test_add_data_func(path, &cases[i], compare_bash);
 	}
+	g_test_add_func("/shell-compat/typed-history", test_typed_history);
 	g_test_add_func("/shell-compat/index-is-not-code", test_index_is_not_code);
 	g_test_add_func("/shell-compat/script-lines", test_script_lines);
 	g_test_add_func("/shell-compat/real-tokenizer", test_real_tokenizer);

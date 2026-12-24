@@ -3471,6 +3471,15 @@ bacon_parser_expand_history(BaconParser  *self,
             continue;
         }
 
+        /* That of $!, ${!name} and [!a-z] belongs to them. */
+        if (p > text &&
+            (p[-1] == '$' || (p[-1] == '{' && p - text > 1 && p[-2] == '$') ||
+             (p[-1] == '[' && strchr(p, ']') != NULL))) {
+            g_string_append_c(result, *p);
+            p++;
+            continue;
+        }
+
         /* ! at this point */
         p++;
         if (p >= end) {
@@ -3601,6 +3610,8 @@ bacon_parser_expand_history(BaconParser  *self,
                 if (matches->len > 0)
                     g_string_append(result,
                                     g_ptr_array_index(matches, 0));
+                else
+                    g_string_append_printf(result, "!%s", pfx);
                 g_ptr_array_unref(matches);
             }
             g_free(pfx);

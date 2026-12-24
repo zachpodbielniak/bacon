@@ -1092,6 +1092,9 @@ main(int argc, char **argv)
 
     /* Handle -c command */
     if (opt_command != NULL) {
+		/* Nobody types this, with -i or without. */
+		bacon_shell_set_flags(shell, bacon_shell_get_flags(shell) &
+		                             ~BACON_FLAG_HISTEXPAND);
         ret = bacon_shell_execute_line(shell, opt_command);
         g_free(opt_command);
         /* Runs `trap ... EXIT`, shutdown hooks and history save.  Only

@@ -605,13 +605,11 @@ of last command), =!^= (first arg), =!*= (all args), =!N= (command N),
 history expander tracks quote state too, the same way the variable and
 tilde expanders do).
 
-This is primarily an interactive-REPL feature backed by the persisted
-readline/bacon history; it did not visibly trigger when tested against a
-non-interactive script file in this session (each script line executes
-without first being appended to the in-memory history the expander
-consults), so treat =!!=-style history expansion as reference material
-for interactive use, verified at the unit level, rather than something
-scripts should depend on.
+Only what is typed is expanded: a line at the prompt, or one that an embedder hands to =bacon_shell_execute_line()= of a shell made with =BACON_FLAG_INTERACTIVE=. In a script, in =bacon -c=, in a shell made without that flag, and in what a typed line runs in turn (a function, =eval=, a trap, a sourced file, a =$( )=) a =!= is an ordinary character.
+
+The prompt shows a line that was changed before it runs it, and keeps that one in the history. =set +H= turns expansion off and =set -H= on.
+
+The =!= of =$!=, =${!name}= and =[!a-z]= is never history, and =!string= that matches no command stays as it is. =!string= is replaced inside double quotes too, as in bash; use single quotes or =\!=.
 
 * Tilde Expansion
 

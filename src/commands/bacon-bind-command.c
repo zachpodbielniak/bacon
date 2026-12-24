@@ -9,6 +9,7 @@
 #include "bacon-bind-command.h"
 #include "../bacon-types.h"
 #include "../core/bacon-shell.h"
+#include "../core/bacon-shell-private.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -86,7 +87,7 @@ bind_x_dispatch(int count, int key)
 	fflush(stdout);
 
 	/* Execute the command */
-	bacon_shell_execute_line(bind_x_shell, cmd);
+	bacon_shell_run_script(bind_x_shell, cmd);
 
 	/* Restore readline state */
 	rl_restore_prompt();

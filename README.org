@@ -254,6 +254,8 @@ echo {a..f}           # a b c d e f
 | =!-N=     | N commands back                          |
 | =!string= | Most recent command starting with string |
 
+Only what is typed is expanded; in a script, in =bacon -c= and in an embedded shell a =!= is an ordinary character. =set +H= turns it off.
+
 *** ANSI-C Quoting
 #+begin_src sh
 echo $'hello\nworld'   # newline

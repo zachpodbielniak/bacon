@@ -18,6 +18,7 @@
 #define BACON_COMPILATION
 #include "bacon-trap-command.h"
 #include "../core/bacon-shell.h"
+#include "../core/bacon-shell-private.h"
 #include "../bacon-types.h"
 
 #include <signal.h>
@@ -139,7 +140,7 @@ trap_handler(int signum)
 	if (signum >= 0 && signum < MAX_SIGNALS &&
 	    trap_actions[signum] != NULL && trap_shell != NULL)
 	{
-		bacon_shell_execute_line(trap_shell, trap_actions[signum]);
+		bacon_shell_run_script(trap_shell, trap_actions[signum]);
 	}
 }
 

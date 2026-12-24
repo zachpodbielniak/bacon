@@ -68,6 +68,9 @@ void bacon_shell_dispatch_pending_signals (BaconShell *self);
  * Parses and executes a single command line.  This is the entry
  * point for both interactive and scripted execution.
  *
+ * In a shell with %BACON_FLAG_INTERACTIVE and %BACON_FLAG_HISTEXPAND, which
+ * comes with it, @text is taken as typed and "!" recalls history in it.
+ *
  * Returns: the exit code of the last command
  */
 gint bacon_shell_execute_line (BaconShell   *self,
