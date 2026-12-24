@@ -1411,7 +1411,7 @@ is_lone_quoted_word(const gchar *text, const gchar *start, const gchar *end)
 	       (end[1] == '\0' || g_ascii_isspace(end[1]) || is_operator_start(end[1]));
 }
 
-/* The source range of one assignment's value. */
+/* The source range of one assignment, name and subscript included. */
 typedef struct {
 	const gchar *start;
 	const gchar *end;
@@ -1421,9 +1421,10 @@ typedef struct {
  * find_assignment_values:
  * @text: a statement that has not been expanded
  *
- * Finds the values of the assignments at the start of a command, and of
+ * Finds the assignments at the start of a command, and
  * those given to export, declare, typeset, local and readonly.  Nothing
- * is split inside one: `x=$y` takes all of $y, whatever blanks it holds.
+ * is split inside one, neither in the value nor in a subscript: `x=$y`
+ * takes all of $y, whatever blanks it holds.
  * An array literal is not a single value; its elements are split.
  */
 static GArray *
@@ -1461,7 +1462,7 @@ find_assignment_values(const gchar *text)
 		if (value != NULL) {
 			ValueRange range;
 
-			range.start = value;
+			range.start = p;
 			range.end = end;
 			g_array_append_val(ranges, range);
 		} else if (expect && !declaring) {
@@ -1806,6 +1807,7 @@ expand_variables_internal(BaconParser      *self,
                         gchar *subscript;
                         GPtrArray *arr;
                         GHashTable *assoc;
+						gboolean literal_key = FALSE;
 
                         aname = g_strndup(start,
                                           (gsize)(bracket - start));
@@ -1816,8 +1818,23 @@ expand_variables_internal(BaconParser      *self,
                         arr = bacon_environment_get_array(env, aname);
                         assoc = bacon_environment_get_assoc(env, aname);
 
-                        if (g_strcmp0(subscript, "@") == 0 ||
-                            g_strcmp0(subscript, "*") == 0)
+						/* m["a b"] is the element a b, here as in m["a b"]=1;
+						 * a quoted "@" is a key and not every element. */
+						if (strpbrk(subscript, "'\"\\") != NULL) {
+							gchar *key = NULL;
+
+							if (bacon_scan_subscript(bracket, &key) == close_brace) {
+								g_free(subscript);
+								subscript = key;
+							} else {
+								g_free(key);
+							}
+							literal_key = TRUE;
+						}
+
+                        if (!literal_key &&
+                            (g_strcmp0(subscript, "@") == 0 ||
+                             g_strcmp0(subscript, "*") == 0))
                         {
                             /* All elements */
                             if (arr != NULL) {
@@ -1870,7 +1887,7 @@ expand_variables_internal(BaconParser      *self,
                         }
 
 						/* As for "$@": no elements, no word. */
-						if (g_strcmp0(subscript, "@") == 0 && protect && in_double_quote &&
+						if (!literal_key && g_strcmp0(subscript, "@") == 0 && protect && in_double_quote &&
 							(arr == NULL || arr->len == 0) &&
 							(assoc == NULL || g_hash_table_size(assoc) == 0) &&
 							is_lone_quoted_word(text, start - 2, close_brace + 1)) {
@@ -3605,15 +3622,10 @@ bacon_parser_parse(BaconParser   *self,
              */
             if (tok->globbable) {
                 GPtrArray *matches;
-                guint m;
 
                 matches = bacon_glob_expand(tok->text);
                 if (matches != NULL) {
-                    for (m = 0; m < matches->len; m++) {
-                        g_ptr_array_add(current_argv,
-                                        g_ptr_array_index(matches, m));
-                    }
-                    g_ptr_array_free(matches, FALSE);
+                    g_ptr_array_extend_and_steal(current_argv, matches);
                 } else {
                     g_ptr_array_add(current_argv, g_strdup(tok->text));
                 }

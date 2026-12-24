@@ -33,6 +33,11 @@ G_GNUC_INTERNAL const gchar *bacon_scan_word (const gchar *p);
 
 G_GNUC_INTERNAL const gchar *bacon_scan_assignment (const gchar *p);
 
+G_GNUC_INTERNAL const gchar *bacon_scan_subscript (const gchar  *p,
+                                                   gchar       **subscript);
+
+G_GNUC_INTERNAL gchar *bacon_scan_quote_subscripts (const gchar *text);
+
 G_GNUC_INTERNAL guint bacon_scan_count_assignments (const gchar *text);
 
 G_END_DECLS

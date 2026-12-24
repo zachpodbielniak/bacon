@@ -333,7 +333,12 @@ bacon_scan_assignment(const gchar *p)
 		while (*p != '\0' && *p != ']' && !g_ascii_isspace(*p)) {
 			const gchar *end = bacon_scan_substitution(p, FALSE);
 
-			p = end != NULL ? end : p + 1;
+			if (end != NULL)
+				p = end;
+			else if (*p == '\'' || *p == '"')
+				p = bacon_scan_quoted(p);
+			else
+				p += *p == '\\' && p[1] != '\0' ? 2 : 1;
 		}
 		if (*p != ']')
 			return NULL;
@@ -341,6 +346,109 @@ bacon_scan_assignment(const gchar *p)
 	}
 
 	return *p == '=' ? p + 1 : NULL;
+}
+
+/*
+ * bacon_scan_subscript:
+ * @p: the "[" of a subscript in which nothing is left to expand
+ * @subscript: (out) (optional) (transfer full): the subscript without its
+ *   quotes
+ *
+ * A "]" inside quotes or after a backslash belongs to the subscript: it
+ * may have come from the value of a variable.
+ *
+ * Returns: (nullable): the position after the closing "]", or NULL when
+ *   there is none and @subscript is not set
+ */
+const gchar *
+bacon_scan_subscript(const gchar *p, gchar **subscript)
+{
+	GString *out = g_string_new(NULL);
+	gchar quote = 0;
+
+	for (p++; *p != '\0' && (quote != 0 || *p != ']'); p++) {
+		if (quote == 0 && (*p == '\'' || *p == '"')) {
+			quote = *p;
+			continue;
+		}
+		if (*p == quote) {
+			quote = 0;
+			continue;
+		}
+		if (*p == '\\' && quote != '\'' && p[1] != '\0')
+			p++;
+		g_string_append_c(out, *p);
+	}
+
+	if (*p == ']' && subscript != NULL)
+		*subscript = g_string_free(out, FALSE);
+	else
+		g_string_free(out, TRUE);
+	return *p == ']' ? p + 1 : NULL;
+}
+
+/*
+ * bacon_scan_quote_subscripts:
+ * @text: a statement that has not been expanded
+ *
+ * Puts double quotes around each unquoted expansion in the subscript of an
+ * assignment, `m[$k]=v`.  Nothing is split there, and without them a "]="
+ * in the value ended the subscript: the rest of $k was run as a command.
+ *
+ * Returns: (transfer full): @text with those quotes added
+ */
+gchar *
+bacon_scan_quote_subscripts(const gchar *text)
+{
+	GString *out = g_string_new(NULL);
+	const gchar *copied = text;
+	const gchar *p = text;
+
+	for (;;) {
+		const gchar *value;
+		const gchar *end;
+
+		p += strspn(p, " \t");
+		value = bacon_scan_assignment(p);
+		if (value == NULL)
+			break;
+
+		p += strcspn(p, "[=");
+		while (p < value) {
+			if (*p == '\'' || *p == '"') {
+				p = bacon_scan_quoted(p);
+				continue;
+			}
+			if (*p == '\\') {
+				p += 2;
+				continue;
+			}
+			end = bacon_scan_substitution(p, FALSE);
+			if (end == NULL && *p == '$') {
+				/* $name, or a parameter of one character */
+				end = p + 1;
+				if (g_ascii_isalpha(*end) || *end == '_') {
+					while (g_ascii_isalnum(*end) || *end == '_')
+						end++;
+				} else if (*end != ']') {
+					end++;
+				}
+			}
+			if (end == NULL) {
+				p++;
+				continue;
+			}
+			g_string_append_len(out, copied, (gssize)(p - copied));
+			g_string_append_printf(out, "\"%.*s\"", (gint)(end - p), p);
+			p = copied = end;
+		}
+		if (*value == '(')
+			break;
+		p = bacon_scan_word(value);
+	}
+
+	g_string_append(out, copied);
+	return g_string_free(out, FALSE);
 }
 
 /*

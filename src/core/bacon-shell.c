@@ -1132,6 +1132,16 @@ expand_alias(BaconShellPrivate *priv, const gchar *text)
      * copied through untouched.
      */
     while (*p != '\0') {
+        /* The command in a substitution gets its aliases when it runs. */
+        const gchar *subst = in_single_quote || at_cmd_pos ? NULL :
+            bacon_scan_substitution(p, in_double_quote);
+
+        if (subst != NULL) {
+            g_string_append_len(out, p, (gssize)(subst - p));
+            p = subst;
+            continue;
+        }
+
         if (*p == '\'' && !in_double_quote) {
             in_single_quote = !in_single_quote;
             g_string_append_c(out, *p);
@@ -1176,8 +1186,10 @@ expand_alias(BaconShellPrivate *priv, const gchar *text)
             while (*word_end != '\0' && *word_end != ' ' &&
                    *word_end != '\t' && *word_end != ';' &&
                    *word_end != '|' && *word_end != '&' &&
-                   *word_end != '\'' && *word_end != '"')
-                word_end++;
+                   *word_end != '\'' && *word_end != '"') {
+                subst = bacon_scan_substitution(word_end, FALSE);
+                word_end = subst != NULL ? subst : word_end + 1;
+            }
 
             word = g_strndup(p, (gsize)(word_end - p));
             alias_val = g_hash_table_lookup(priv->aliases, word);
@@ -1380,6 +1392,8 @@ assignment_remainder(const gchar *text, guint count)
         id_start = p;
         while (g_ascii_isalnum(*p) || *p == '_')
             p++;
+        if (*p == '[' && bacon_scan_subscript(p, NULL) != NULL)
+            p = bacon_scan_subscript(p, NULL);
 
         /*
          * Not an assignment after all, or all of them have been passed
@@ -1393,6 +1407,10 @@ assignment_remainder(const gchar *text, guint count)
         }
 
         p++; /* skip = */
+
+        /* An array literal is the last thing on its line. */
+        if (*p == '(')
+            return p + strlen(p);
 
         /* Walk the value, honouring quotes, up to a separator. */
         while (*p != '\0') {
@@ -1470,20 +1488,14 @@ try_variable_assignment(BaconShellPrivate *priv, const gchar *text,
 
     /* name[subscript]=value — array element assignment */
     if (*p == '[') {
-        const gchar *bracket_start;
-        const gchar *bracket_end;
-        gchar *subscript;
+        const gchar *equals;
+        g_autofree gchar *subscript = NULL;
 
-        name = g_strndup(id_start, (gsize)(p - id_start));
-        bracket_start = p + 1;
-        bracket_end = strchr(bracket_start, ']');
-        if (bracket_end == NULL || *(bracket_end + 1) != '=') {
-            g_free(name);
+        equals = bacon_scan_subscript(p, &subscript);
+        if (equals == NULL || *equals != '=')
             return FALSE;
-        }
-        subscript = g_strndup(bracket_start,
-                               (gsize)(bracket_end - bracket_start));
-        p = bracket_end + 2; /* skip ]= */
+        name = g_strndup(id_start, (gsize)(p - id_start));
+        p = equals + 1;
 
         value = strip_shell_value(&p, end);
 
@@ -1501,11 +1513,14 @@ try_variable_assignment(BaconShellPrivate *priv, const gchar *text,
                                                  idx, value);
         }
 
+        while (*p == ' ' || *p == '\t')
+            p++;
         if (rest != NULL)
             *rest = p;
         g_free(name);
-        g_free(subscript);
         g_free(value);
+        if (rest != NULL && count > 1)
+            try_variable_assignment(priv, p, count - 1, rest, saved);
         return TRUE;
     }
 
@@ -1592,10 +1607,11 @@ try_variable_assignment(BaconShellPrivate *priv, const gchar *text,
             *rest = after;
 
         /*
-         * A prefix may carry several assignments: `A=1 B=2 cmd`.  Peel
-         * them off one at a time so each is saved for restoration.
+         * There may be several assignments, with a command (`A=1 B=2 cmd`)
+         * or without (`A=1 B=2 C=3`).  Peel them off one at a time: each
+         * is saved for restoration, and none is taken for the command.
          */
-        if (is_prefix && rest != NULL && count > 1) {
+        if (rest != NULL && count > 1) {
             const gchar *more = after;
 
             if (try_variable_assignment(priv, more, count - 1, rest, saved))
@@ -3344,6 +3360,7 @@ try_for_command(BaconShell  *self,
      * words with a quote on each, and a loop acted on names nobody wrote.
      */
     {
+        g_autofree gchar *command = NULL;
         gchar *braces;
         gchar *tildes;
         g_autofree gchar *expanded_list = NULL;
@@ -3351,7 +3368,10 @@ try_for_command(BaconShell  *self,
         GPtrArray *list;
         guint wi;
 
-        braces = bacon_parser_expand_braces(priv->parser, list_str);
+        /* Behind a word of its own, `x=$y` in the list is an argument
+         * and splits; at the start it would be an assignment. */
+        command = g_strconcat("in ", list_str, NULL);
+        braces = bacon_parser_expand_braces(priv->parser, command);
         tildes = bacon_parser_expand_tilde(priv->parser, braces);
         g_free(braces);
         expanded_list = bacon_parser_expand_shell_words(priv->parser, tildes,
@@ -3366,7 +3386,7 @@ try_for_command(BaconShell  *self,
         }
 
         list = g_ptr_array_new_with_free_func(g_free);
-        for (wi = 0; wi < tokens->len; wi++) {
+        for (wi = 1; wi < tokens->len; wi++) {
             BaconToken *token;
 
             token = g_ptr_array_index(tokens, wi);
@@ -3593,16 +3613,13 @@ try_case_command(BaconShell  *self,
                 term = NULL;
                 term_type = 3; /* default: esac */
                 for (scan = paren + 1; scan < esac_kw; scan++) {
+                    /* the loop steps over the last character */
                     if (*scan == '\'' || *scan == '"') {
-                        gchar q;
-
-                        q = *scan;
-                        scan++;
-                        while (scan < esac_kw && *scan != q) {
-                            if (*scan == '\\' && q == '"')
-                                scan++;
-                            scan++;
-                        }
+                        scan = bacon_scan_quoted(scan) - 1;
+                        continue;
+                    }
+                    if (bacon_scan_substitution(scan, FALSE) != NULL) {
+                        scan = bacon_scan_substitution(scan, FALSE) - 1;
                         continue;
                     }
                     if (*scan == ';' && (scan + 1) < esac_kw) {
@@ -6067,6 +6084,12 @@ bacon_shell_execute_line(BaconShell   *self,
 		expanded = tildes;
 	}
     priv->unbound_error = FALSE;
+	{
+		gchar *quoted = bacon_scan_quote_subscripts(expanded);
+
+		g_free(expanded);
+		expanded = quoted;
+	}
 	/* Counted before expansion: a value reading "x=1" is not one. */
 	assignments = bacon_scan_count_assignments(expanded);
 	var_expanded = bacon_parser_expand_shell_words(priv->parser,

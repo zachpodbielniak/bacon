@@ -30,6 +30,8 @@ This audit follows command input through completion, shell/C selection, statemen
 | Reserved-word prefixes | Names beginning with =fi= or =do= disabled statement splitting | Only complete reserved words trigger compound continuation handling |
 | Pipeline continuation | A newline following a pipe could prematurely finish the pipeline | The parser continues waiting for the next pipeline stage |
 | Assignment values | The value of =x=$y= and =x=$(cmd)= was split into fields | Values are not split; the words that are assignments are chosen before expansion |
+| Assignment subscripts | The value of =$k= in =m[$k]=v= could end the subscript, and the rest was run | A subscript is quoted before expansion and read with its quotes |
+| Several bare assignments | =a=1 b=2 c=3= ran =b=2= as a command | Every assignment is taken off before a command is looked for |
 | Word lists | =for i in "a b"= iterated ="a= and =b"= | The list goes through the ordinary expansion, tokenizer and glob passes |
 | Quoted arrays | ="${arr[@]}"= was one word | One word per element, as for ="$@"= |
 | Separators of =$*= | An operator character in =IFS= was read as an operator | The separator is data like the elements |

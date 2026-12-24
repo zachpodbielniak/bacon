@@ -93,7 +93,8 @@ for the variable expander). This matters because expansion happens
 be known at expansion time, not parse time.
 
 Where a quoted string or a substitution *ends* is decided in one place,
-=src/core/bacon-scan.c=, which every one of those passes asks. A quote
+=src/core/bacon-scan.c=, which the passes that split, expand or copy a line
+ask (C detection and history expansion still read quotes on their own). A quote
 inside =$( )=, =${ }= or backticks belongs to the substitution and never
 to the string around it:
 
@@ -181,7 +182,7 @@ the tokenizer/parser (=bacon_shell_execute_line()=, around
 
 Command lists are separated before expansion so each executed statement sees the current environment. Shell comments are removed before expansion; hashes inside quoted strings or existing words remain literal. Prefix assignment arguments expand in the caller's environment before the temporary assignment is installed.
 
-The value of an assignment is not split: =x=$y= and =x=$(cmd)= take the whole value, whatever blanks or operators it holds, in a prefix assignment, an array element and the arguments of =export=, =declare=, =typeset=, =local= and =readonly= as well. Which words are assignments is decided before expansion, so a value that reads =x=1= is not taken for one ahead of a command. One difference from Bash remains: a statement that consists of nothing but such a value, or of a quoted ="x=1"=, still assigns.
+The value of an assignment is not split: =x=$y= and =x=$(cmd)= take the whole value, whatever blanks or operators it holds, in a prefix assignment, an array element and the arguments of =export=, =declare=, =typeset=, =local= and =readonly= as well. A subscript is one word too: in =m[$k]=v= the whole of =$k= is the key, and quotes around a key are taken off, in =m["a b"]=v= as in =${m["a b"]}=. (Reading an element does not expand its subscript yet: =${m[$k]}= looks for a key spelled =$k=.) Which words are assignments is decided before expansion, so a value that reads =x=1= is not taken for one ahead of a command. One difference from Bash remains: a statement that consists of nothing but such a value, or of a quoted ="x=1"=, still assigns.
 
 Empty quoted arguments are retained. Quoted =$@= and =${arr[@]}= preserve separate elements, including empty ones; standalone ="$@"= with no parameters produces no arguments. Operators and quote characters introduced by scalar variables or command substitutions remain data rather than becoming new shell syntax. See [[file:parser-audit.org][Parser audit]] for tested cases and remaining Bash compatibility gaps.
 
@@ -799,7 +800,7 @@ c
 
 The list is expanded and split like the arguments of a command: braces, a
 leading tilde, variables and substitutions, then globs. A quoted item is
-one word, and ="$@"= and ="${arr[@]}"= give one iteration per element:
+one word, ="$@"= and ="${arr[@]}"= give one iteration per element, and =x=$y= is an ordinary argument whose value splits:
 
 #+begin_example
 $ bacon --norc -c 'x="a b"; for i in "$x" $x; do echo "[$i]"; done'
