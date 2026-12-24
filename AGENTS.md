@@ -151,6 +151,10 @@ Note: `${VAR:-default}` is the default-value operator, NOT negative substring. `
 
 A compound command, an assignment or a function may be a part of a pipeline, and a compound command may have redirections and `&` after it (`source_pipeline()`, `run_compound()`). A command whose status is looked at runs through `run_condition()`, which keeps `set -e` out of it. In a child that goes on as the shell call `bacon_shell_enter_child()` first.
 
+### Forking
+
+The host may have threads, so between `fork()` and `exec` only async-signal-safe calls are allowed: no `g_*`, no `malloc()`, no `printf()`, no GObject cast. Describe the child before the fork with a `BaconChild` (`src/core/bacon-child-private.h`). For a copy of the shell use `bacon_shell_start_script()`, never a bare `fork()`: it starts `bacon --subshell` when there are other threads. New state of a shell belongs in `bacon_shell_save_state()` / `_restore_state()`. `tests/test-threaded-host.c` hangs its hosts on a violation, and every row of `test-shell-compat.c` runs a second time beside another thread.
+
 ### Shell Comments
 
 Unquoted `#` at a token boundary starts a comment, removed before expansion and statement splitting. Quoted, escaped and within-word hashes remain literal.
@@ -181,6 +185,7 @@ dumps the full per-case TAP output for every suite.
 
 Test files:
 - `test-which.c` — which output, namespace precedence, all PATH matches, explicit paths, empty/unset PATH, and argument errors
+- `test-threaded-host.c` — children of a host whose threads hold locks, with a watchdog
 - `test-main-command.c` — `bacon -c TEXT` from its command line, in an ASCII and a UTF-8 locale
 - `test-shell-compat.c` — each command run by bacon and by bash, comparing output and status; add a row for any splitting, quoting or expansion fix
 - `test-parser.c` — tokenizer, tilde/variable expansion basics

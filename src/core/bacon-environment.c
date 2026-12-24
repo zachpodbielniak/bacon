@@ -7,6 +7,7 @@
 
 #define BACON_COMPILATION
 #include "bacon-environment.h"
+#include "bacon-subshell-private.h"
 
 #include <string.h>
 
@@ -662,4 +663,82 @@ bacon_environment_get_assoc_element(BaconEnvironment *self,
         return NULL;
 
     return g_hash_table_lookup(ht, key);
+}
+
+/* ---- State, for a copy of the shell in another process ---- */
+
+GVariant *
+bacon_environment_save_state(BaconEnvironment *self)
+{
+	BaconEnvironmentPrivate *priv = bacon_environment_get_instance_private(self);
+	GVariantBuilder arrays;
+	GVariantBuilder maps;
+	GHashTableIter iter;
+	gpointer key;
+	gpointer value;
+
+	g_variant_builder_init(&arrays, G_VARIANT_TYPE("a(ayamay)"));
+	g_hash_table_iter_init(&iter, priv->arrays);
+	while (g_hash_table_iter_next(&iter, &key, &value)) {
+		GPtrArray *array = value;
+		GVariantBuilder elements;
+		guint i;
+
+		/* An element that is not set is not an empty one. */
+		g_variant_builder_init(&elements, G_VARIANT_TYPE("amay"));
+		for (i = 0; i < array->len; i++)
+			g_variant_builder_add(&elements, "m^ay", g_ptr_array_index(array, i));
+		g_variant_builder_add(&arrays, "(^ayamay)", key, &elements);
+	}
+
+	g_variant_builder_init(&maps, G_VARIANT_TYPE("a(aya(ayay))"));
+	g_hash_table_iter_init(&iter, priv->assoc_arrays);
+	while (g_hash_table_iter_next(&iter, &key, &value))
+		g_variant_builder_add(&maps, "(^ay@a(ayay))", key, bacon_state_from_table(value));
+
+	return g_variant_new("(@a(ayay)@aaya(ayamay)a(aya(ayay))@a(ayay))",
+	                     bacon_state_from_table(priv->vars),
+	                     bacon_state_from_names(priv->exports),
+	                     &arrays, &maps,
+	                     bacon_state_from_table(priv->namerefs));
+}
+
+/* Replaces what was imported from the process.  No signal is emitted: nothing
+ * changes, the variables are where they were. */
+void
+bacon_environment_restore_state(BaconEnvironment *self, GVariant *state)
+{
+	BaconEnvironmentPrivate *priv = bacon_environment_get_instance_private(self);
+	g_autoptr(GVariant) vars = NULL;
+	g_autoptr(GVariant) exports = NULL;
+	g_autoptr(GVariant) namerefs = NULL;
+	g_autoptr(GVariantIter) arrays = NULL;
+	g_autoptr(GVariantIter) maps = NULL;
+	GVariantIter *elements;
+	GVariant *table;
+	gchar *name;
+
+	g_variant_get(state, "(@a(ayay)@aaya(ayamay)a(aya(ayay))@a(ayay))",
+	              &vars, &exports, &arrays, &maps, &namerefs);
+	bacon_state_to_table(vars, priv->vars);
+	bacon_state_to_names(exports, priv->exports);
+	bacon_state_to_table(namerefs, priv->namerefs);
+
+	while (g_variant_iter_next(arrays, "(^ayamay)", &name, &elements)) {
+		GPtrArray *array = g_ptr_array_new_with_free_func(g_free);
+		gchar *element;
+
+		while (g_variant_iter_next(elements, "m^ay", &element))
+			g_ptr_array_add(array, element);
+		g_variant_iter_free(elements);
+		g_hash_table_replace(priv->arrays, name, array);
+	}
+	while (g_variant_iter_next(maps, "(^ay@a(ayay))", &name, &table)) {
+		GHashTable *map = g_hash_table_new_full(g_str_hash, g_str_equal,
+		                                        g_free, g_free);
+
+		bacon_state_to_table(table, map);
+		g_variant_unref(table);
+		g_hash_table_replace(priv->assoc_arrays, name, map);
+	}
 }

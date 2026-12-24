@@ -13,6 +13,8 @@
 #include "bacon-shell.h"
 #include "bacon-shell-private.h"
 #include "bacon-pipeline-private.h"
+#include "bacon-child-private.h"
+#include "bacon-subshell-private.h"
 #include "bacon-job-manager.h"
 #include "bacon-terminal-private.h"
 #include "../interfaces/bacon-executable.h"
@@ -36,8 +38,6 @@
 #include <string.h>
 #include <limits.h>
 #include <termios.h>
-
-extern char **environ;
 
 /**
  * SECTION:bacon-pipeline
@@ -224,46 +224,6 @@ bacon_pipeline_set_operator(BaconPipeline         *self,
     priv->op = op;
 }
 
-/*
- * open_text:
- *
- * Returns a descriptor the content of a here-string or here-document can
- * be read from, or -1.  Only what a pipe takes at once goes into one:
- * nobody reads it yet, so a longer write would never return.
- */
-static int
-open_text(const gchar *text, gboolean newline)
-{
-	gsize length = strlen(text);
-	FILE *file;
-	int fd = -1;
-
-	if (length < PIPE_BUF) {
-		int fds[2];
-		gboolean written;
-
-		if (pipe(fds) < 0)
-			return -1;
-		written = write(fds[1], text, length) == (gssize)length &&
-		          (!newline || write(fds[1], "\n", 1) == 1);
-		close(fds[1]);
-		if (written)
-			return fds[0];
-		close(fds[0]);
-		return -1;
-	}
-
-	file = tmpfile();
-	if (file == NULL)
-		return -1;
-	if (fwrite(text, 1, length, file) == length &&
-	    (!newline || putc('\n', file) != EOF) && fflush(file) == 0 &&
-	    lseek(fileno(file), 0, SEEK_SET) == 0)
-		fd = dup(fileno(file));
-	fclose(file);
-	return fd;
-}
-
 /**
  * apply_redir_fd:
  * @redir: a redirection descriptor
@@ -330,7 +290,7 @@ apply_redir_fd(BaconRedirection *redir)
 
     case BACON_REDIR_HEREDOC:
     case BACON_REDIR_HERESTRING:
-        fd = open_text(redir->target, redir->mode == BACON_REDIR_HERESTRING);
+        fd = bacon_redirection_open_text(redir->target, redir->mode == BACON_REDIR_HERESTRING);
         if (fd < 0) {
             g_printerr("bacon: here-document: %s\n", g_strerror(errno));
             return -2;
@@ -498,39 +458,6 @@ restore_redirections_inprocess(int  *saved_fds,
     g_free(saved_fds);
 }
 
-/**
- * apply_redirections_child:
- * @stage: the pipeline stage
- *
- * Applies I/O redirections in a forked child process by opening
- * files and dup2-ing file descriptors.
- *
- * Returns: %TRUE on success, %FALSE on failure
- */
-static gboolean
-apply_redirections_child(BaconPipelineStage *stage)
-{
-    GPtrArray *redirs;
-    guint i;
-
-    redirs = bacon_pipeline_stage_get_redirections(stage);
-
-    for (i = 0; i < redirs->len; i++) {
-        BaconRedirection *redir;
-        int result;
-
-        redir = g_ptr_array_index(redirs, i);
-
-        result = apply_redir_fd(redir);
-        if (result == -2)
-            return FALSE;
-        if (result >= 0)
-            close(result);
-    }
-
-    return TRUE;
-}
-
 gboolean
 bacon_pipeline_stage_redirect(BaconPipelineStage *stage, int **saved_fds,
                               guint *n_saved)
@@ -571,47 +498,102 @@ build_argv_strv(BaconPipelineStage *stage)
     return result;
 }
 
-/*
- * run_stage_in_child:
- *
- * Runs a stage of the shell's own in the child forked for it: source, a
- * function or a builtin.  They used to be looked up as programs, so a loop
- * or `read` could not stand in a pipeline.
- *
- * Returns: whether it was one; for a program it returns FALSE
- */
+/* Whether a copy of the shell runs @stage, and not a program. */
 static gboolean
-run_stage_in_child(BaconPipelineStage *stage, BaconShell *shell, gint *code)
+is_shell_stage(BaconPipelineStage *stage, BaconShell *shell)
+{
+	BaconExecutable *exec = bacon_pipeline_stage_get_executable(stage);
+
+	return shell != NULL &&
+	       (bacon_pipeline_stage_is_source(stage) ||
+	        bacon_shell_has_function(shell, g_ptr_array_index(
+	            bacon_pipeline_stage_get_argv(stage), 0)) ||
+	        (exec != NULL && BACON_IS_COMMAND(exec)));
+}
+
+/*
+ * bacon_pipeline_stage_run_in_child:
+ *
+ * Runs a stage of the shell's own in the child that is there for it: source,
+ * a function or a builtin.
+ *
+ * Returns: its status
+ */
+gint
+bacon_pipeline_stage_run_in_child(BaconPipelineStage *stage, BaconShell *shell)
 {
 	GPtrArray *argv = bacon_pipeline_stage_get_argv(stage);
 	BaconExecutable *exec = bacon_pipeline_stage_get_executable(stage);
 	g_autoptr(GError) error = NULL;
+	gint code;
 
-	if (shell == NULL)
-		return FALSE;
-
+	bacon_shell_enter_child(shell);
 	if (bacon_pipeline_stage_is_source(stage)) {
-		bacon_shell_enter_child(shell);
-		*code = bacon_shell_run_script(shell, g_ptr_array_index(argv, 0));
+		code = bacon_shell_run_script(shell, g_ptr_array_index(argv, 0));
 	} else if (bacon_shell_has_function(shell, g_ptr_array_index(argv, 0))) {
-		bacon_shell_enter_child(shell);
-		*code = bacon_shell_call_function(shell, argv);
-	} else if (exec != NULL && BACON_IS_COMMAND(exec)) {
+		code = bacon_shell_call_function(shell, argv);
+	} else {
 		g_autofree gchar **argv_strv = build_argv_strv(stage);
 
-		bacon_shell_enter_child(shell);
-		*code = bacon_command_run(BACON_COMMAND(exec), (gint)argv->len,
-		                          argv_strv, shell, &error);
+		code = bacon_command_run(BACON_COMMAND(exec), (gint)argv->len,
+		                         argv_strv, shell, &error);
 		if (error != NULL) {
 			g_printerr("bacon: %s\n", error->message);
-			*code = 1;
+			code = 1;
 		}
-	} else {
-		return FALSE;
 	}
 	fflush(stdout);
 	fflush(stderr);
-	return TRUE;
+	return code;
+}
+
+/*
+ * prepare_child:
+ * @argv: (out callee-allocates): what @child borrows
+ *
+ * Decides all that the child for @stage does.  A stage of the shell's own is
+ * not run in a mere fork when there are threads.  Without a program to run it
+ * a builtin may still have one of its name; the rest fails and says so, for
+ * waiting for ever would say nothing.
+ *
+ * Returns: whether the child is to go on as the shell
+ */
+static gboolean
+prepare_child(BaconChild *child, BaconPipelineStage *stage, BaconShell *shell,
+              gchar ***argv)
+{
+	BaconExecutable *exec = bacon_pipeline_stage_get_executable(stage);
+	const gchar *path = NULL;
+	g_autofree gchar *namesake = NULL;
+
+	bacon_child_set_redirections(child, bacon_pipeline_stage_get_redirections(stage));
+	*argv = build_argv_strv(stage);
+
+	if (is_shell_stage(stage, shell)) {
+		g_autoptr(GPtrArray) stages = NULL;
+
+		if (!bacon_child_must_exec())
+			return TRUE;
+		stages = g_ptr_array_new();
+		g_ptr_array_add(stages, stage);
+		if (bacon_subshell_prepare(child, shell, BACON_SUBSHELL_STAGE, stages,
+		                           bacon_shell_get_flags(shell)))
+			return FALSE;
+		if (!bacon_pipeline_stage_is_source(stage) &&
+		    !bacon_shell_has_function(shell, (*argv)[0]))
+			path = namesake = bacon_shell_find_in_path(shell, (*argv)[0]);
+		if (path == NULL) {
+			bacon_child_set_failure(child, g_strdup_printf(
+				"bacon: %s: no bacon program to run it beside other threads\n",
+				bacon_pipeline_stage_is_source(stage) ? "compound command" : (*argv)[0]),
+				BACON_EXIT_CANNOT_EXEC);
+			return FALSE;
+		}
+	} else if (exec != NULL && BACON_IS_EXTERNAL_COMMAND(exec)) {
+		path = bacon_external_command_get_path(BACON_EXTERNAL_COMMAND(exec));
+	}
+	bacon_child_set_program(child, shell, path, *argv);
+	return FALSE;
 }
 
 gint
@@ -667,7 +649,7 @@ bacon_pipeline_execute(BaconPipeline  *self,
         pipes = g_new0(int *, n_stages - 1);
         for (i = 0; i < n_stages - 1; i++) {
             pipes[i] = g_new(int, 2);
-            if (pipe(pipes[i]) < 0) {
+            if (!bacon_child_pipe(pipes[i])) {
                 g_set_error(error, BACON_ERROR, BACON_ERROR_PIPE,
                              "pipe() failed: %s", g_strerror(errno));
                 /* Clean up already-created pipes */
@@ -722,12 +704,9 @@ bacon_pipeline_execute(BaconPipeline  *self,
     of_saved_stdout = -1;
 
     if (of_active) {
-        if (pipe(of_pipe) < 0) {
+        if (!bacon_child_pipe(of_pipe)) {
             of_active = FALSE;
         } else {
-            fcntl(of_pipe[0], F_SETFD, FD_CLOEXEC);
-            fcntl(of_pipe[1], F_SETFD, FD_CLOEXEC);
-
             of_saved_stdout = dup(STDOUT_FILENO);
             if (of_saved_stdout < 0) {
                 close(of_pipe[0]);
@@ -812,8 +791,12 @@ bacon_pipeline_execute(BaconPipeline  *self,
 
         /* Fork for external command (or builtin in multi-stage pipeline) */
         {
+            g_autoptr(BaconChild) child = bacon_child_new();
+            g_autofree gchar **child_argv = NULL;
+            gboolean in_shell;
             pid_t pid;
 
+            in_shell = prepare_child(child, stage, shell, &child_argv);
             pid = fork();
             if (pid < 0) {
                 g_set_error(error, BACON_ERROR, BACON_ERROR_EXEC,
@@ -823,9 +806,8 @@ bacon_pipeline_execute(BaconPipeline  *self,
             }
 
             if (pid == 0) {
-                /* Child process */
-                gchar **argv_strv;
-
+                /* Child process: async-signal-safe calls only, unless it
+                 * goes on as the shell, which only one without threads does. */
                 /*
                  * Join the job's process group.  The first stage's
                  * PID becomes the group leader; later stages join it.
@@ -837,13 +819,7 @@ bacon_pipeline_execute(BaconPipeline  *self,
                     setpgid(0, pids[0] ? pids[0] : getpid());
 
                 /* Reset signal handlers to default */
-                signal(SIGINT, SIG_DFL);
-                signal(SIGQUIT, SIG_DFL);
-                signal(SIGTSTP, SIG_DFL);
-                signal(SIGTTIN, SIG_DFL);
-                signal(SIGTTOU, SIG_DFL);
-                signal(SIGCHLD, SIG_DFL);
-                signal(SIGPIPE, SIG_DFL);
+                bacon_child_reset_signals();
 
                 /* Wire up pipe input from previous stage */
                 if (i > 0) {
@@ -867,52 +843,11 @@ bacon_pipeline_execute(BaconPipeline  *self,
                     }
                 }
 
-                /* Apply redirections */
-                if (!apply_redirections_child(stage))
+                if (!in_shell)
+                    bacon_child_exec(child);
+                if (!bacon_child_redirect(child))
                     _exit(1);
-
-                {
-                    gint code;
-
-                    if (run_stage_in_child(stage, shell, &code))
-                        _exit(code);
-                }
-
-                /* Exec.  If lookup already resolved a full path, use
-                 * execve so the child does not walk PATH a second time.
-                 * argv[0] stays as typed (bash does this).  Pass the
-                 * shell's exported environment — prefix assignments
-                 * and updates to exported vars live there, not in the
-                 * process environ fork would inherit.  Fall back to
-                 * execvpe/execvp if the hashed file vanished. */
-                argv_strv = build_argv_strv(stage);
-                {
-                    gchar **envp;
-
-                    envp = NULL;
-                    if (shell != NULL)
-                        envp = bacon_environment_get_environ(
-                            bacon_shell_get_environment(shell));
-
-                    if (BACON_IS_EXTERNAL_COMMAND(exec)) {
-                        const gchar *resolved;
-
-                        resolved = bacon_external_command_get_path(
-                            BACON_EXTERNAL_COMMAND(exec));
-                        if (resolved != NULL &&
-                            strchr(resolved, '/') != NULL)
-                            execve(resolved, argv_strv,
-                                   envp != NULL ? envp : environ);
-                    }
-                    if (envp != NULL && strchr(argv_strv[0], '/') != NULL)
-                        execve(argv_strv[0], argv_strv, envp);
-                    execvp(argv_strv[0], argv_strv);
-                }
-
-                /* If exec fails */
-				if (errno == ENOENT)
-					g_printerr("bacon: %s: command not found\n", argv_strv[0]);
-                _exit(BACON_EXIT_NOT_FOUND);
+                _exit(bacon_pipeline_stage_run_in_child(stage, shell));
             }
 
             /* Parent — put child into the job's process group.

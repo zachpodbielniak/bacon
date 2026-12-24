@@ -583,9 +583,11 @@ all ~n_stages - 1~ pipe pairs *before* forking anything
 pipes = g_new0(int *, n_stages - 1);
 for (i = 0; i < n_stages - 1; i++) {
     pipes[i] = g_new(int, 2);
-    if (pipe(pipes[i]) < 0) { ... }
+    if (!bacon_child_pipe(pipes[i])) { ... }
 }
 #+end_src
+
+=bacon_child_pipe()= sets =O_CLOEXEC=, so that a program another thread of the host starts at the same time does not hold the pipe open, and keeps clear of descriptors 0 to 2.
 
 ** In-process fast path for single-stage builtins
 
@@ -618,6 +620,10 @@ constraint, not a hypothetical.
 
 ** Fork/exec path (external commands, or any non-first-stage-eligible stage)
 
+What the child does is decided before the fork, in a =BaconChild= (=src/core/bacon-child.c=): the path, =argv=, the environment, the opened here-documents, the list of redirections, or the message to print. After the fork =bacon_child_redirect()= and =bacon_child_exec()= make async-signal-safe calls only, because the process may have threads whose locks the child has inherited.
+
+A stage of the shell's own, which is source, a function or a builtin, is run by the child itself where =bacon_child_must_exec()= finds one thread. Otherwise =bacon_subshell_prepare()= (=src/core/bacon-subshell.c=) writes the state of the shell to a =memfd= and makes the child =bacon --subshell FD=, which reads it back in =bacon_subshell_main()=. =bacon_shell_start_script()= does the same for =$( )=, =( )= and =<( )=. What is added to the state of a shell or of its environment goes into their =save_state()= and =restore_state()= as well, and =BACON_SUBSHELL_PROTOCOL= changes with it. See [[file:embedding.org::*Threads in the host][Threads in the host]].
+
 Child side (=bacon-pipeline.c:649-704=):
 1. ~setpgid(0, ...)~ joins the pipeline's process group, *gated on job
    control being active* (=bacon-pipeline.c:661=, see [[*Job Control][Job Control]]).
@@ -643,9 +649,7 @@ Child side (=bacon-pipeline.c:649-704=):
    guarantees a downstream reader sees EOF once all writers have exited; a
    stage that forgot to close a foreign write-end would hang the next
    stage's ~read()~ forever.
-5. Stage redirections applied via ~apply_redirections_child()~, then
-   ~execvp(argv_strv[0], argv_strv)~; on exec failure,
-   ~_exit(BACON_EXIT_NOT_FOUND)~ (=bacon-pipeline.c:698-703=).
+5. =bacon_child_exec()= makes the redirections and calls =execve()=. A file that is no binary and has no =#!= is given to =/bin/sh=. A command that is not there is reported by the child, after its redirections, with status 127, and one that cannot be run with 126.
 
 Parent side, per fork: records ~pids[i]~; under job control, ~setpgid(pid,
 pgid)~ places the stage into the job's group, and for stage 0,
@@ -689,9 +693,9 @@ builtin's ~printf~ ran.
 The fix added the paired functions now at =bacon-pipeline.c:299-400=:
 - ~apply_redirections_inprocess()~ (299-369): for each redirection, first
   ~dup()~s the current fd to *save* it, then calls the same
-  ~apply_redir_fd()~ helper (231-285) that the forked/child path uses to
-  open the target and ~dup2~ it onto the source fd — one shared
-  fd-opening implementation for both paths. It then ~fflush(stdout);
+  ~apply_redir_fd()~ helper to
+  open the target and ~dup2~ it onto the source fd. A forked child has
+  steps of its own for this, in =bacon-child.c=, for it may not allocate. It then ~fflush(stdout);
   fflush(stderr);~ (362-364) so any C-stdio-buffered output written before
   the redirect doesn't leak to the old target.
 - ~restore_redirections_inprocess()~ (378-400): flushes again, then
@@ -716,8 +720,7 @@ that connects a builtin's output to a redirection target.
 ~\vert&~ is entirely a *parser*-level rewrite (see
 [[*Parse output: a flat pipeline list, not a tree][BaconParser Internals]]) — it synthesizes a ~2>&1~ redirection on the
 stage, and by the time the pipeline executor sees it, it is an ordinary
-redirection applied by the same ~apply_redir_fd()~ used for an explicit
-~2>&1~. There is no separate "merge stderr into the pipe" code path in
+redirection like an explicit ~2>&1~. There is no separate "merge stderr into the pipe" code path in
 =bacon-pipeline.c=.
 
 ~pipefail~ is applied *after* all exit codes are collected

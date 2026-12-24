@@ -10,6 +10,7 @@
 #include "bacon-scan-private.h"
 #include "bacon-shell.h"
 #include "bacon-shell-private.h"
+#include "bacon-child-private.h"
 #include "bacon-cond-private.h"
 #include "bacon-pipeline.h"
 #include "bacon-pipeline-stage.h"
@@ -23,6 +24,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -1306,37 +1308,16 @@ run_cmdsub_in_shell(BaconParser *self, const gchar *cmd)
         int pipefd[2];
         pid_t pid;
 
-        if (pipe(pipefd) < 0)
+        if (!bacon_child_pipe(pipefd))
             return g_strdup("");
 
-        pid = fork();
+        /* `set -e` is for the command around it, as in bash. */
+        pid = bacon_shell_start_script(pp->shell, cmd, BACON_FLAG_ERREXIT,
+                                       -1, pipefd[1], pipefd[0]);
         if (pid < 0) {
             close(pipefd[0]);
             close(pipefd[1]);
             return g_strdup("");
-        }
-
-        if (pid == 0) {
-            /* Child: flush any inherited stdout buffer to the original
-             * fd (so it is not re-emitted into the capture pipe), then
-             * redirect stdout to the pipe and run @cmd in-shell.
-             * `set -e` is for the command around it, as in bash. */
-            gint child_exit;
-
-            fflush(stdout);
-            close(pipefd[0]);
-            bacon_shell_enter_child(pp->shell);
-            bacon_shell_set_flags(pp->shell,
-                                  bacon_shell_get_flags(pp->shell) &
-                                  ~BACON_FLAG_ERREXIT);
-            dup2(pipefd[1], STDOUT_FILENO);
-            close(pipefd[1]);
-
-            signal(SIGPIPE, SIG_DFL);
-
-            child_exit = bacon_shell_run_script(pp->shell, cmd);
-            fflush(stdout);
-            _exit(child_exit);
         }
 
         /* Parent: read everything the child wrote. */
@@ -2952,14 +2933,24 @@ expand_variables_internal(BaconParser      *self,
             if (p < end_ptr)
                 p++;  /* skip closing ) */
 
-            if (pipe(pipefd) < 0) {
+            if (!bacon_child_pipe(pipefd)) {
                 g_printerr("bacon: pipe() failed: %s\n",
                            g_strerror(errno));
                 g_free(cmd);
                 continue;
             }
 
-            pid = fork();
+            {
+                BaconParserPrivate *pp = bacon_parser_get_instance_private(self);
+
+                /* <(cmd) writes to the pipe and >(cmd) reads from it. */
+                pid = pp->shell != NULL ?
+                      bacon_shell_start_script(pp->shell, cmd, BACON_FLAG_NONE,
+                                               is_input ? -1 : pipefd[0],
+                                               is_input ? pipefd[1] : -1,
+                                               is_input ? pipefd[0] : pipefd[1]) :
+                      fork();
+            }
             if (pid < 0) {
                 g_printerr("bacon: fork() failed: %s\n",
                            g_strerror(errno));
@@ -2970,41 +2961,16 @@ expand_variables_internal(BaconParser      *self,
             }
 
             if (pid == 0) {
-                /* Child process */
-                if (is_input) {
-                    /* <(cmd): child writes to pipe, parent reads */
-                    close(pipefd[0]);
-                    dup2(pipefd[1], STDOUT_FILENO);
-                    close(pipefd[1]);
-                } else {
-                    /* >(cmd): child reads from pipe, parent writes */
-                    close(pipefd[1]);
-                    dup2(pipefd[0], STDIN_FILENO);
-                    close(pipefd[0]);
-                }
-
-                /* Reset signal dispositions */
+                /* No attached shell: /bin/sh. */
+                dup2(is_input ? pipefd[1] : pipefd[0],
+                     is_input ? STDOUT_FILENO : STDIN_FILENO);
                 signal(SIGPIPE, SIG_DFL);
-
-                {
-                    BaconParserPrivate *pp;
-
-                    pp = bacon_parser_get_instance_private(self);
-                    if (pp->shell != NULL) {
-                        gint child_exit;
-
-                        fflush(stdout);
-                        child_exit = bacon_shell_run_script(pp->shell,
-                                                             cmd);
-                        fflush(stdout);
-                        _exit(child_exit);
-                    }
-                }
-
-                /* No attached shell: fall back to /bin/sh -c. */
-                execlp("/bin/sh", "/bin/sh", "-c", cmd, NULL);
+                execl("/bin/sh", "/bin/sh", "-c", cmd, (char *)NULL);
                 _exit(127);
             }
+
+            /* The program that is given the name /dev/fd/N opens it. */
+            fcntl(pipefd[is_input ? 0 : 1], F_SETFD, 0);
 
             /* Parent process */
             if (is_input) {

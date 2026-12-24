@@ -292,7 +292,7 @@ one-shot entry point an embedder will typically use instead, feeding
 one command string at a time and reading =bacon_shell_get_last_exit_code()=
 or the return value for status.
 
-A shell made with =BACON_FLAG_INTERACTIVE= takes the text of =bacon_shell_execute_line()= as typed by a person: =!!= and =!string= recall history there, until =set +H=. Without the flag, and in =bacon_shell_execute_lines()= always, a =!= is an ordinary character. Every part of a pipeline is run by a child of the embedding process; for a loop, a function or a builtin that child goes on in the shell without an =exec=.
+A shell made with =BACON_FLAG_INTERACTIVE= takes the text of =bacon_shell_execute_line()= as typed by a person: =!!= and =!string= recall history there, until =set +H=. Without the flag, and in =bacon_shell_execute_lines()= always, a =!= is an ordinary character. What the text runs in processes of their own, and what a host with threads has to do for it, is under [[*Threads in the host]].
 
 ** =BaconParser= (=src/core/bacon-parser.h=)
 
@@ -539,6 +539,34 @@ init path) — if your embedding application also runs a =GMainLoop=,
 you likely want =bacon_shell_execute_line()= (synchronous, one call
 per command) integrated into your own loop rather than calling
 =bacon_shell_run()= and trying to run two main loops in one thread.
+
+** Threads in the host
+
+A shell stays in one thread, but the process it is in may have others. That matters where the shell forks: the child has only the thread that forked, and a lock that another thread held at that moment, of GLib's type system or of =malloc()=, is never released in it. A child that needs such a lock waits for ever, and the host waits for the child.
+
+A host may rely on this:
+
+- *Programs.* A command, a part of a pipeline and a job after =&= that is a program is safe. It is looked up, its words are expanded and its environment is made before the fork, and the child makes async-signal-safe calls only until it is that program.
+- *Copies of the shell.* =$( )=, =( )=, =<( )= and =>( )=, a loop, group, function or builtin as a part of a pipeline, and a pipeline or compound command after =&= need a copy of the shell. In a process with one thread that is a fork. In a process with more, bacon starts the =bacon= program and hands it the shell: variables, arrays, functions, aliases, options, attributes, positional parameters, =$?=, the history, the running jobs and the modules that were loaded from files. The descriptors, the directory and the umask are inherited. The state goes through an anonymous file in memory, so no value is in the arguments or in the file system.
+- *Everything else* runs in the host's own process: builtins, functions and compound commands that are not a part of a pipeline, with their redirections. Those change descriptors 0, 1 and 2 of the whole process while they run, so what another thread prints then goes where they point.
+
+*The program has to be there.* bacon looks for =bacon= beside the file that holds the library, in the =BINDIR= it was built for and on the =PATH= of the process, and asks it once whether it takes this version's state. A host that has it elsewhere says so before it runs anything:
+
+#+begin_src c
+bacon_shell_set_program("/usr/libexec/myapp/bacon");
+#+end_src
+
+A build with =make lib= makes only the library; =make= makes the program too.
+
+*What can still wait for ever.* Without a fitting program, or in a shell to which the host added a command of its own with =bacon_shell_register_builtin()= or a module of its own with =bacon_module_manager_register()=, which no other process can have:
+
+| What | Then |
+|------+------|
+| =$( )=, =( )=, =<( )=, =>( )=, a pipeline or compound command after =&= | a fork, which can wait for ever if another thread held a lock |
+| a builtin as a part of a pipeline | the program of that name, or status 126 with a message if there is none |
+| a loop, group or function as a part of a pipeline | status 126 with a message |
+
+A copy started as a program differs from a fork in little: =trap= lists nothing in it, C variables of a prompt are not in it, and a module starts afresh. It takes some milliseconds instead of less than one.
 
 ** Memory ownership
 

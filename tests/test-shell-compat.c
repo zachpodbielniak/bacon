@@ -12,6 +12,7 @@
 #include <sys/wait.h>
 #include "../src/core/bacon-shell.h"
 #include "../src/core/bacon-builtins.h"
+#include "../src/commands/bacon-true-command.h"
 #include "../src/core/bacon-environment.h"
 #include "../src/core/bacon-history.h"
 #include "../src/core/bacon-parser.h"
@@ -74,8 +75,6 @@ static const ShellCase cases[] = {
 	{ "referenced-descriptor", "echo HIDDEN 9>/dev/null 1>&9; echo VISIBLE" },
 	{ "reserved-word-prefix", "x=old; filename=new; echo \"$filename\"" },
 	{ "pipeline-newline", "printf OK |\ncat" },
-	/* The shell may have seen the end of a job before `wait` asks. */
-	{ "wait-ended-job", "{ exit 4; } & /bin/sleep 0.1; true; wait $!; echo $?; /bin/false & /bin/sleep 0.1; true; wait $!; echo $?" },
 	{ "descriptor-overflow", "true | echo WRONG 1>&4294967297" },
 	{ "assign-variable-blanks", "y='a printf WRONG'; x=$y; echo \"[$x]\"" },
 	{ "assign-substitution-blanks", "x=$(echo a printf WRONG); echo \"[$x]\"" },
@@ -395,7 +394,27 @@ static const ShellCase cases[] = {
 	{ "shell-5", "x=1; x=2 eval 'echo $x'; echo $x; A=1 B=$(echo 2) env | grep -c '^[AB]='; echo a | A=5 sh -c 'echo $A; cat'" },
 	{ "shell-6", "if exit 3; then echo a; else echo b; fi; echo c" },
 	{ "shell-7", "while exit 2; do :; done; echo c" },
-	{ "shell-8", "f() { while return 4; do :; done; }; f; echo $?; f() { if return 5; then :; fi; echo n; }; f; echo $?" }
+	{ "shell-8", "f() { while return 4; do :; done; }; f; echo $?; f() { if return 5; then :; fi; echo n; }; f; echo $?" },
+
+	/* The shell may have seen the end of a job before `wait` asks. */
+	{ "wait-ended-job", "{ exit 4; } & /bin/sleep 0.1; true; wait $!; echo $?; /bin/false & /bin/sleep 0.1; true; wait $!; echo $?" },
+
+	/* What a copy of the shell has of it; see compare_bash_threaded(). */
+	{ "copy-variables", "a=1; export b='x  y'; c=; echo \"$(echo \"$a|$b|${c-unset}|${d-unset}\")\"; (env | grep -c '^a='; env | grep '^b=')" },
+	{ "copy-arrays", "a=(p '' 'q r'); unset 'a[0]'; echo \"$(echo \"${#a[@]} ${!a[@]} ${a[2]} ${a[0]-unset}\"; printf '<%s>' \"${a[@]}\")\"" },
+	{ "copy-maps", "declare -A m; m[k]='v  w'; m['a b']=2; echo \"$(echo \"${m[k]}|${m['a b']}|${#m[@]}\")\"" },
+	{ "copy-namerefs", "x=1; declare -n r=x; echo \"$(r=2; echo $x) $x\"" },
+	{ "copy-functions", "f() { echo \"$1:$#:$x\"; }; g() { f \"$@\" | cat; }; x=5; echo \"$(g a b)\"; f z | cat" },
+	{ "copy-positional", "set -- 'a b' c; echo \"$(echo $# \"$1\"; shift; echo $1)\" $#" },
+	{ "copy-status", "false; echo \"$(echo $?)\"; (exit 7); (echo $?); (exit 3) | true; echo ${PIPESTATUS[0]}" },
+	{ "copy-options", "set -u; (echo ${nope}; echo no) 2>/dev/null; echo $?; set -o pipefail; (false | true); echo $?" },
+	{ "copy-attributes", "f() { local r=2; echo $r; }; readonly r=1; (f 2>/dev/null)" },
+	{ "copy-directory", "cd /; (/bin/pwd; cd /tmp; /bin/pwd); /bin/pwd; umask 027; (umask)" },
+	{ "copy-descriptors", "{ (cat <&7); echo a | { cat; echo b >&2; } 2>&1 | cat; } 7<<< inherited" },
+	{ "copy-bytes", "x=\xff; echo \"$(echo \"$x\")\" | od -An -tx1" },
+	{ "copy-nested", "x=1; echo $(x=2; echo $(x=3; echo $x) $x; (x=4; echo $x | cat)) $x" },
+	{ "copy-background", "f() { echo f; }; { f; echo g; } > /dev/null & wait $!; echo $?; (sleep 0; exit 4) & wait $!; echo $?" },
+	{ "copy-process-substitution", "x=1; f() { echo \"f$x\"; }; cat <(f) <(echo $x; echo 2)" }
 };
 
 /* Read a capture after flushing all C/GLib output. The shell runs with
@@ -428,8 +447,9 @@ discard_message(const gchar *domain, GLogLevelFlags level,
 /* Compare status and stdout with Bash; diagnostic wording is deliberately
  * not an oracle. Every case uses a fresh shell and restores process fds. */
 static void
-compare_bash(gconstpointer data)
+compare_bash_here(gconstpointer data)
 {
+	static gchar **environment = NULL;
 	const ShellCase *test = data;
 	g_autoptr(BaconShell) shell = bacon_shell_new(0);
 	g_autofree gchar *expected = NULL;
@@ -444,6 +464,14 @@ compare_bash(gconstpointer data)
 	gint saved_err;
 	gint status;
 	gint result;
+	guint i;
+
+	/* What a case exports stays in this process; the next one starts anew. */
+	if (environment == NULL)
+		environment = g_get_environ();
+	clearenv();
+	for (i = 0; environment[i] != NULL; i++)
+		putenv(environment[i]);
 
 	g_assert_nonnull(output);
 	g_assert_nonnull(errors);
@@ -502,6 +530,88 @@ test_script_lines(void)
 	actual = read_capture(output);
 	fclose(output);
 	g_assert_cmpstr(actual, ==, "one\noo\ntwo2\n3\n");
+}
+
+/* What is read-only is so for the whole process: a case that makes something
+ * so has one of its own, or a later case could not use the name. */
+static void
+compare_bash(gconstpointer data)
+{
+	const ShellCase *test = data;
+
+	if (strstr(test->command, "readonly") != NULL && !g_test_subprocess()) {
+		g_test_trap_subprocess(NULL, 0, G_TEST_SUBPROCESS_INHERIT_STDERR);
+		g_test_trap_assert_passed();
+		return;
+	}
+	compare_bash_here(data);
+}
+
+static gpointer
+wait_for_lock(gpointer lock)
+{
+	g_mutex_lock(lock);
+	g_mutex_unlock(lock);
+	return NULL;
+}
+
+/* With another thread a copy of the shell is not a fork but the bacon program,
+ * and has to be the same shell all the same. */
+static void
+compare_bash_threaded(gconstpointer data)
+{
+	GMutex lock;
+	GThread *thread;
+
+	g_mutex_init(&lock);
+	g_mutex_lock(&lock);
+	thread = g_thread_new("bystander", wait_for_lock, &lock);
+	compare_bash(data);
+	g_mutex_unlock(&lock);
+	g_thread_join(thread);
+	g_mutex_clear(&lock);
+}
+
+static gint
+run_host_command(BaconCommand *command, gint argc, gchar **argv, gpointer shell,
+                 GError **error)
+{
+	(void)command;
+	(void)argc;
+	(void)argv;
+	(void)shell;
+	(void)error;
+	/* Not g_print(), which GTest makes a comment of. */
+	(void)!write(STDOUT_FILENO, "from the host\n", 14);
+	return 6;
+}
+
+/* What the host adds to the shell exists in this process only: a copy that
+ * has it is a fork, with threads too. */
+static void
+test_host_command(void)
+{
+	g_autoptr(BaconShell) shell = bacon_shell_new(0);
+	BaconCommand *command = BACON_COMMAND(bacon_true_command_new());
+	gint (*run)(BaconCommand *, gint, gchar **, gpointer, GError **);
+	GMutex lock;
+	GThread *thread;
+
+	run = BACON_COMMAND_GET_CLASS(command)->run;
+	BACON_COMMAND_GET_CLASS(command)->run = run_host_command;
+	bacon_shell_register_default_builtins(shell);
+	bacon_shell_register_builtin(shell, "from_host", command);
+	g_mutex_init(&lock);
+	g_mutex_lock(&lock);
+	thread = g_thread_new("bystander", wait_for_lock, &lock);
+	g_assert_cmpint(bacon_shell_execute_line(shell, "x=$(from_host)"), ==, 6);
+	g_assert_cmpstr(bacon_environment_get(bacon_shell_get_environment(shell), "x"), ==,
+	                "from the host");
+	g_mutex_unlock(&lock);
+	g_thread_join(thread);
+	g_mutex_clear(&lock);
+	BACON_COMMAND_GET_CLASS(command)->run = run;
+	g_object_unref(command);
 }
 
 /*
@@ -689,9 +799,14 @@ main(int argc, char **argv)
 
 	for (i = 0; i < G_N_ELEMENTS(cases); i++) {
 		g_autofree gchar *path = g_strconcat("/shell-compat/", cases[i].name, NULL);
+		g_autofree gchar *threaded = g_strconcat("/shell-compat/threaded/",
+		                                         cases[i].name, NULL);
+
 		g_test_add_data_func(path, &cases[i], compare_bash);
+		g_test_add_data_func(threaded, &cases[i], compare_bash_threaded);
 	}
 	g_test_add_func("/shell-compat/typed-history", test_typed_history);
+	g_test_add_func("/shell-compat/host-command", test_host_command);
 	g_test_add_func("/shell-compat/index-is-not-code", test_index_is_not_code);
 	g_test_add_func("/shell-compat/script-lines", test_script_lines);
 	g_test_add_func("/shell-compat/real-tokenizer", test_real_tokenizer);

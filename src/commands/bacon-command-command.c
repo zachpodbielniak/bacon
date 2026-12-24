@@ -14,7 +14,7 @@
 #define BACON_COMPILATION
 #include "bacon-command-command.h"
 #include "../core/bacon-shell.h"
-#include "../core/bacon-environment.h"
+#include "../core/bacon-child-private.h"
 #include "../bacon-types.h"
 
 #include <string.h>
@@ -22,8 +22,6 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <errno.h>
-
-extern char **environ;
 
 /*
  * Resolve @name on the shell PATH when a shell is present, otherwise
@@ -35,21 +33,6 @@ resolve_command_path(gpointer shell_ptr, const gchar *name)
 	if (shell_ptr != NULL && BACON_IS_SHELL(shell_ptr))
 		return bacon_shell_find_in_path(BACON_SHELL(shell_ptr), name);
 	return g_find_program_in_path(name);
-}
-
-static void
-exec_with_shell_env(gpointer shell_ptr, const gchar *path, gchar **argv)
-{
-	gchar **envp;
-
-	envp = NULL;
-	if (shell_ptr != NULL && BACON_IS_SHELL(shell_ptr))
-		envp = bacon_environment_get_environ(
-		    bacon_shell_get_environment(BACON_SHELL(shell_ptr)));
-
-	if (path != NULL && strchr(path, '/') != NULL)
-		execve(path, argv, envp != NULL ? envp : environ);
-	execvp(argv[0], argv);
 }
 
 struct _BaconCommandCommand
@@ -90,6 +73,7 @@ bacon_command_command_run(BaconCommand  *cmd,
 	gboolean show_path = FALSE;
 	gboolean verbose = FALSE;
 	gint i;
+	g_autoptr(BaconChild) child = NULL;
 	gchar *path;
 	pid_t pid;
 	gint status;
@@ -193,7 +177,9 @@ bacon_command_command_run(BaconCommand  *cmd,
 		return 127;
 	}
 
-	/* Fork and exec */
+	child = bacon_child_new();
+	bacon_child_set_program(child, shell_ptr != NULL && BACON_IS_SHELL(shell_ptr) ?
+	                        BACON_SHELL(shell_ptr) : NULL, path, &argv[i]);
 	pid = fork();
 	if (pid < 0) {
 		g_set_error(error, BACON_ERROR, BACON_ERROR_EXEC,
@@ -202,10 +188,8 @@ bacon_command_command_run(BaconCommand  *cmd,
 		return 1;
 	}
 
-	if (pid == 0) {
-		exec_with_shell_env(shell_ptr, path, &argv[i]);
-		_exit(errno == ENOENT ? 127 : 126);
-	}
+	if (pid == 0)
+		bacon_child_exec(child);
 
 	/* Parent: wait for child */
 	g_free(path);

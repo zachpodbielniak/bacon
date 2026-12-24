@@ -20,6 +20,7 @@
 #include "bacon-declare-command.h"
 #include "../core/bacon-shell.h"
 #include "../core/bacon-environment.h"
+#include "../core/bacon-subshell-private.h"
 #include "../bacon-types.h"
 
 #include <string.h>
@@ -68,6 +69,26 @@ bacon_declare_set_integer(const gchar *name)
 	ensure_tables();
 	g_hash_table_replace(integer_vars, g_strdup(name),
 	                     GINT_TO_POINTER(1));
+}
+
+GVariant *
+bacon_declare_save_state(void)
+{
+	ensure_tables();
+	return g_variant_new("(@aay@aay)", bacon_state_from_names(readonly_vars),
+	                     bacon_state_from_names(integer_vars));
+}
+
+void
+bacon_declare_restore_state(GVariant *state)
+{
+	g_autoptr(GVariant) readonly = NULL;
+	g_autoptr(GVariant) integer = NULL;
+
+	ensure_tables();
+	g_variant_get(state, "(@aay@aay)", &readonly, &integer);
+	bacon_state_to_names(readonly, readonly_vars);
+	bacon_state_to_names(integer, integer_vars);
 }
 
 /* ---- GObject boilerplate ---- */

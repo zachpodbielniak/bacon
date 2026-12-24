@@ -28,6 +28,10 @@ void     bacon_declare_set_readonly (const gchar *name);
 gboolean bacon_declare_is_integer  (const gchar *name);
 void     bacon_declare_set_integer  (const gchar *name);
 
+/* Both sets, for a copy of the shell in another process. */
+G_GNUC_INTERNAL GVariant *bacon_declare_save_state (void);
+G_GNUC_INTERNAL void      bacon_declare_restore_state (GVariant *state);
+
 G_END_DECLS
 
 #endif /* BACON_DECLARE_COMMAND_H */

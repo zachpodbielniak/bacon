@@ -71,6 +71,7 @@
 #include "commands/bacon-continue-command.h"
 #include "commands/bacon-bind-command.h"
 #include "module/bacon-module-manager.h"
+#include "core/bacon-subshell-private.h"
 #include "boxed/bacon-token.h"
 
 /* Version info */
@@ -967,6 +968,15 @@ main(int argc, char **argv)
 	/* What the terminal shows is in its character set.  Only that: numbers
 	 * and sorting stay as they are in every script. */
 	setlocale(LC_CTYPE, "");
+
+	/* How a copy of a shell starts, of one that is in a process with threads.
+	 * Before $BACON_ARGS, which is for who starts bacon by name. */
+	if (argc == 2 && g_str_equal(argv[1], "--subshell-protocol")) {
+		puts(BACON_SUBSHELL_PROTOCOL);
+		return 0;
+	}
+	if (argc == 3 && g_str_equal(argv[1], "--subshell"))
+		return bacon_subshell_main(argv[2]);
 
     /* Merge $BACON_ARGS into argv before option parsing.
      * This allows setting custom parameters when bacon is invoked

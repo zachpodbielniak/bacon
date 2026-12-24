@@ -36,6 +36,23 @@ G_GNUC_INTERNAL void bacon_shell_report_expansion_error (BaconShell  *self,
                                                          const gchar *message,
                                                          gint         status);
 
+/* Whether the commands being registered are the ones bacon itself has. */
+G_GNUC_INTERNAL void bacon_shell_set_registering_defaults (BaconShell *self,
+                                                           gboolean    registering);
+
+/*
+ * Starts @text in a copy of the shell, whose flags are those of @self without
+ * @without, with @input and @output (or -1) as its standard input and output.
+ * It closes @peer, the other end of their pipe.
+ * Returns: the process, or -1
+ */
+G_GNUC_INTERNAL GPid bacon_shell_start_script (BaconShell  *self,
+                                               const gchar *text,
+                                               BaconFlags   without,
+                                               int          input,
+                                               int          output,
+                                               int          peer);
+
 /* Called in a child that goes on as a copy of the shell. */
 G_GNUC_INTERNAL void bacon_shell_enter_child (BaconShell *self);
 

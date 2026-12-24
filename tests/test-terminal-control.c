@@ -49,8 +49,9 @@ probe_terminal(const gchar *mode, const gchar *host_group)
 
     if (strcmp(mode, "job") == 0)
         return group != host && foreground == group ? 0 : 11;
+    /* One program is the job itself, as in bash, and leads its group. */
     if (strcmp(mode, "background") == 0)
-        return group == getppid() && foreground == host ? 0 : 12;
+        return group == getpid() && group != host && foreground == host ? 0 : 12;
     return group == host && foreground == host ? 0 : 13;
 }
 

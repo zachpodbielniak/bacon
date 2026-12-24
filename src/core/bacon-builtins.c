@@ -8,6 +8,7 @@
 #define BACON_COMPILATION
 
 #include "bacon-builtins.h"
+#include "bacon-shell-private.h"
 #include "bacon-shell.h"
 #include "../commands/bacon-cd-command.h"
 #include "../commands/bacon-export-command.h"
@@ -58,6 +59,9 @@ void
 bacon_shell_register_default_builtins (BaconShell *shell)
 {
     BaconCommand *cmd;
+
+    /* These every copy of the shell has; what a host adds no other process has. */
+    bacon_shell_set_registering_defaults (shell, TRUE);
 
     cmd = BACON_COMMAND (bacon_cd_command_new ());
     bacon_shell_register_builtin (shell, "cd", cmd);
@@ -257,4 +261,6 @@ bacon_shell_register_default_builtins (BaconShell *shell)
     bacon_shell_register_builtin (shell, "mapfile", cmd);
     bacon_shell_register_builtin (shell, "readarray", cmd);
     g_object_unref (cmd);
+
+    bacon_shell_set_registering_defaults (shell, FALSE);
 }

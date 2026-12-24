@@ -7,6 +7,7 @@
 
 #define BACON_COMPILATION
 #include "bacon-module-manager.h"
+#include "../core/bacon-subshell-private.h"
 #include "bacon-module.h"
 
 #include "../interfaces/bacon-input-filter.h"
@@ -460,6 +461,10 @@ bacon_module_manager_load_module(
 
     /* step 7: make the library resident so it is never unloaded */
     g_module_make_resident(gmod);
+
+    /* A copy of the shell in another process loads the same file. */
+    g_object_set_data_full(G_OBJECT(module), BACON_MODULE_PATH_KEY,
+                           g_canonicalize_filename(path, NULL), g_free);
 
     /* the manager took a ref via register; drop our construction ref */
     g_object_unref(module);

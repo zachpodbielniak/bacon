@@ -54,6 +54,8 @@ LIB_SRCS := \
 	src/core/bacon-scan.c \
 	src/core/bacon-cond.c \
 	src/core/bacon-pipeline.c \
+	src/core/bacon-child.c \
+	src/core/bacon-subshell.c \
 	src/core/bacon-pipeline-stage.c \
 	src/core/bacon-environment.c \
 	src/core/bacon-history.c \
@@ -245,7 +247,9 @@ $(OUTDIR)/test-%: $(OBJDIR)/tests/test-%.o $(OUTDIR)/$(LIB_SHARED_FULL)
 .PHONY: tests
 tests: test
 
-test: lib lsp $(TEST_BINS)
+# The program is a part of what is tested: it runs the copies of a shell that
+# is in a process with threads.
+test: lib lsp $(OUTDIR)/bacon $(TEST_BINS)
 	@echo "Running tests..."
 	@failed_suites=0; total_suites=0; passed_suites=0; \
 	total_cases=0; passed_cases=0; failed_cases=0; \

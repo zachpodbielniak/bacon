@@ -77,6 +77,22 @@ gint bacon_shell_execute_line (BaconShell   *self,
                                 const gchar *text);
 
 /**
+ * bacon_shell_set_program:
+ * @path: (nullable): the path of a bacon executable, or %NULL to look for one
+ *
+ * Says which program runs a copy of a shell.  In a process with more than
+ * one thread a copy, such as that for `$( )` or for a loop in a pipeline, is
+ * not a mere fork: another thread may have held a lock at that moment, which
+ * nobody releases in the child.  The bacon program is started instead and
+ * handed the state of the shell.
+ *
+ * By default the program beside the library, the installed one and the one on
+ * the PATH of the process are tried.  One that is not of a fitting version is
+ * not used.  This is for all the shells of the process.
+ */
+void bacon_shell_set_program (const gchar *path);
+
+/**
  * bacon_shell_register_builtin:
  * @self: a #BaconShell
  * @name: the builtin command name

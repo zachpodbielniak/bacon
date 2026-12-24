@@ -8,6 +8,8 @@
 #define BACON_COMPILATION
 #include "bacon-shell.h"
 #include "bacon-shell-private.h"
+#include "bacon-child-private.h"
+#include "bacon-subshell-private.h"
 #include "bacon-environment.h"
 #include "bacon-history.h"
 #include "bacon-job-manager.h"
@@ -25,6 +27,8 @@
 #include "../interfaces/bacon-executable.h"
 #include "../commands/bacon-command.h"
 #include "../executables/bacon-external-command.h"
+#include "../commands/bacon-declare-command.h"
+#include "../module/bacon-module.h"
 #include "../module/bacon-module-manager.h"
 #include "../boxed/bacon-pipeline-result.h"
 #include "../boxed/bacon-token.h"
@@ -79,6 +83,8 @@ struct _BaconShellPrivate
 
     GHashTable        *aliases;       /* gchar* -> gchar* */
     GHashTable        *builtins;      /* gchar* -> BaconCommand* */
+	GHashTable        *host_commands; /* names of those that are not bacon's own */
+	gboolean           registering_defaults;
     GHashTable        *shell_funcs;   /* gchar* -> gchar* (body) */
     GPtrArray         *function_dirs; /* (element-type gchar*) */
     GHashTable        *command_hash;  /* name -> resolved PATH (gchar*) */
@@ -237,6 +243,7 @@ bacon_shell_finalize(GObject *object)
 
     g_hash_table_destroy(priv->aliases);
     g_hash_table_destroy(priv->builtins);
+	g_hash_table_destroy(priv->host_commands);
     g_hash_table_destroy(priv->shell_funcs);
     g_hash_table_destroy(priv->command_hash);
     g_ptr_array_unref(priv->function_dirs);
@@ -427,6 +434,7 @@ bacon_shell_init(BaconShell *self)
 
     priv->aliases = g_hash_table_new_full(g_str_hash, g_str_equal,
                                            g_free, g_free);
+	priv->host_commands = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     priv->builtins = g_hash_table_new_full(g_str_hash, g_str_equal,
                                             g_free, g_object_unref);
     priv->shell_funcs = g_hash_table_new_full(g_str_hash, g_str_equal,
@@ -505,8 +513,10 @@ on_job_started(BaconJobManager *jm,
         return;
 
     job = bacon_job_manager_get_job(jm, job_id);
-    if (job != NULL)
+    if (job != NULL) {
         bacon_module_manager_dispatch_job_started(priv->module_manager, job);
+        bacon_job_free(job);
+    }
 }
 
 static void
@@ -523,9 +533,11 @@ on_job_finished(BaconJobManager *jm,
         return;
 
     job = bacon_job_manager_get_job(jm, job_id);
-    if (job != NULL)
+    if (job != NULL) {
         bacon_module_manager_dispatch_job_finished(priv->module_manager,
                                                    job, exit_code);
+        bacon_job_free(job);
+    }
 }
 
 static void
@@ -541,8 +553,10 @@ on_job_stopped(BaconJobManager *jm,
         return;
 
     job = bacon_job_manager_get_job(jm, job_id);
-    if (job != NULL)
+    if (job != NULL) {
         bacon_module_manager_dispatch_job_stopped(priv->module_manager, job);
+        bacon_job_free(job);
+    }
 }
 
 BaconShell *
@@ -860,6 +874,202 @@ bacon_shell_register_builtin(BaconShell   *self,
 
     g_hash_table_replace(priv->builtins, g_strdup(name),
                           g_object_ref(command));
+	if (priv->registering_defaults)
+		g_hash_table_remove(priv->host_commands, name);
+	else
+		g_hash_table_add(priv->host_commands, g_strdup(name));
+}
+
+void
+bacon_shell_set_registering_defaults(BaconShell *self, gboolean registering)
+{
+	BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
+
+	priv->registering_defaults = registering;
+}
+
+/* ---- A copy of the shell in another process ---- */
+
+static GVariant *
+save_history(BaconHistory *history)
+{
+	GVariantBuilder builder;
+	guint i;
+
+	g_variant_builder_init(&builder, G_VARIANT_TYPE("aay"));
+	for (i = 0; i < bacon_history_get_length(history); i++)
+		g_variant_builder_add(&builder, "^ay", bacon_history_get(history, i));
+	return g_variant_builder_end(&builder);
+}
+
+static GVariant *
+save_jobs(BaconJobManager *manager)
+{
+	GVariantBuilder builder;
+	GList *jobs = bacon_job_manager_list_jobs(manager);
+	GList *l;
+
+	g_variant_builder_init(&builder, G_VARIANT_TYPE("a(iay)"));
+	for (l = jobs; l != NULL; l = l->next) {
+		const BaconJob *job = l->data;
+
+		if (job->running)
+			g_variant_builder_add(&builder, "(i^ay)", (gint)job->pid, job->command);
+	}
+	g_list_free_full(jobs, (GDestroyNotify)bacon_job_free);
+	return g_variant_builder_end(&builder);
+}
+
+/*
+ * bacon_shell_save_state:
+ *
+ * Returns: (transfer floating) (nullable): all that a copy needs but for its
+ *   flags and its environment, or %NULL if the host gave the shell a command
+ *   or a module, which exists in this process only
+ */
+GVariant *
+bacon_shell_save_state(BaconShell *self)
+{
+	BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
+	GVariantBuilder modules;
+	GList *loaded;
+	GList *l;
+	gboolean movable = g_hash_table_size(priv->host_commands) == 0;
+
+	g_variant_builder_init(&modules, G_VARIANT_TYPE("aay"));
+	loaded = bacon_module_manager_list_modules(priv->module_manager);
+	for (l = loaded; l != NULL; l = l->next) {
+		const gchar *path = g_object_get_data(G_OBJECT(l->data), BACON_MODULE_PATH_KEY);
+
+		if (!bacon_module_is_active(BACON_MODULE(l->data)))
+			continue;
+		if (path != NULL)
+			g_variant_builder_add(&modules, "^ay", path);
+		else
+			movable = FALSE;
+	}
+	g_list_free(loaded);
+	if (!movable) {
+		g_variant_builder_clear(&modules);
+		return NULL;
+	}
+	return g_variant_new("(iuu@a(ayay)@a(ayay)@aayaay@aay@a(iay)@(aayaay))",
+	                     priv->last_exit_code, priv->loop_depth, priv->errexit_ignored,
+	                     bacon_state_from_table(priv->aliases),
+	                     bacon_state_from_table(priv->shell_funcs),
+	                     bacon_state_from_names(priv->builtins),
+	                     &modules, save_history(priv->history),
+	                     save_jobs(priv->job_manager), bacon_declare_save_state());
+}
+
+void
+bacon_shell_restore_state(BaconShell *self, GVariant *state)
+{
+	BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
+	g_autoptr(GVariant) aliases = NULL;
+	g_autoptr(GVariant) functions = NULL;
+	g_autoptr(GVariant) commands = NULL;
+	g_autoptr(GVariant) attributes = NULL;
+	g_autoptr(GVariantIter) modules = NULL;
+	g_autoptr(GVariantIter) history = NULL;
+	g_autoptr(GVariantIter) jobs = NULL;
+	g_autoptr(GHashTable) names = NULL;
+	GHashTableIter iter;
+	gpointer name;
+	gchar *text;
+	gint pid;
+
+	g_variant_get(state, "(iuu@a(ayay)@a(ayay)@aayaayaaya(iay)@(aayaay))",
+	              &priv->last_exit_code, &priv->loop_depth, &priv->errexit_ignored,
+	              &aliases, &functions, &commands, &modules, &history, &jobs,
+	              &attributes);
+	bacon_state_to_table(aliases, priv->aliases);
+	bacon_state_to_table(functions, priv->shell_funcs);
+	bacon_declare_restore_state(attributes);
+
+	/* An embedder registers them all or none, and may have fewer. */
+	names = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	bacon_state_to_names(commands, names);
+	g_hash_table_iter_init(&iter, priv->builtins);
+	while (g_hash_table_iter_next(&iter, &name, NULL))
+		if (!g_hash_table_contains(names, name))
+			g_hash_table_iter_remove(&iter);
+
+	bacon_history_clear(priv->history);
+	while (g_variant_iter_next(history, "^ay", &text)) {
+		bacon_history_add(priv->history, text);
+		g_free(text);
+	}
+	while (g_variant_iter_next(jobs, "(i^ay)", &pid, &text)) {
+		bacon_job_manager_add_job(priv->job_manager, (GPid)pid, text);
+		g_free(text);
+	}
+	while (g_variant_iter_next(modules, "^ay", &text)) {
+		g_autoptr(GError) error = NULL;
+
+		if (bacon_module_manager_load_module(priv->module_manager, text, &error) == NULL)
+			g_printerr("bacon: %s\n", error->message);
+		g_free(text);
+	}
+	bacon_module_manager_activate_all(priv->module_manager);
+}
+
+/*
+ * bacon_shell_start_script:
+ * @peer: the other end of the pipe that @input or @output is of, or -1
+ *
+ * A fork that goes on as the shell where nothing else runs in the process,
+ * and otherwise the bacon program.  If there is none for this shell it is
+ * the fork after all, as it always was, and that may wait for a lock which
+ * another thread held.
+ */
+GPid
+bacon_shell_start_script(BaconShell *self, const gchar *text, BaconFlags without,
+                         int input, int output, int peer)
+{
+	BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
+	g_autoptr(BaconChild) child = NULL;
+	gint status;
+	pid_t pid;
+
+	if (bacon_child_must_exec()) {
+		g_autoptr(BaconPipelineStage) stage = bacon_pipeline_stage_new_source(text);
+		g_autoptr(GPtrArray) stages = g_ptr_array_new();
+
+		g_ptr_array_add(stages, stage);
+		child = bacon_child_new();
+		if (!bacon_subshell_prepare(child, self, BACON_SUBSHELL_STAGE, stages,
+		                            priv->flags & ~without))
+			g_clear_pointer(&child, bacon_child_free);
+	}
+
+	/* What is buffered goes where it was going. */
+	fflush(stdout);
+	fflush(stderr);
+	pid = fork();
+	if (pid != 0)
+		return pid;
+
+	if (input >= 0) {
+		dup2(input, STDIN_FILENO);
+		close(input);
+	}
+	if (output >= 0) {
+		dup2(output, STDOUT_FILENO);
+		close(output);
+	}
+	if (peer >= 0)
+		close(peer);
+	signal(SIGPIPE, SIG_DFL);
+	if (child != NULL)
+		bacon_child_exec(child);
+
+	bacon_shell_enter_child(self);
+	priv->flags &= ~without;
+	status = bacon_shell_run_script(self, text);
+	fflush(stdout);
+	fflush(stderr);
+	_exit(status);
 }
 
 /* ---- Command lookup ---- */
@@ -3966,23 +4176,12 @@ try_subshell_group(BaconShell  *self,
 	/* Extract the body between ( and ) */
 	body = g_strndup(p + 1, (gsize)(close - (p + 1)));
 
-	fflush(stdout);
-	fflush(stderr);
-	pid = fork();
+	pid = bacon_shell_start_script(self, body, BACON_FLAG_NONE, -1, -1, -1);
 	if (pid < 0) {
 		g_warning("bacon: fork() failed: %s", g_strerror(errno));
 		g_free(body);
 		*exit_code = 1;
 		return TRUE;
-	}
-
-	if (pid == 0) {
-		gint child_exit;
-
-		bacon_shell_enter_child(self);
-		child_exit = bacon_shell_run_script(self, body);
-		fflush(NULL);
-		_exit(child_exit);
 	}
 
 	/* Parent: wait for child */
@@ -4135,7 +4334,7 @@ try_coproc_command(BaconShell  *self,
 		close(from_child[1]);
 
 		/* Execute via /bin/sh for complex commands */
-		execlp("/bin/sh", "sh", "-c", command, (char *)NULL);
+		execl("/bin/sh", "sh", "-c", command, (char *)NULL);
 		_exit(BACON_EXIT_NOT_FOUND);
 	}
 
@@ -4777,6 +4976,41 @@ mask_substitutions(const gchar *text)
 		g_string_append_c(out, *p++);
 	}
 	return g_string_free(out, FALSE);
+}
+
+/*
+ * prepare_background:
+ * @argv: (out): what the child borrows
+ *
+ * One program is the job itself, as in bash; it needs no shell to wait for
+ * it.  For the rest a copy of the shell does.
+ *
+ * Returns: (nullable): the child, or %NULL for a fork that goes on as the shell
+ */
+static BaconChild *
+prepare_background(BaconShell *self, BaconPipeline *pipeline, gchar ***argv)
+{
+	BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
+	GPtrArray *stages = bacon_pipeline_get_stages(pipeline);
+	BaconPipelineStage *first = g_ptr_array_index(stages, 0);
+	BaconExecutable *executable = bacon_pipeline_stage_get_executable(first);
+	g_autoptr(BaconChild) child = bacon_child_new();
+
+	if (stages->len == 1 && executable != NULL &&
+	    BACON_IS_EXTERNAL_COMMAND(executable)) {
+		GPtrArray *words = bacon_pipeline_stage_get_argv(first);
+
+		*argv = g_new0(gchar *, words->len + 1);
+		memcpy(*argv, words->pdata, words->len * sizeof(gchar *));
+		bacon_child_set_redirections(child, bacon_pipeline_stage_get_redirections(first));
+		bacon_child_set_program(child, self,
+			bacon_external_command_get_path(BACON_EXTERNAL_COMMAND(executable)), *argv);
+		return g_steal_pointer(&child);
+	}
+	if (bacon_child_must_exec() &&
+	    bacon_subshell_prepare(child, self, BACON_SUBSHELL_PIPELINE, stages, priv->flags))
+		return g_steal_pointer(&child);
+	return NULL;
 }
 
 /*
@@ -5589,8 +5823,11 @@ run_pipelines:
 
         /* Handle background */
         if (bacon_pipeline_get_background(pipeline)) {
+            g_autoptr(BaconChild) child = NULL;
+            g_autofree gchar **child_argv = NULL;
             pid_t bg_pid;
 
+            child = prepare_background(self, pipeline, &child_argv);
             fflush(stdout);
             fflush(stderr);
             bg_pid = fork();
@@ -5599,6 +5836,10 @@ run_pipelines:
                 gint exit_code;
 
                 setpgid(0, 0);
+                if (child != NULL) {
+                    bacon_child_reset_signals();
+                    bacon_child_exec(child);
+                }
                 exit_code = bacon_pipeline_execute(pipeline, self,
                                                     &error);
                 _exit(exit_code);

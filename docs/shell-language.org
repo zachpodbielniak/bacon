@@ -483,7 +483,8 @@ this bash extension.
 
 * Command Substitution: =$(...)= and Backticks
 
-Both forms run in the *current* bacon shell process (forked, with
+Both forms run in a copy of the *current* bacon shell (a fork, or in a
+process with threads the =bacon= program with the state handed over, with
 stdout piped back and captured — =run_cmdsub_in_shell()=,
 =bacon-parser.c:1092-1191=), not a plain =/bin/sh -c=. That means shell
 functions, aliases, builtins, and shell variables set earlier are all
