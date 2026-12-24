@@ -85,6 +85,7 @@ struct _BaconShellPrivate
     BaconFlags          flags;
     gint               last_exit_code;
     gboolean           running;
+    guint              loop_depth;        /* loops around this command */
 
     /*
      * Self-pipe used to defer module signal-handler dispatch out of the
@@ -2857,120 +2858,68 @@ looks_like_c(const gchar *text)
 
 /* ---- Control flow helpers ---- */
 
-/**
- * find_keyword:
- * @text: text to search within
- * @keyword: keyword to find (e.g., "then", "fi", "do", "done")
+/*
+ * find_in_list:
+ * @list: where a list of commands starts
+ * @word: the reserved word that ends it
  *
- * Finds a top-level keyword in @text, respecting quoting and nesting.
- * Returns pointer to the keyword, or %NULL if not found.
+ * Returns: (nullable): that word, not one of a command nested in the list
+ *   or an argument that reads the same
  */
 static const gchar *
-find_keyword(const gchar *text,
-             const gchar *keyword)
+find_in_list(const gchar *list, const gchar *word)
 {
-    const gchar *p;
-    gsize klen;
+	const gchar *words[] = { NULL, NULL };
 
-    klen = strlen(keyword);
-    p = text;
-
-    while (*p != '\0') {
-        /* skip quoted strings */
-        if (*p == '\'' || *p == '"') {
-            p = bacon_scan_quoted(p);
-            continue;
-        }
-        if (bacon_scan_substitution(p, FALSE) != NULL) {
-            p = bacon_scan_substitution(p, FALSE);
-            continue;
-        }
-
-        /* Check for keyword at word boundary */
-        if (strncmp(p, keyword, klen) == 0) {
-            gboolean at_start;
-            gboolean at_end;
-
-            at_start = (p == text || *(p - 1) == ' ' || *(p - 1) == '\t' ||
-                        *(p - 1) == ';' || *(p - 1) == '\n');
-            at_end = (*(p + klen) == '\0' || *(p + klen) == ' ' ||
-                      *(p + klen) == '\t' || *(p + klen) == ';' ||
-                      *(p + klen) == '\n');
-            if (at_start && at_end)
-                return p;
-        }
-        p++;
-    }
-
-    return NULL;
+	words[0] = word;
+	return bacon_scan_until(list, words);
 }
 
-/**
- * find_matching_keyword:
+/*
+ * loop_enter:
  *
- * Finds the matching closing keyword for a compound command,
- * respecting nesting of the same construct.
+ * Marks a loop as running, for `break`, `continue` and `exit` in its body.
+ * Returns the state of the shell for loop_leave().
  */
-static const gchar *
-find_matching_keyword(const gchar *text,
-                      const gchar *open_kw,
-                      const gchar *close_kw)
+static gboolean
+loop_enter(BaconShellPrivate *priv)
 {
-    const gchar *p;
-    gint depth;
-    gsize open_len;
-    gsize close_len;
+	gboolean was_running = priv->running;
 
-    p = text;
-    depth = 1;
-    open_len = strlen(open_kw);
-    close_len = strlen(close_kw);
+	/* One asked for outside a loop is not meant for this one. */
+	if (priv->loop_depth++ == 0) {
+		bacon_break_clear();
+		bacon_continue_clear();
+	}
+	priv->running = TRUE;
+	return was_running;
+}
 
-    while (*p != '\0' && depth > 0) {
-        /* skip quotes */
-        if (*p == '\'' || *p == '"') {
-            p = bacon_scan_quoted(p);
-            continue;
-        }
-        if (bacon_scan_substitution(p, FALSE) != NULL) {
-            p = bacon_scan_substitution(p, FALSE);
-            continue;
-        }
+static void
+loop_leave(BaconShellPrivate *priv, gboolean was_running)
+{
+	priv->loop_depth--;
+	if (priv->running)
+		priv->running = was_running;
+}
 
-        /* Check for nested open keyword */
-        if (strncmp(p, open_kw, open_len) == 0) {
-            gboolean at_start;
-            gboolean at_end;
-
-            at_start = (p == text || *(p - 1) == ' ' || *(p - 1) == '\t' ||
-                        *(p - 1) == ';' || *(p - 1) == '\n');
-            at_end = (*(p + open_len) == '\0' || *(p + open_len) == ' ' ||
-                      *(p + open_len) == '\t' || *(p + open_len) == ';' ||
-                      *(p + open_len) == '\n');
-            if (at_start && at_end)
-                depth++;
-        }
-
-        /* Check for close keyword */
-        if (strncmp(p, close_kw, close_len) == 0) {
-            gboolean at_start;
-            gboolean at_end;
-
-            at_start = (p == text || *(p - 1) == ' ' || *(p - 1) == '\t' ||
-                        *(p - 1) == ';' || *(p - 1) == '\n');
-            at_end = (*(p + close_len) == '\0' || *(p + close_len) == ' ' ||
-                      *(p + close_len) == '\t' || *(p + close_len) == ';' ||
-                      *(p + close_len) == '\n');
-            if (at_start && at_end) {
-                depth--;
-                if (depth == 0)
-                    return p;
-            }
-        }
-        p++;
-    }
-
-    return NULL;
+/*
+ * loop_ends:
+ *
+ * Called after the body has run.  Returns whether the loop ends here; a
+ * level that is left over is for the loop around it.
+ */
+static gboolean
+loop_ends(BaconShellPrivate *priv)
+{
+	if (!priv->running || bacon_return_is_requested())
+		return TRUE;
+	if (bacon_break_get_level() > 0) {
+		bacon_break_decrement();
+		return TRUE;
+	}
+	bacon_continue_decrement();
+	return bacon_continue_get_level() > 0;
 }
 
 /**
@@ -3004,86 +2953,6 @@ skip_semicolons(const gchar *p)
 }
 
 /**
- * find_keyword_skip_nested_if:
- * @text: text to search within
- * @keyword: keyword to find (e.g., "elif", "else")
- * @boundary: do not search past this pointer (usually fi_kw)
- *
- * Like find_keyword() but skips over nested if...fi blocks so that
- * an inner elif/else is not matched as belonging to the outer if.
- */
-static const gchar *
-find_keyword_skip_nested_if(const gchar *text,
-                            const gchar *keyword,
-                            const gchar *boundary)
-{
-    const gchar *p;
-    gsize klen;
-    gint if_depth;
-
-    klen = strlen(keyword);
-    p = text;
-    if_depth = 0;
-
-    while (*p != '\0' && p < boundary) {
-        /* skip quoted strings */
-        if (*p == '\'' || *p == '"') {
-            p = bacon_scan_quoted(p);
-            continue;
-        }
-        if (bacon_scan_substitution(p, FALSE) != NULL) {
-            p = bacon_scan_substitution(p, FALSE);
-            continue;
-        }
-
-        /* Track nested if...fi depth */
-        if (strncmp(p, "if", 2) == 0) {
-            gboolean at_start;
-            gboolean at_end;
-
-            at_start = (p == text || *(p - 1) == ' ' || *(p - 1) == '\t' ||
-                        *(p - 1) == ';' || *(p - 1) == '\n');
-            at_end = (*(p + 2) == ' ' || *(p + 2) == '\t' ||
-                      *(p + 2) == ';' || *(p + 2) == '\n');
-            if (at_start && at_end)
-                if_depth++;
-        }
-        if (strncmp(p, "fi", 2) == 0 && if_depth > 0) {
-            gboolean at_start;
-            gboolean at_end;
-
-            at_start = (p == text || *(p - 1) == ' ' || *(p - 1) == '\t' ||
-                        *(p - 1) == ';' || *(p - 1) == '\n');
-            at_end = (*(p + 2) == '\0' || *(p + 2) == ' ' ||
-                      *(p + 2) == '\t' || *(p + 2) == ';' ||
-                      *(p + 2) == '\n');
-            if (at_start && at_end) {
-                if_depth--;
-                p += 2;
-                continue;
-            }
-        }
-
-        /* Only match keyword at top level (no nesting) */
-        if (if_depth == 0 && strncmp(p, keyword, klen) == 0) {
-            gboolean at_start;
-            gboolean at_end;
-
-            at_start = (p == text || *(p - 1) == ' ' || *(p - 1) == '\t' ||
-                        *(p - 1) == ';' || *(p - 1) == '\n');
-            at_end = (*(p + klen) == '\0' || *(p + klen) == ' ' ||
-                      *(p + klen) == '\t' || *(p + klen) == ';' ||
-                      *(p + klen) == '\n');
-            if (at_start && at_end)
-                return p;
-        }
-        p++;
-    }
-
-    return NULL;
-}
-
-/**
  * try_if_command:
  *
  * Handles:  if COND; then BODY; [elif COND; then BODY;]... [else BODY;] fi
@@ -3094,102 +2963,49 @@ try_if_command(BaconShell  *self,
                const gchar *text,
                gint        *exit_code)
 {
-    const gchar *if_kw;
-    const gchar *fi_kw;
-    const gchar *then_kw;
-    const gchar *else_kw;
-    const gchar *elif_kw;
-    const gchar *cond_start;
-    gchar *cond;
-    gint ret;
+	static const gchar *const ends[] = { "elif", "else", "fi", NULL };
+	const gchar *p;
 
-    /* Must start with "if" */
-    if_kw = text;
-    while (*if_kw == ' ' || *if_kw == '\t') if_kw++;
-    if (strncmp(if_kw, "if", 2) != 0)
-        return FALSE;
-    if (*(if_kw + 2) != ' ' && *(if_kw + 2) != '\t')
-        return FALSE;
+	p = text + strspn(text, " \t\n");
+	if (bacon_scan_compound(p, NULL) == NULL)
+		return FALSE;
 
-    fi_kw = find_matching_keyword(if_kw + 2, "if", "fi");
-    if (fi_kw == NULL)
-        return FALSE;
+	*exit_code = 0;
+	p += strlen("if");
+	for (;;) {
+		g_autofree gchar *cond = NULL;
+		const gchar *then_kw;
+		const gchar *end;
+		gint ret;
 
-    cond_start = if_kw + 3;
+		then_kw = find_in_list(p, "then");
+		if (then_kw == NULL)
+			return FALSE;
+		cond = extract_between(p, then_kw);
+		ret = bacon_shell_execute_line(self, cond);
 
-    while (TRUE) {
-        /* Find "then" */
-        then_kw = find_keyword(cond_start, "then");
-        if (then_kw == NULL || then_kw > fi_kw)
-            break;
+		p = then_kw + strlen("then");
+		end = bacon_scan_until(p, ends);
+		if (end == NULL)
+			return FALSE;
+		if (ret != 0) {
+			if (*end == 'f')
+				return TRUE;
+			p = end + strlen("elif"); /* as long as "else" */
+			if (end[2] == 'i')
+				continue;
+			end = find_in_list(p, "fi");
+			if (end == NULL)
+				return FALSE;
+		}
 
-        cond = extract_between(cond_start, then_kw);
+		{
+			g_autofree gchar *body = extract_between(p, end);
 
-        /* Execute condition */
-        ret = bacon_shell_execute_line(self, cond);
-        g_free(cond);
-
-        if (ret == 0) {
-            /* Condition true — find the body end (elif, else, or fi) */
-            const gchar *body_start;
-            const gchar *body_end;
-            gchar *body;
-
-            body_start = skip_semicolons(then_kw + 4);
-            elif_kw = find_keyword_skip_nested_if(body_start, "elif",
-                                                   fi_kw);
-            else_kw = find_keyword_skip_nested_if(body_start, "else",
-                                                   fi_kw);
-
-            body_end = fi_kw;
-            if (elif_kw != NULL && elif_kw < body_end)
-                body_end = elif_kw;
-            if (else_kw != NULL && else_kw < body_end)
-                body_end = else_kw;
-
-            body = extract_between(body_start, body_end);
-            *exit_code = bacon_shell_execute_line(self, body);
-            g_free(body);
-            return TRUE;
-        }
-
-        /* Condition false — look for elif or else */
-        {
-            const gchar *after_then;
-
-            after_then = skip_semicolons(then_kw + 4);
-
-            elif_kw = find_keyword_skip_nested_if(after_then, "elif",
-                                                   fi_kw);
-            else_kw = find_keyword_skip_nested_if(after_then, "else",
-                                                   fi_kw);
-
-            /* Skip the body to find elif/else */
-            if (elif_kw != NULL && elif_kw < fi_kw &&
-                (else_kw == NULL || elif_kw < else_kw)) {
-                /* elif — continue the loop with new condition */
-                cond_start = skip_semicolons(elif_kw + 4);
-                continue;
-            }
-
-            if (else_kw != NULL && else_kw < fi_kw) {
-                /* else — execute the else body */
-                gchar *body;
-
-                body = extract_between(skip_semicolons(else_kw + 4), fi_kw);
-                *exit_code = bacon_shell_execute_line(self, body);
-                g_free(body);
-                return TRUE;
-            }
-
-            /* No elif/else — condition was false, nothing to do */
-            *exit_code = 0;
-            return TRUE;
-        }
-    }
-
-    *exit_code = 0;
-    return TRUE;
+			*exit_code = bacon_shell_execute_line(self, body);
+		}
+		return TRUE;
+	}
 }
 
 /**
@@ -3213,6 +3029,7 @@ try_for_command(BaconShell  *self,
     g_autofree gchar *body = NULL;
     gchar **words;
     gint i;
+    gboolean was_running;
 
     for_kw = text;
     while (*for_kw == ' ' || *for_kw == '\t') for_kw++;
@@ -3221,7 +3038,7 @@ try_for_command(BaconShell  *self,
     if (*(for_kw + 3) != ' ' && *(for_kw + 3) != '\t')
         return FALSE;
 
-    done_kw = find_matching_keyword(for_kw + 3, "for", "done");
+    done_kw = find_in_list(for_kw + 3, "done");
     if (done_kw == NULL)
         return FALSE;
 
@@ -3242,9 +3059,10 @@ try_for_command(BaconShell  *self,
             const gchar *s2;
             const gchar *arith_do;
 
-            close_paren = strstr(after_for + 2, "))");
+            close_paren = bacon_scan_compound(after_for, NULL);
             if (close_paren == NULL)
                 return FALSE;
+            close_paren -= strlen("))");
 
             /* Split init;cond;step */
             s1 = strchr(after_for + 2, ';');
@@ -3259,7 +3077,7 @@ try_for_command(BaconShell  *self,
             cond_str = g_strndup(s1 + 1, (gsize)(s2 - s1 - 1));
             step_str = g_strndup(s2 + 1, (gsize)(close_paren - s2 - 1));
 
-            arith_do = find_keyword(close_paren + 2, "do");
+            arith_do = find_in_list(close_paren + 2, "do");
             if (arith_do == NULL) {
                 g_free(init_str);
                 g_free(cond_str);
@@ -3271,6 +3089,7 @@ try_for_command(BaconShell  *self,
 
             priv = bacon_shell_get_instance_private(self);
             *exit_code = 0;
+            was_running = loop_enter(priv);
 
             /* Execute init */
             bacon_parser_eval_arithmetic(priv->parser, init_str,
@@ -3286,20 +3105,14 @@ try_for_command(BaconShell  *self,
                     break;
 
                 *exit_code = bacon_shell_execute_line(self, body_arith);
-
-                if (bacon_return_is_requested())
+                if (loop_ends(priv))
                     break;
-                if (bacon_break_get_level() > 0) {
-                    bacon_break_decrement();
-                    break;
-                }
-                if (bacon_continue_get_level() > 0)
-                    bacon_continue_decrement();
 
                 bacon_parser_eval_arithmetic(priv->parser, step_str,
                                               priv->env);
             }
 
+            loop_leave(priv, was_running);
             g_free(init_str);
             g_free(cond_str);
             g_free(step_str);
@@ -3308,11 +3121,22 @@ try_for_command(BaconShell  *self,
         }
     }
 
-    in_kw = find_keyword(for_kw + 4, "in");
-    do_kw = find_keyword(for_kw + 4, "do");
-    if (in_kw == NULL || do_kw == NULL)
+    /* NAME in WORDS: the words end at the first ";" or newline, and one
+     * of them may read "do" */
+    in_kw = for_kw + 4;
+    in_kw += strspn(in_kw, " \t");
+    in_kw = bacon_scan_word(in_kw);
+    in_kw += strspn(in_kw, " \t\n");
+    if (strncmp(in_kw, "in", 2) != 0 || strchr(" \t\n;", in_kw[2]) == NULL)
         return FALSE;
-    if (in_kw > do_kw || do_kw > done_kw)
+    do_kw = in_kw + 2;
+    while (*do_kw == ' ' || *do_kw == '\t' || strchr(";\n", *do_kw) == NULL) {
+        const gchar *word_end = bacon_scan_word(do_kw);
+
+        do_kw = word_end > do_kw ? word_end : do_kw + 1;
+    }
+    do_kw = find_in_list(do_kw, "do");
+    if (do_kw == NULL || do_kw > done_kw)
         return FALSE;
 
     priv = bacon_shell_get_instance_private(self);
@@ -3408,24 +3232,16 @@ try_for_command(BaconShell  *self,
     }
 
     *exit_code = 0;
+    was_running = loop_enter(priv);
 
     for (i = 0; words[i] != NULL; i++) {
         bacon_environment_set(priv->env, var_name, words[i]);
 
         *exit_code = bacon_shell_execute_line(self, body);
-
-        /* Check for break/continue/return */
-        if (bacon_return_is_requested())
+        if (loop_ends(priv))
             break;
-        if (bacon_break_get_level() > 0) {
-            bacon_break_decrement();
-            break;
-        }
-        if (bacon_continue_get_level() > 0) {
-            bacon_continue_decrement();
-            /* continue to next iteration */
-        }
     }
+    loop_leave(priv, was_running);
 
     g_strfreev(words);
     return TRUE;
@@ -3449,6 +3265,8 @@ try_while_command(BaconShell  *self,
     gchar *cond;
     gchar *body;
     gboolean is_until;
+    gboolean was_running;
+    BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
 
     kw = text;
     while (*kw == ' ' || *kw == '\t') kw++;
@@ -3463,12 +3281,11 @@ try_while_command(BaconShell  *self,
         return FALSE;
     }
 
-    done_kw = find_matching_keyword(kw + 5, is_until ? "until" : "while",
-                                     "done");
+    done_kw = find_in_list(kw + 5, "done");
     if (done_kw == NULL)
         return FALSE;
 
-    do_kw = find_keyword(kw + 6, "do");
+    do_kw = find_in_list(kw + 6, "do");
     if (do_kw == NULL || do_kw > done_kw)
         return FALSE;
 
@@ -3476,26 +3293,18 @@ try_while_command(BaconShell  *self,
     body = extract_between(skip_semicolons(do_kw + 2), done_kw);
 
     *exit_code = 0;
+    was_running = loop_enter(priv);
     while (TRUE) {
         gint ret;
 
         ret = bacon_shell_execute_line(self, cond);
-        if (is_until ? (ret == 0) : (ret != 0))
+        if (!priv->running || (is_until ? (ret == 0) : (ret != 0)))
             break;
         *exit_code = bacon_shell_execute_line(self, body);
-
-        /* Check for break/continue/return */
-        if (bacon_return_is_requested())
+        if (loop_ends(priv))
             break;
-        if (bacon_break_get_level() > 0) {
-            bacon_break_decrement();
-            break;
-        }
-        if (bacon_continue_get_level() > 0) {
-            bacon_continue_decrement();
-            /* continue to next iteration */
-        }
     }
+    loop_leave(priv, was_running);
 
     g_free(cond);
     g_free(body);
@@ -3526,13 +3335,15 @@ try_case_command(BaconShell  *self,
     if (*(case_kw + 4) != ' ' && *(case_kw + 4) != '\t')
         return FALSE;
 
-    esac_kw = find_keyword(case_kw + 5, "esac");
+    esac_kw = bacon_scan_compound(case_kw, NULL);
     if (esac_kw == NULL)
         return FALSE;
+    esac_kw -= strlen("esac");
 
-    in_kw = find_keyword(case_kw + 5, "in");
-    if (in_kw == NULL || in_kw > esac_kw)
-        return FALSE;
+    in_kw = case_kw + 5;
+    in_kw += strspn(in_kw, " \t\n");
+    in_kw = bacon_scan_word(in_kw);
+    in_kw += strspn(in_kw, " \t\n");
 
     word = extract_between(case_kw + 5, in_kw);
 
@@ -3600,48 +3411,25 @@ try_case_command(BaconShell  *self,
                 break;
 
             /* Find pattern) */
-            paren = strchr(p, ')');
+            paren = bacon_scan_pattern(p);
             if (paren == NULL || paren >= esac_kw)
                 break;
+            if (*p == '(')
+                p++;
 
             pattern = extract_between(p, paren);
 
-            /* Find terminator: ;;&, ;&, ;;, or esac */
+            /* Find terminator: ;;&, ;&, ;;, or esac.  Those of a case
+             * nested in the body are its own. */
             {
-                const gchar *scan;
+                static const gchar *const ends[] = { ";;", "esac", NULL };
 
-                term = NULL;
+                term = bacon_scan_until(paren + 1, ends);
                 term_type = 3; /* default: esac */
-                for (scan = paren + 1; scan < esac_kw; scan++) {
-                    /* the loop steps over the last character */
-                    if (*scan == '\'' || *scan == '"') {
-                        scan = bacon_scan_quoted(scan) - 1;
-                        continue;
-                    }
-                    if (bacon_scan_substitution(scan, FALSE) != NULL) {
-                        scan = bacon_scan_substitution(scan, FALSE) - 1;
-                        continue;
-                    }
-                    if (*scan == ';' && (scan + 1) < esac_kw) {
-                        if (*(scan + 1) == ';' && (scan + 2) < esac_kw &&
-                            *(scan + 2) == '&')
-                        {
-                            term = scan;
-                            term_type = 2; /* ;;& */
-                            break;
-                        }
-                        if (*(scan + 1) == ';') {
-                            term = scan;
-                            term_type = 0; /* ;; */
-                            break;
-                        }
-                        if (*(scan + 1) == '&') {
-                            term = scan;
-                            term_type = 1; /* ;& */
-                            break;
-                        }
-                    }
-                }
+                if (term != NULL && *term != ';')
+                    term = NULL;
+                if (term != NULL)
+                    term_type = term[1] == '&' ? 1 : term[2] == '&' ? 2 : 0;
             }
 
             if (term != NULL) {
@@ -3767,8 +3555,8 @@ try_function_def(BaconShell  *self,
         while (*p == ' ' || *p == '\t') p++;
     }
 
-    /* Skip whitespace */
-    while (*p == ' ' || *p == '\t') p++;
+    /* Skip whitespace; the body may start on the next line */
+    p += strspn(p, " \t\r\n");
 
     /* Must have { */
     if (*p != '{')
@@ -4354,113 +4142,6 @@ try_double_bracket_test(BaconShell  *self,
 	return TRUE;
 }
 
-/**
- * find_matching_brace:
- * @text: text to search starting after the opening brace
- *
- * Finds the matching closing brace '}' respecting nesting,
- * quoting, and semicolons.  Returns pointer to the '}', or
- * %NULL if not found.
- */
-static const gchar *
-find_matching_brace(const gchar *text)
-{
-	const gchar *p;
-	gint depth;
-
-	p = text;
-	depth = 1;
-
-	while (*p != '\0' && depth > 0) {
-		if (*p == '\'' || *p == '"') {
-			p = bacon_scan_quoted(p);
-			continue;
-		}
-		if (bacon_scan_substitution(p, FALSE) != NULL) {
-			p = bacon_scan_substitution(p, FALSE);
-			continue;
-		}
-		if (*p == '{') {
-			depth++;
-		} else if (*p == '}') {
-			depth--;
-			if (depth == 0)
-				return p;
-		}
-		p++;
-	}
-
-	return NULL;
-}
-
-/**
- * find_matching_paren:
- * @text: text to search starting after the opening '('
- *
- * Finds the matching closing ')' respecting nesting and quoting.
- * Returns pointer to the ')', or %NULL if not found.
- */
-static const gchar *
-find_matching_paren(const gchar *text)
-{
-	return bacon_scan_paren(text);
-}
-
-/*
- * compound_span_end:
- *
- * If @p begins a compound construct (if/for/while/until/case), return a
- * pointer just past its terminator (fi/done/esac); otherwise %NULL.
- *
- * The statement splitter uses this to copy a whole construct verbatim.
- * Without it a line like `echo hello; for i in 1 2; do echo $i; done`
- * could not be split at all: the `;` inside the loop belongs to the
- * loop, so splitting naively produced "for i in 1 2", "do echo $i" and
- * "done" as separate commands -- which is exactly what that line used
- * to do.
- */
-static const gchar *
-compound_span_end(const gchar *p)
-{
-    static const struct {
-        const gchar *open;
-        const gchar *close;
-        gsize        len;
-    } kinds[] = {
-        { "if",    "fi",   2 },
-        { "for",   "done", 3 },
-        { "while", "done", 5 },
-        { "until", "done", 5 },
-        { "case",  "esac", 4 },
-        { NULL, NULL, 0 }
-    };
-    guint i;
-
-    while (*p == ' ' || *p == '\t')
-        p++;
-
-    for (i = 0; kinds[i].open != NULL; i++) {
-        gsize len;
-
-        len = kinds[i].len;
-        if (strncmp(p, kinds[i].open, len) != 0)
-            continue;
-        if (p[len] != ' ' && p[len] != '\t')
-            continue;
-
-        {
-            const gchar *close;
-
-            close = find_matching_keyword(p + len, kinds[i].open,
-                                          kinds[i].close);
-            if (close != NULL)
-                return close + strlen(kinds[i].close);
-        }
-    }
-
-    return NULL;
-}
-
 /* Operator joining one top-level statement to the next. */
 typedef enum {
     STMT_OP_SEQ = 0,   /* ;  or end of line */
@@ -4477,14 +4158,14 @@ typedef struct {
 /*
  * split_top_level_statements:
  *
- * Splits @line into statements at top-level `;`, `&&` and `||`,
- * recording which operator preceded each so the caller can
- * short-circuit.  Quotes, backslashes, $(...), ((...)), [[...]] and
- * {...} are respected, `;;` is left alone, and a single `|` (pipe) or
- * `&` (background) is *not* a split point.
+ * Splits @line into statements at the newlines and the `;`, `&&` and `||`
+ * between them, recording which operator preceded each so the caller can
+ * short-circuit.  A compound command is one statement with everything in
+ * it, and what follows it is another.  A `|` (pipe) and a `&` (background)
+ * do not split.
  *
- * Returns %NULL when the line holds a single statement, so the caller
- * can take its ordinary path.
+ * Returns %NULL when @line holds a single statement and nothing else, so
+ * the caller can take its ordinary path.
  *
  * Returns: (nullable) (element-type Statement): array of statements,
  *   or %NULL. Free with the caller's loop + g_array_unref().
@@ -4492,300 +4173,43 @@ typedef struct {
 static GArray *
 split_top_level_statements(const gchar *line)
 {
-    GArray *parts;
-    GString *cur;
-    const gchar *p;
-    StatementOp pending;
-    gint paren = 0;
-    gint bracket = 0;
-    gint brace = 0;
-    gboolean in_squote = FALSE;
-    gboolean in_dquote = FALSE;
+	GArray *parts = g_array_new(FALSE, TRUE, sizeof(Statement));
+	const gchar *p = line;
+	StatementOp pending = STMT_OP_SEQ;
 
-    /* A line with none of the statement separators cannot split.  `|`
-     * and `&` also start pipes and background jobs, so this is only a
-     * rejection of the split, not a claim that the line is simple. */
-    if (strpbrk(line, ";&|") == NULL)
-        return NULL;
+	for (;;) {
+		Statement st;
+		const gchar *end;
+		gboolean open;
 
-    parts = g_array_new(FALSE, TRUE, sizeof(Statement));
-    cur = g_string_sized_new(strlen(line));
-    pending = STMT_OP_SEQ;
+		end = bacon_scan_statement(p, &open);
+		if (open)
+			end = p + strlen(p);
 
-    p = line;
-    while (*p != '\0') {
-        gchar c = *p;
-        const gchar *subst;
-
-        /* A substitution is one unit, whatever quotes it holds. */
-        subst = in_squote ? NULL : bacon_scan_substitution(p, in_dquote);
-        if (subst != NULL) {
-            g_string_append_len(cur, p, (gssize)(subst - p));
-            p = subst;
-            continue;
-        }
-
-        if (c == '\\' && !in_squote && p[1] != '\0') {
-            g_string_append_c(cur, c);
-            g_string_append_c(cur, p[1]);
-            p += 2;
-            continue;
-        }
-        if (in_squote) {
-            g_string_append_c(cur, c);
-            if (c == '\'')
-                in_squote = FALSE;
-            p++;
-            continue;
-        }
-        if (in_dquote) {
-            g_string_append_c(cur, c);
-            if (c == '"')
-                in_dquote = FALSE;
-            p++;
-            continue;
-        }
-        if (c == '\'') { in_squote = TRUE; g_string_append_c(cur, c); p++; continue; }
-        if (c == '"')  { in_dquote = TRUE; g_string_append_c(cur, c); p++; continue; }
-
-        if (c == '[' && p[1] == '[') {
-            bracket++; g_string_append_c(cur, c); g_string_append_c(cur, p[1]); p += 2; continue;
-        }
-        if (c == ']' && p[1] == ']' && bracket > 0) {
-            bracket--; g_string_append_c(cur, c); g_string_append_c(cur, p[1]); p += 2; continue;
-        }
-        if (c == '(') { paren++; g_string_append_c(cur, c); p++; continue; }
-        if (c == ')' && paren > 0) { paren--; g_string_append_c(cur, c); p++; continue; }
-        if (c == '{') { brace++; g_string_append_c(cur, c); p++; continue; }
-        if (c == '}' && brace > 0) { brace--; g_string_append_c(cur, c); p++; continue; }
-
-        /* `;;` is the case terminator. */
-        if (c == ';' && p[1] == ';') {
-            g_string_append_c(cur, c); g_string_append_c(cur, p[1]); p += 2; continue;
-        }
-
-        /*
-         * At the start of a statement, a compound construct is copied
-         * whole so its internal `;` is not treated as a separator.
-         */
-        if (paren == 0 && bracket == 0 && brace == 0 &&
-            cur->len == 0) {
-            const gchar *span;
-
-            span = compound_span_end(p);
-            if (span != NULL) {
-                g_string_append_len(cur, p, (gssize)(span - p));
-                p = span;
-                continue;
-            }
-        }
-
-        if (paren == 0 && bracket == 0 && brace == 0) {
-            StatementOp next_op;
-            gsize oplen;
-
-            next_op = STMT_OP_SEQ;
-            oplen = 0;
-
-            if (c == ';') {
-                oplen = 1;
-            } else if (c == '&' && p[1] == '&') {
-                next_op = STMT_OP_AND;
-                oplen = 2;
-            } else if (c == '|' && p[1] == '|') {
-                next_op = STMT_OP_OR;
-                oplen = 2;
-            }
-
-            if (oplen > 0) {
-                Statement st;
-
-                st.text = g_strdup(cur->str);
-                st.prev_op = pending;
-                g_array_append_val(parts, st);
-                g_string_truncate(cur, 0);
-                pending = next_op;
-                p += oplen;
-                continue;
-            }
-        }
-
-        g_string_append_c(cur, c);
-        p++;
-    }
-
-    {
-        Statement st;
-
-        st.text = g_strdup(cur->str);
-        st.prev_op = pending;
-        g_array_append_val(parts, st);
-    }
-    g_string_free(cur, TRUE);
-
-    /* Only interesting if it really split. */
-    if (parts->len < 2) {
-        guint i;
-
-        for (i = 0; i < parts->len; i++)
-            g_free(g_array_index(parts, Statement, i).text);
-        g_array_unref(parts);
-        return NULL;
-    }
-
-    return parts;
-}
-
-/*
- * split_top_level_semicolons:
- * @body: a command-group body (e.g. the text between ( and ) or
- *   { and })
- *
- * Splits @body on `;` characters that appear at the top level only,
- * leaving semicolons inside single/double quotes, backslash escapes,
- * $(...), ((...)), [...], and the `;;` case terminator untouched.  This
- * is the nesting-aware replacement for g_strsplit(body, ";", -1), which
- * wrongly split `( echo "a;b" )` and `( case x in a) echo a;; esac )`.
- *
- * Returns: (array zero-terminated=1): a newly allocated, %NULL-terminated
- *   array of command strings.  Free with g_strfreev().
- */
-static gchar **
-split_top_level_semicolons(const gchar *body)
-{
-	GPtrArray *parts;
-	GString *cur;
-	const gchar *p;
-	gint paren = 0;     /* ( ... ), $( ... ), (( ... )) depth */
-	gint bracket = 0;   /* [[ ... ]] depth (0 or 1) */
-	gint brace = 0;     /* { ... } and ${ ... } depth */
-	gboolean in_squote = FALSE;
-	gboolean in_dquote = FALSE;
-
-	g_return_val_if_fail(body != NULL, NULL);
-
-	parts = g_ptr_array_new();
-	cur = g_string_new(NULL);
-
-	p = body;
-	while (*p != '\0') {
-		gchar c = *p;
-		const gchar *subst;
-
-		/* A substitution is one unit, whatever quotes it holds. */
-		subst = in_squote ? NULL : bacon_scan_substitution(p, in_dquote);
-		if (subst != NULL) {
-			g_string_append_len(cur, p, (gssize)(subst - p));
-			p = subst;
+		/* An empty line separates nothing: `a &&` goes on after it. */
+		if (*end == '\n' && p + strspn(p, " \t\r\n") >= end) {
+			p = end + 1;
 			continue;
 		}
 
-		/* Backslash escape (only meaningful outside single quotes). */
-		if (c == '\\' && !in_squote && p[1] != '\0') {
-			g_string_append_c(cur, c);
-			g_string_append_c(cur, p[1]);
-			p += 2;
-			continue;
-		}
+		st.text = g_strndup(p, (gsize)(end - p));
+		st.prev_op = pending;
+		g_array_append_val(parts, st);
+		if (*end == '\0')
+			break;
 
-		if (in_squote) {
-			g_string_append_c(cur, c);
-			if (c == '\'')
-				in_squote = FALSE;
-			p++;
-			continue;
-		}
-		if (in_dquote) {
-			g_string_append_c(cur, c);
-			if (c == '"')
-				in_dquote = FALSE;
-			p++;
-			continue;
-		}
-
-		/* Not inside any quote. */
-		if (c == '\'') {
-			in_squote = TRUE;
-			g_string_append_c(cur, c);
-			p++;
-			continue;
-		}
-		if (c == '"') {
-			in_dquote = TRUE;
-			g_string_append_c(cur, c);
-			p++;
-			continue;
-		}
-
-		/* [[ ... ]] — track so semicolons inside aren't split. */
-		if (c == '[' && p[1] == '[') {
-			bracket++;
-			g_string_append_c(cur, c);
-			g_string_append_c(cur, p[1]);
-			p += 2;
-			continue;
-		}
-		if (c == ']' && p[1] == ']' && bracket > 0) {
-			bracket--;
-			g_string_append_c(cur, c);
-			g_string_append_c(cur, p[1]);
-			p += 2;
-			continue;
-		}
-
-		/* ( ... ), $( ... ), (( ... )) — paren depth. */
-		if (c == '(') {
-			paren++;
-			g_string_append_c(cur, c);
-			p++;
-			continue;
-		}
-		if (c == ')' && paren > 0) {
-			paren--;
-			g_string_append_c(cur, c);
-			p++;
-			continue;
-		}
-
-		/* { ... } brace groups and ${ ... } parameter braces — track
-		 * so semicolons inside a brace group aren't split. */
-		if (c == '{') {
-			brace++;
-			g_string_append_c(cur, c);
-			p++;
-			continue;
-		}
-		if (c == '}' && brace > 0) {
-			brace--;
-			g_string_append_c(cur, c);
-			p++;
-			continue;
-		}
-
-		/* `;;` is the case terminator — do not split on it. */
-		if (c == ';' && p[1] == ';') {
-			g_string_append_c(cur, c);
-			g_string_append_c(cur, p[1]);
-			p += 2;
-			continue;
-		}
-
-		/* Top-level single ';' splits. */
-		if (c == ';' && paren == 0 && bracket == 0 && brace == 0) {
-			g_ptr_array_add(parts, g_string_free(cur, FALSE));
-			cur = g_string_new(NULL);
-			p++;
-			continue;
-		}
-
-		g_string_append_c(cur, c);
-		p++;
+		pending = *end == '&' ? STMT_OP_AND :
+		          *end == '|' ? STMT_OP_OR : STMT_OP_SEQ;
+		p = end + (pending == STMT_OP_SEQ ? 1 : 2);
 	}
 
-	g_ptr_array_add(parts, g_string_free(cur, FALSE));
-	g_ptr_array_add(parts, NULL);
-
-	return (gchar **)g_ptr_array_free(parts, FALSE);
+	if (parts->len == 1 &&
+	    strcmp(g_array_index(parts, Statement, 0).text, line) == 0) {
+		g_free(g_array_index(parts, Statement, 0).text);
+		g_array_unref(parts);
+		return NULL;
+	}
+	return parts;
 }
 
 /*
@@ -4803,9 +4227,7 @@ try_brace_group(BaconShell  *self,
 {
 	const gchar *p;
 	const gchar *close;
-	gchar *body;
-	gchar **cmds;
-	gint i;
+	g_autofree gchar *body = NULL;
 
 	p = text;
 	while (*p == ' ' || *p == '\t') p++;
@@ -4818,36 +4240,14 @@ try_brace_group(BaconShell  *self,
 		return FALSE;
 
 	/* Find the matching '}' */
-	close = find_matching_brace(p + 1);
+	close = find_in_list(p + 1, "}");
 	if (close == NULL)
 		return FALSE;
 
 	/* Extract the body between { and } */
 	body = g_strndup(p + 1, (gsize)(close - (p + 1)));
 
-	/* Split on top-level ';' and newlines, execute each */
-	cmds = split_top_level_semicolons(body);
-	g_free(body);
-
-	*exit_code = 0;
-	for (i = 0; cmds[i] != NULL; i++) {
-		gchar *cmd;
-
-		cmd = g_strstrip(g_strdup(cmds[i]));
-		if (cmd[0] != '\0' && cmd[0] != '#')
-			*exit_code = bacon_shell_execute_line(self, cmd);
-		g_free(cmd);
-
-		/* Respect break/continue/return */
-		if (bacon_return_is_requested())
-			break;
-		if (bacon_break_get_level() > 0)
-			break;
-		if (bacon_continue_get_level() > 0)
-			break;
-	}
-
-	g_strfreev(cmds);
+	*exit_code = bacon_shell_execute_line(self, body);
 	return TRUE;
 }
 
@@ -5010,7 +4410,6 @@ try_subshell_group(BaconShell  *self,
 	const gchar *close;
 	const gchar *suffix;
 	gchar *body;
-	gchar **cmds;
 	pid_t pid;
 	int status;
 
@@ -5022,9 +4421,10 @@ try_subshell_group(BaconShell  *self,
 		return FALSE;
 
 	/* Find the matching ')' */
-	close = find_matching_paren(p + 1);
+	close = bacon_scan_compound(p, NULL);
 	if (close == NULL)
 		return FALSE;
+	close--;
 
 	/* Extract the body between ( and ) */
 	body = g_strndup(p + 1, (gsize)(close - (p + 1)));
@@ -5043,25 +4443,12 @@ try_subshell_group(BaconShell  *self,
 	if (pid == 0) {
 		/* Child: apply outer redirections, then execute body */
 		gint child_exit;
-		gint i;
 
 		/* Apply redirections from text after ) */
 		apply_subshell_redirections(suffix);
 
-		cmds = split_top_level_semicolons(body);
-		g_free(body);
-
-		child_exit = 0;
-		for (i = 0; cmds[i] != NULL; i++) {
-			gchar *cmd;
-
-			cmd = g_strstrip(g_strdup(cmds[i]));
-			if (cmd[0] != '\0' && cmd[0] != '#')
-				child_exit = bacon_shell_execute_line(self, cmd);
-			g_free(cmd);
-		}
-
-		g_strfreev(cmds);
+		child_exit = bacon_shell_execute_line(self, body);
+		fflush(NULL);
 		_exit(child_exit);
 	}
 
@@ -5255,45 +4642,21 @@ try_coproc_command(BaconShell  *self,
 /**
  * needs_compound_continuation:
  *
- * Returns TRUE if the text starts a compound command that is not
- * yet terminated (missing fi/done/esac/}).
+ * Returns TRUE if the text holds a compound command that is not yet
+ * terminated (missing fi/done/esac/}), first in it or not.
  */
 static gboolean
 needs_compound_continuation(const gchar *text)
 {
-    const gchar *p;
+	const gchar *p = text;
+	gboolean open = FALSE;
 
-    p = text;
-    while (*p == ' ' || *p == '\t') p++;
-
-    if (strncmp(p, "if ", 3) == 0 || strncmp(p, "if\t", 3) == 0) {
-        return (find_matching_keyword(p + 2, "if", "fi") == NULL);
-    }
-    if (strncmp(p, "for ", 4) == 0 || strncmp(p, "for\t", 4) == 0) {
-        return (find_matching_keyword(p + 3, "for", "done") == NULL);
-    }
-    if (strncmp(p, "while ", 6) == 0 || strncmp(p, "while\t", 6) == 0) {
-        return (find_matching_keyword(p + 5, "while", "done") == NULL);
-    }
-    if (strncmp(p, "until ", 6) == 0 || strncmp(p, "until\t", 6) == 0) {
-        return (find_matching_keyword(p + 5, "until", "done") == NULL);
-    }
-    if (strncmp(p, "case ", 5) == 0 || strncmp(p, "case\t", 5) == 0) {
-        return (find_keyword(p + 4, "esac") == NULL);
-    }
-
-    /* Brace group: { ... } */
-    if (*p == '{' && (*(p + 1) == ' ' || *(p + 1) == '\t' ||
-        *(p + 1) == '\n' || *(p + 1) == ';')) {
-        return (find_matching_brace(p + 1) == NULL);
-    }
-
-    /* Subshell group: ( ... ) */
-    if (*p == '(') {
-        return (find_matching_paren(p + 1) == NULL);
-    }
-
-    return FALSE;
+	while (*p != '\0' && !open) {
+		p = bacon_scan_statement(p, &open);
+		if (*p != '\0')
+			p += *p == '&' || *p == '|' ? 2 : 1;
+	}
+	return open;
 }
 
 /**
@@ -5337,8 +4700,10 @@ try_compound_command(BaconShell  *self,
 
         expr_start = p + 2;
         /* Find closing )) */
-        expr_end = strstr(expr_start, "))");
-        if (expr_end != NULL) {
+        expr_end = bacon_scan_compound(p, NULL);
+        if (expr_end != NULL)
+            expr_end -= strlen("))");
+        if (expr_end != NULL && *expr_end == ')' && expr_end >= expr_start) {
             BaconShellPrivate *priv;
 
             priv = bacon_shell_get_instance_private(self);
@@ -5903,19 +5268,6 @@ bacon_shell_execute_line(BaconShell   *self,
         }
     }
 
-    /* Check for compound commands BEFORE variable expansion.
-     * Loop bodies (for/while/until) contain $VAR references that must
-     * be expanded per-iteration, not before the loop runs. */
-    {
-        gint compound_exit;
-
-        if (try_compound_command(self, expanded, &compound_exit)) {
-            priv->last_exit_code = compound_exit;
-            g_free(expanded);
-            return compound_exit;
-        }
-    }
-
     /*
      * Split a multi-statement line and run each statement separately.
      *
@@ -5927,8 +5279,10 @@ bacon_shell_execute_line(BaconShell   *self,
      * detection -- gives each statement its own expansion at its own
      * execution time, which is what every other shell does.
      *
-     * A compound construct is copied whole by the splitter, so its
-     * internal `;` stays with it.
+     * A newline separates as `;` does.  The body of a compound construct
+     * of several lines was one text to expand, so an assignment on one
+     * line was not seen by the next (VENTURE #1014).  A construct is one
+     * statement whole, and its body is split when it runs.
      *
      * C is skipped entirely. A C region's statements are separated by
      * `;` too, and splitting them sends each fragment off to its own
@@ -5936,7 +5290,8 @@ bacon_shell_execute_line(BaconShell   *self,
      * on the next. C lines are detected further down and handed to the
      * compiler as a unit.
      */
-    if (!looks_like_c(expanded)) {
+    if (!looks_like_c(expanded) ||
+        bacon_scan_compound(expanded + strspn(expanded, " \t\n"), NULL) != NULL) {
         GArray *stmts;
 
         stmts = split_top_level_statements(expanded);
@@ -5945,7 +5300,7 @@ bacon_shell_execute_line(BaconShell   *self,
          * Safety net: if any fragment begins with a keyword that can
          * only continue a compound (do, done, then, fi, elif, else,
          * esac), the split tore a construct apart -- most likely an
-         * unterminated one that compound_span_end() could not resolve.
+         * unterminated one that the scanner could not resolve.
          * Abandon the split and let the whole line take its old path.
          */
         if (stmts != NULL) {
@@ -5962,7 +5317,7 @@ bacon_shell_execute_line(BaconShell   *self,
 					body++;
 				/* Validate simple-command tails without expanding them.
 				 * Compound bodies are validated by their own parser. */
-				if (*body != '\0' && compound_span_end(body) == NULL) {
+				if (*body != '\0' && bacon_scan_compound(body, NULL) == NULL) {
 					g_autofree gchar *masked = mask_substitutions(body);
 
 					syntax_tokens = bacon_parser_tokenize(priv->parser, masked);
@@ -6056,7 +5411,12 @@ bacon_shell_execute_line(BaconShell   *self,
 
                 rc = bacon_shell_execute_line(self, body);
 
-                if (!priv->running)
+                if (!priv->running || bacon_return_is_requested())
+                    break;
+                /* What is left of a loop's body is not run. */
+                if (priv->loop_depth > 0 &&
+                    (bacon_break_get_level() > 0 ||
+                     bacon_continue_get_level() > 0))
                     break;
             }
 
@@ -6071,6 +5431,19 @@ bacon_shell_execute_line(BaconShell   *self,
             g_free(expanded);
             priv->last_exit_code = rc;
             return rc;
+        }
+    }
+
+    /* Check for compound commands BEFORE variable expansion.
+     * Loop bodies (for/while/until) contain $VAR references that must
+     * be expanded per-iteration, not before the loop runs. */
+    {
+        gint compound_exit;
+
+        if (try_compound_command(self, expanded, &compound_exit)) {
+            priv->last_exit_code = compound_exit;
+            g_free(expanded);
+            return compound_exit;
         }
     }
 
@@ -6304,6 +5677,7 @@ parse_expanded:
                         const gchar *saved_argc_str;
                         gchar *saved_argc;
                         gchar argc_buf[16];
+                        guint saved_loops;
 
                         new_argc = argv->len - 1;
 
@@ -6344,8 +5718,14 @@ parse_expanded:
                                 g_ptr_array_index(argv, ai));
                         }
 
+                        /* `break` in here is not for the caller's loop. */
+                        saved_loops = priv->loop_depth;
+                        priv->loop_depth = 0;
                         last_exit = bacon_shell_execute_line(self,
                                                               func_body);
+                        priv->loop_depth = saved_loops;
+                        bacon_break_clear();
+                        bacon_continue_clear();
                         /* Handle return builtin */
                         if (bacon_return_is_requested()) {
                             last_exit = bacon_return_get_value();
@@ -7598,6 +6978,7 @@ static gboolean
 starts_shell_compound(const gchar *text)
 {
     const gchar *p;
+    const gchar *name_end;
 
     p = text;
     while (*p == ' ' || *p == '\t')
@@ -7607,8 +6988,20 @@ starts_shell_compound(const gchar *text)
         strncmp(p, "for ", 4) != 0 && strncmp(p, "for\t", 4) != 0 &&
         strncmp(p, "while ", 6) != 0 && strncmp(p, "while\t", 6) != 0 &&
         strncmp(p, "until ", 6) != 0 && strncmp(p, "until\t", 6) != 0 &&
-        strncmp(p, "case ", 5) != 0 && strncmp(p, "case\t", 5) != 0)
-        return FALSE;
+        strncmp(p, "case ", 5) != 0 && strncmp(p, "case\t", 5) != 0 &&
+        strncmp(p, "function ", 9) != 0) {
+        /* name() { is a function; with no type before it, not C's */
+        name_end = p + strspn(p, G_CSET_A_2_Z G_CSET_a_2_z G_CSET_DIGITS "_");
+        if (name_end == p)
+            return FALSE;
+        name_end += strspn(name_end, " \t");
+        if (!g_str_has_prefix(name_end, "()"))
+            return FALSE;
+        name_end += 2;
+        name_end += strspn(name_end, " \t");
+        if (*name_end != '{')
+            return FALSE;
+    }
 
     return needs_compound_continuation(p);
 }
@@ -7778,7 +7171,7 @@ bacon_shell_execute_lines(BaconShell  *self,
             if (*lp == '{' && (*(lp + 1) == ' ' || *(lp + 1) == '\t' ||
                 *(lp + 1) == '\n' || *(lp + 1) == ';'))
             {
-                if (find_matching_brace(lp + 1) != NULL) {
+                if (bacon_scan_brace(lp + 1) != NULL) {
                     /* Complete brace group — execute as shell */
                     if (c_accum != NULL) {
                         flush_c_region(self, c_accum);
@@ -7792,7 +7185,7 @@ bacon_shell_execute_lines(BaconShell  *self,
             }
 
             /* Subshell group ( ... ) */
-            if (*lp == '(' && find_matching_paren(lp + 1) != NULL) {
+            if (*lp == '(' && bacon_scan_paren(lp + 1) != NULL) {
                 if (c_accum != NULL) {
                     flush_c_region(self, c_accum);
                     g_string_free(c_accum, TRUE);
@@ -7891,6 +7284,13 @@ bacon_shell_execute_lines(BaconShell  *self,
             g_string_free(c_accum, TRUE);
             c_accum = NULL;
             brace_depth = 0;
+        }
+
+        /* A compound command that is not the first thing on its line, or
+         * a subshell, goes on in the lines after it too. */
+        if (needs_compound_continuation(line)) {
+            shell_accum = g_string_new(line);
+            continue;
         }
 
         /* Check for heredoc: collect body from subsequent lines.  A line

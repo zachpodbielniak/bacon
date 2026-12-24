@@ -42,6 +42,10 @@ This audit follows command input through completion, shell/C selection, statemen
 | Literal redirection targets | A filename such as ='&1'= was confused with descriptor duplication | The operator determines whether the target denotes a descriptor or a file |
 | Redirection-only commands | =>file= had no executable stage | A no-op stage applies the redirection |
 | Invalid input | Missing targets, dangling pipes and unterminated quotes could still execute | The parser rejects these inputs with status 2 and an error on stderr; missing list operands are checked before list execution |
+| Lists of several lines | The body of a loop, function, =if=, =case= or group was one text to expand, so an assignment on one line was not seen by the next | A newline separates commands as =;= does, and each is expanded when it runs |
+| After a compound command | What followed =fi=, =done=, =esac=, =]]=, =)= or =}= on the same line or the next was dropped | The compound command is one statement and what follows is another |
+| Nested compound commands | =done=, =fi= and =esac= were matched by counting one keyword, so a nested loop, or =echo done=, ended the outer one | =bacon-scan.c= steps over a nested command whole and reads a reserved word only where a command may start |
+| =break= and =continue= | The rest of the body ran on, and =continue 2= stayed in the inner loop | The rest of the list is not run, and what is left of a level goes to the loop around |
 | Test coverage | =test-parser.c= implemented its own substitute lexer and expanders | Its existing assertions now call production APIs |
 
 * Architectural findings
@@ -66,6 +70,9 @@ These are not claims of Bash parity. The wider language implementation still nee
 - Completion handles escaped, single-quoted, double-quoted and mixed filename prefixes, but is not a complete implementation of Bash =COMP_WORDBREAKS=, backtick command contexts or every compound-command context. Bash providers retain their own candidate-generation limits.
 - C type names and shell command names can still collide. Full ambiguity resolution needs namespace-aware policy across script, interactive and completion paths.
 - Compound commands have separate parsing and redirection paths. Full syntax validation, dynamic descriptor words, Bash's complete redirection grammar and expansion timing across pipelines are not certified by the simple-command tests.
+- A script file is read a line at a time: the lines of an open compound command are gathered, but not those of a quote, a =$( )=, a list operator, a pipe or a trailing backslash that goes on to the next line outside one.  A line that is only ={= starts C there.
+- Under =set -e= a failing condition, or a command before =&&= or =||=, ends the shell; bash ignores it there.
+- A pipe, a =&= or a redirection after =done=, =fi=, =esac= or =}= is ignored.
 - Assignment-value expansion and adjacent expansions still use a serialized-word representation rather than a complete Bash word AST; the splitting regressions do not certify all array contexts. In =a=1 b=$a= every value is expanded before the first is assigned.
 - =[[ ]]= still expands its text before splitting it into operands, so a quote or operator in a value is read as part of the expression.
 

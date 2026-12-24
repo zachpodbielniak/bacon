@@ -77,9 +77,7 @@ AST for: "(echo sub); echo after"
       argv: "echo" "after"
 #+end_example
 
-The AST is correct, but see the matching entry in *Divergences from bash* — several compound-command handlers intercept the *whole*
-line before this splitting ever happens, and the second pipeline in a
-case like this is silently never run.
+A newline separates statements as =;= does.
 
 * Quoting
 
@@ -205,7 +203,7 @@ c
 
 ** Expansion happens per statement
 
-A line holding several statements is split at top-level =;=, =&&= and
+A text holding several statements is split at top-level newlines, =;=, =&&= and
 =||= *before* expansion, and each statement is then expanded immediately
 before it runs. A later statement therefore sees what an earlier one
 did --- a =cd=, an =export=, an assignment:
@@ -230,10 +228,16 @@ Two details of the split are worth knowing:
   are not statement boundaries, and =;;= is left alone for =case=. A
   single =|= (pipe) or =&= (background) is not a split point either ---
   only the doubled forms.
-- A line containing a compound keyword (=if=, =for=, =while=, =until=,
-  =case=, =do=, =done=, ...) is *not* split, because those constructs own
-  their internal =;= and are handled by the compound-command path
-  before this point. =for i in 1 2; do echo $i; done= is one statement.
+- A compound command (=if=, =for=, =while=, =until=, =case=, =[[ ]]=, =(( ))=, ={ }=, =( )=, a function definition) is one statement with everything in it. What follows it is the next statement, and its body is split and expanded the same way when it runs, whether it is on one line or on many:
+
+#+begin_example
+$ bacon --norc -c 'for i in 1 2; do
+x=$i
+echo $x
+done'
+1
+2
+#+end_example
 
 Within a single simple command, expansion still happens once, which is
 what you want: =echo $a $b= expands both from the same state.
@@ -778,9 +782,7 @@ All forms below are implemented as dedicated single-string handlers in
 =bacon-shell.c= (=try_if_command=, =try_for_command=,
 =try_while_command=, =try_case_command=, function-definition
 detection), dispatched from =try_compound_command()= *before* variable
-expansion. Each is verified to work correctly when written on **one
-physical line** with =;= separating clauses — see the important caveat
-below about multi-line scripts, under *Divergences from bash*.
+expansion. Clauses may be separated by =;= or by newlines, and constructs nest in any combination. Reserved words are read only where a command may start, so =echo done= in a loop is an argument.
 
 ** if / elif / else
 
@@ -809,7 +811,7 @@ $ bacon --norc -c 'x="a b"; for i in "$x" $x; do echo "[$i]"; done'
 [b]
 #+end_example
 
-C-style =for ((i=0;i<3;i++))= is **not implemented** — see *Arithmetic: $(( ))*.
+C-style =for ((i=0;i<3;i+=1))= works too; =i++= does not, see *Arithmetic: $(( ))*.
 
 ** while / until
 
@@ -823,10 +825,6 @@ w0
 w1
 w2
 #+end_example
-
-(Written as one physical line for the loop, per the caveat above —
-writing =while=/=do=/=done= across separate physical lines in a script
-file does not work; see below.)
 
 ** case, with glob patterns and =|= alternation
 
@@ -866,36 +864,13 @@ most common use of =case=, until fixed.**
 
 ** break / continue
 
-Both are implemented and correctly decrement a nesting-level counter
-(=bacon_break_get_level()=/=bacon_continue_get_level()=) checked after
-each loop-body execution. In isolation (loop body with *no* nested
-=if=) they work:
+The rest of the body is not run, however deep in =if= or lists the command stands, and =break N= and =continue N= reach the Nth loop around. In a function they do not reach the loop of the caller.
 
 #+begin_example
-$ bacon --norc -c 'for i in 1 2 3; do echo i=$i; done'
+$ bacon --norc -c 'for i in 1 2 3; do if [ $i -eq 2 ]; then continue; fi; echo i=$i; done'
 i=1
-i=2
 i=3
 #+end_example
-
-*Bug:* nesting an =if=/=fi= inside a =for=/=while= body **on the same
-line** breaks the loop body entirely — not just the =if= but *every*
-statement in the body, including ones textually before the =if= and
-ones that would run on iterations where the =if='s condition never
-holds:
-
-#+begin_example
-$ bacon --norc -c 'for i in 1 2 3; do if [ $i -eq 2 ]; then echo two; fi; echo i=$i; done'
-two
-#+end_example
-Expected (bash) output is four lines (=i=1=, =two=, =i=2=, =i=3=); bacon
-prints only =two= once. This reproduces with plain =if= (no
-=break=/=continue= involved) and is presumably a keyword-boundary
-mismatch in the body/condition extraction when an inner compound
-command shares the outer one's structure. **Avoid nesting =if= inside a
-single-line =for=/=while= body until this is fixed** — put the
-conditional logic in a separate statement chain, or factor it into a
-shell function, instead.
 
 ** Shell functions
 
@@ -951,13 +926,7 @@ $ bacon --norc -c '[[ 1 -lt 2 && 2 -lt 3 ]] && echo both'
 both
 #+end_example
 
-=(warning: the trailing =&& echo ...= above only ran because the whole
-=[[ ]] && echo= is one statement handed as-is to
-=try_double_bracket_test()=, and it happens to work when the =&&= is
-*inside* the brackets. See the next section for the case where =&&=
-follows the *closing* =]]=, which is broken.)=
-
-=BASH_REMATCH= after ==~= regex matching is populated correctly, verified via a script (avoiding the =[[ ]] && ...= top-level-chaining bug below):
+=BASH_REMATCH= after ==~= regex matching is populated:
 
 #+begin_example
 $ cat > /tmp/re.sh <<'EOF'
@@ -967,28 +936,6 @@ EOF
 $ bacon --norc /tmp/re.sh
 abc123 / abc / 123
 #+end_example
-
-** Bug: =[[ ]]= consumes the whole line, discarding anything chained after the closing =]]=
-
-=try_double_bracket_test()= parses text between the first =[[= and the
-first =]]=, evaluates it, sets =*exit_code=, and returns =TRUE=
-*unconditionally* — any text after the closing =]]= other than a
-redirection is simply never examined or executed
-(=bacon-shell.c:3796-3838=, no re-entry into pipeline dispatch for a
-trailing =&&=/=||=/=;=). This means =[[ ]] && cmd= and =[[ ]] || cmd=,
-written as a top-level statement, silently drop the =cmd=:
-
-#+begin_example
-$ bacon --norc -c '[[ 5 -lt 2 ]] || echo no2'; echo "exit:$?"
-exit:1
-#+end_example
-=[[ 5 -lt 2 ]]= is false, so bash's =||= would run =echo no2=; bacon
-just reports the bracket test's own exit status and never runs the
-right-hand side. Putting the test inside =if [[ ... ]]; then ...; fi=
-works fine (the surrounding =if= handler extracts just the condition
-text and hands it to =[[ ]]= cleanly, with nothing trailing) — that is
-the safe pattern to use instead of chaining =&&=/=||= directly off a
-top-level =[[ ]]=.
 
 * Subshells and Brace Groups
 
@@ -1004,15 +951,7 @@ $ bacon --norc -c '(cd /tmp; pwd)'
 /tmp
 #+end_example
 
-Text after the closing =)= is parsed *only* as redirections
-(=apply_subshell_redirections(suffix)=, =bacon-shell.c:4349=), the same
-"whole line consumed" pattern as =[[ ]]= and assignments above:
-
-#+begin_example
-$ bacon --norc -c '(echo sub); echo after'
-sub
-#+end_example
-=echo after= never runs — see *Divergences from bash*.
+Redirections after the closing =)= apply to the subshell.
 
 ** Brace groups: ={ cmd1; cmd2; }=
 
@@ -1159,58 +1098,9 @@ depending on it in a script.
 A consolidated list of everything above, roughly in order of how often
 it will bite:
 
-1. **Compound commands silently discard everything chained after them on
-   the same line.** This is a repeated pattern across several
-   independent handlers, all dispatched from =try_compound_command()=
-   over the *whole* input line before it is ever split by
-   =;=/=&&=/=||=:
-   - A variable/array assignment at the start of a line consumes
-     everything to the end of the line as its value (documented in
-     CLAUDE.md for =FOO=bar cmd=, but broader than that): =x=5; echo
-     hi= runs *nothing* — not even the assignment visibly, and =echo
-     hi= never executes (=try_variable_assignment()=,
-     =bacon-shell.c:875= — =strip_shell_value()= reads to the end of
-     the string with no stop at =;=/=&&=/=||=/=&=).
-   - =arr=(a b c); echo ${arr[@]}= — same: the array-literal parser
-     stops correctly at the first =)=, but the function unconditionally
-     returns =TRUE= and the =; echo ...= tail is dropped.
-   - =[[ expr ]] && cmd= / =[[ expr ]] || cmd= at the top level: the
-     bracket test is evaluated, =cmd= never runs (works fine as an
-     =if= condition, since there is nothing trailing there).
-   - =( cmd ); more= — text after the subshell's closing =)= is parsed
-     only as redirections; =more= never runs.
-   Reliable workaround: put only *one* statement per line when that
-   statement is an assignment, a =[[ ]]= test, or a subshell group; if
-   you need to chain, write it as =if [[ ... ]]; then cmd; fi= or put
-   the follow-up command on its own line/statement instead of chaining
-   with =;=/=&&=/=||= directly off the construct.
+1. *(Fixed.)* What followed a compound command, a =[[ ]]= test, a subshell or an assignment on the same line was dropped. Each is a statement of its own now. A pipe, a =&= or a redirection after =done=, =fi=, =esac= or =}= is still ignored.
 
-2. **Compound commands do not span multiple lines in script files.**
-   =bacon_shell_source_file()= / =bacon_shell_execute_lines()= split a
-   script on =\n= and feed each line to =bacon_shell_execute_line()=
-   *individually* (=bacon-shell.c:6226-6560=) — there is no
-   accumulation of a multi-line =if=/=for=/=while=/=case=/function body
-   into one string the way the interactive REPL does (REPL-only
-   accumulation logic: =needs_compound_continuation()= used at
-   =bacon-shell.c:6076-6095=, but *not* wired into the script-file
-   path). The result: README.org's own multi-line examples
-   (=if ... then ... fi= spread across several lines) do not execute
-   as scripts — each keyword line is looked up as a command and fails:
-   #+begin_example
-   $ printf 'if test -f /etc/hostname; then\n    echo exists\nfi\n' > /tmp/x.sh
-   $ bacon --norc /tmp/x.sh
-   bacon: command not found: if
-   ...
-   bacon: command not found: fi
-   ...
-   #+end_example
-   The single-line form (=if ...; then ...; fi= all on one line) works
-   correctly in both scripts and =-c=. Passing a multi-line compound as
-   a single string to =-c= *also* works (the whole =-c= argument is one
-   =execute_line()= call). **Practical rule: in a =.strip= script file,
-   write every =if=/=for=/=while=/=until=/=case=/function body as a
-   single physical line with =;= separating clauses — do not spread
-   =do=/=then=/=fi=/=done=/=esac= across separate lines.**
+2. *(Fixed.)* Compound commands and function definitions may span lines in a script file, and each line of a body is expanded when it runs. A line that is only ={= starts a C block there, not a brace group.
 
 3. *(Fixed.)* Expansion used to run once over the whole
    multi-statement line before any of it executed, so a later statement
@@ -1223,9 +1113,7 @@ it will bite:
    is expanded and unquoted before matching. A quoted *pattern* is still
    compared with its quotes.
 
-5. **Nesting an =if= inside a single-line =for=/=while= body breaks the
-   whole loop body**, not just the nested =if= — see *break / continue*
-   above.
+5. *(Fixed.)* Compound commands nest in any combination.
 
 6. **=${VAR:?message}=** does not error on an unset variable; it
    silently expands to empty.
@@ -1260,8 +1148,7 @@ it will bite:
 14. **=pipefail=** did not change the observed exit status of a failing
     pipeline in this build — verify independently before relying on it.
 
-15. **C-style =for ((...))=** is not implemented; only the word-list
-    =for VAR in LIST= form exists.
+15. **=++= and =--=** are not implemented in arithmetic, so =for ((i=0;i<3;i++))= never ends; write =i+=1=.
 
 16. **=[!...]=** bracket-negation syntax in globs produces a garbled
     result; use =[^...]= instead (fnmatch's negation form, which works

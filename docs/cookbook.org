@@ -49,8 +49,7 @@ Concretely, bacon is worth reaching for over bash or Python when:
 Where bash or Python still win, honestly: see [[*When NOT to use bacon]] at
 the end. This document does not oversell bacon — several capabilities
 documented in the source comments --- piping into a module command
-(=echo ... | from-json=) and multi-line shell control flow in a script
-file --- are still broken in this build, and are called out explicitly
+(=echo ... | from-json=) --- are still broken in this build, and are called out explicitly
 below with reproduction steps rather than hidden.
 
 * A guided tour of data/examples/
@@ -816,14 +815,11 @@ done waiting
 
 =jobs=, =wait=, =wait %N=, =kill %N=, =disown=, and =bg=/=fg= are all
 implemented (see =tests/test-job-runtime.c= for the exhaustive suite);
-use them from single-line command sequences given the multi-line
-control-flow limitation above.
+use them in a script as you would in bash.
 
 ** Heredoc-driven config generation
 
-Heredocs work correctly in a script file (multi-line heredoc *bodies*
-are fine — it's control-flow *keyword* lines that are the problem, not
-heredocs):
+Heredocs work correctly in a script file, outside a compound command:
 
 #+begin_src sh
 #!/usr/bin/env bacon
@@ -985,16 +981,7 @@ are populated for shell *function* calls only (confirmed: a script
 invoked as =bacon script.strip hello world= sees =$#=0= and empty
 =$1=/=$2= inside the script body). If your script needs argument
 parsing, wrap the body in a function and call it with literal arguments,
-which does populate positional parameters correctly — but keep the
-function body on the *same physical line* as its signature
-(=name() { body; }=, all one line); a function whose body is spread over
-several lines hits the same multi-line-parsing bug as =if=/=while=/=case=
-above and silently produces no output at all (confirmed while developing
-this example: splitting the =echo= onto its own line inside the braces
-made the whole call print nothing). Also confirmed: this only works from
-an actual script *file* — calling a function defined and invoked on the
-same =-c= command-line string produced no output either, for reasons not
-fully isolated during this pass; use a =.strip= file.
+which does populate positional parameters correctly.
 
 #+begin_src sh
 #!/usr/bin/env bacon
@@ -1008,10 +995,7 @@ parse_args hello world
 
 =getopts= is implemented and unit-tested
 (=tests/test-new-builtins-3.c=) against explicit =getopts optstring name
-[args]= invocations, but a real top-level =$@=-driven CLI parser loop
-(=while getopts "vn:" opt; do ... done=) hits the multi-line
-control-flow bug above and was not gotten working end to end during
-verification.
+[args]= invocations.
 
 ** Exit codes
 
@@ -1025,8 +1009,7 @@ the last stage unless =pipefail= is set (verified above).
 This is real, was actually run, and its output below is unedited. It
 backs up a directory of =.txt= files into a timestamped directory, using
 only patterns verified above: =set -eu -o pipefail= (split form), a C
-block instead of a for-loop glob (sidesteps both the glob-in-=for=
-limitation and the multi-line =while= issue), and an exported shell
+block instead of a for-loop glob, and an exported shell
 variable to hand a path from shell into the C block via =g_getenv=
 (plain, unexported shell variables are not visible to =g_getenv=,
 confirmed while developing this example — a first attempt without
@@ -1079,8 +1062,7 @@ backup dir: /tmp/backup-20260905-102054
 
 Notice this script deliberately avoids a shell =while= loop entirely
 (even a piped one-liner) — everything that needs to iterate goes through
-the C block, both to sidestep the multi-line control-flow bug and
-because it is genuinely the more natural bacon idiom for this kind of
+the C block, because it is the more natural bacon idiom for this kind of
 work.
 
 * When NOT to use bacon
@@ -1094,12 +1076,6 @@ work.
   groups used to be corrupted by brace expansion; that is fixed, but
   plain external =awk=/=jq= is still the better tool for that slice of
   a script.)
-- *You need real multi-line shell control flow* (=if=/=while=/=for=/=case=
-  spread across several lines, the way virtually every real shell script
-  is written) in a script file or piped input — this is currently broken
-  (see above). Everything works if compressed to one semicolon-joined
-  line, which is workable for small scripts but is a real ergonomic cost
-  for anything nontrivial, and is not how anyone naturally writes shell.
 - *You need the D-Bus, GObject-introspection, or HTTP-client modules*
   (=dbus=, =gi=, =http=) — all three are unreachable in this build due to
   the typo-correction shadowing bug above. Use =gdbus=/=busctl=,

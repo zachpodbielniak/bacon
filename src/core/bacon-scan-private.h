@@ -40,6 +40,23 @@ G_GNUC_INTERNAL gchar *bacon_scan_quote_subscripts (const gchar *text);
 
 G_GNUC_INTERNAL guint bacon_scan_count_assignments (const gchar *text);
 
+/* Where commands end, for the code that runs them one after another. */
+
+G_GNUC_INTERNAL const gchar *bacon_scan_compound (const gchar *p,
+                                                  gboolean    *open);
+
+G_GNUC_INTERNAL const gchar *bacon_scan_statement (const gchar *p,
+                                                   gboolean    *open);
+
+G_GNUC_INTERNAL const gchar *bacon_scan_until (const gchar        *p,
+                                               const gchar *const *words);
+
+G_GNUC_INTERNAL const gchar *bacon_scan_pattern (const gchar *p);
+
+G_GNUC_INTERNAL const gchar *bacon_scan_brace (const gchar *p);
+
+G_GNUC_INTERNAL const gchar *bacon_scan_test (const gchar *p);
+
 G_END_DECLS
 
 #endif /* BACON_SCAN_PRIVATE_H */

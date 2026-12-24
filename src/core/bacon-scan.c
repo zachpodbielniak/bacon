@@ -480,3 +480,455 @@ bacon_scan_count_assignments(const gchar *text)
 		p = bacon_scan_word(value);
 	}
 }
+
+/* Whether the word at @p is @word, unquoted and whole. */
+static gboolean
+at_word(const gchar *p, const gchar *word)
+{
+	gsize length = strlen(word);
+
+	return strncmp(p, word, length) == 0 &&
+	       (p[length] == '\0' || g_ascii_isspace(p[length]) ||
+	        strchr(";|&()<>", p[length]) != NULL);
+}
+
+/* The position of the next thing that is not a blank, a newline, a
+ * line joined to the next or a comment; @p starts a word. */
+static const gchar *
+skip_space(const gchar *p)
+{
+	for (;;) {
+		p += strspn(p, " \t\r\n");
+		if (*p == '\\' && p[1] == '\n')
+			p += 2;
+		else if (*p == '#')
+			p += strcspn(p, "\n");
+		else
+			return p;
+	}
+}
+
+static const gchar *scan_compound (const gchar *p, gboolean *open, guint depth);
+
+/*
+ * scan_list:
+ * @p: where a command may start
+ * @words: (nullable): what ends the list: reserved words, which count only
+ *   where a command may start, ")" and ";;"
+ * @statement: whether the operator after the first statement ends it too
+ * @open: (out): set when a compound command in the list is not closed
+ *
+ * A compound command is stepped over whole, so a word or an operator of
+ * one nested in the list is not taken for the list's own.
+ *
+ * Returns: (nullable): the position of what ended the list, the end of the
+ *   text for one that is only a statement, or NULL
+ */
+static const gchar *
+scan_list(
+	const gchar *p,
+	const gchar *const *words,
+	gboolean statement,
+	gboolean *open,
+	guint depth
+){
+	gboolean command = TRUE; /* a command may start here */
+	gboolean joined = FALSE; /* what follows a newline belongs to this */
+	gboolean word = TRUE;    /* a word starts here */
+
+	if (depth > SCAN_MAX_DEPTH) {
+		*open = TRUE;
+		return NULL;
+	}
+
+	while (*p != '\0') {
+		const gchar *end;
+		guint i;
+
+		if (*p == ' ' || *p == '\t' || *p == '\r') {
+			p++;
+			word = TRUE;
+			continue;
+		}
+		if (*p == '\\' && p[1] == '\n') {
+			p += 2;
+			continue;
+		}
+		if (*p == '#' && word) {
+			p += strcspn(p, "\n");
+			continue;
+		}
+		if (*p == '\n') {
+			if (statement && !joined)
+				return p;
+			p++;
+			command = word = TRUE;
+			continue;
+		}
+
+		/* The operators between commands. */
+		if (*p == ';' && (p[1] == ';' || p[1] == '&')) {
+			for (i = 0; words != NULL && words[i] != NULL; i++) {
+				if (strcmp(words[i], ";;") == 0)
+					return p;
+			}
+			p += p[1] == ';' && p[2] == '&' ? 3 : 2;
+			command = word = TRUE;
+			continue;
+		}
+		if (*p == ';' || (*p == '&' && p[1] == '&') || (*p == '|' && p[1] == '|')) {
+			if (statement)
+				return p;
+			p += *p == ';' ? 1 : 2;
+			command = word = TRUE;
+			continue;
+		}
+		if (*p == '|') {
+			p += p[1] == '&' ? 2 : 1;
+			command = joined = word = TRUE;
+			continue;
+		}
+		if (*p == '<' || *p == '>' || (*p == '&' && p[1] == '>')) {
+			p += strspn(p, "<>&");
+			command = joined = FALSE;
+			word = TRUE;
+			continue;
+		}
+		if (*p == '&') {
+			p++;
+			command = word = TRUE;
+			joined = FALSE;
+			continue;
+		}
+
+		if (command && word) {
+			static const gchar *const leads[] = {
+				"!", "time", "then", "do", "else", "elif", NULL
+			};
+
+			for (i = 0; words != NULL && words[i] != NULL; i++) {
+				if (at_word(p, words[i]))
+					return p;
+			}
+			for (i = 0; leads[i] != NULL; i++) {
+				if (at_word(p, leads[i]))
+					break;
+			}
+			if (leads[i] != NULL) {
+				p += strlen(leads[i]);
+				joined = FALSE;
+				continue;
+			}
+			if (at_word(p, "coproc")) {
+				/* a name may stand before the compound command */
+				const gchar *name = skip_space(p + strlen("coproc"));
+
+				p = name;
+				end = skip_space(name + strspn(name, G_CSET_A_2_Z G_CSET_a_2_z
+				                               G_CSET_DIGITS "_"));
+				if (scan_compound(name, open, depth + 1) == NULL &&
+				    scan_compound(end, open, depth + 1) != NULL)
+					p = end;
+				*open = FALSE;
+				joined = FALSE;
+				if (*p != '\0')
+					continue;
+			}
+			end = scan_compound(p, open, depth + 1);
+			if (*open)
+				return NULL;
+			if (end != NULL) {
+				p = end;
+				joined = FALSE;
+				word = TRUE;
+				continue;
+			}
+		}
+
+		if (*p == ')') {
+			for (i = 0; words != NULL && words[i] != NULL; i++) {
+				if (strcmp(words[i], ")") == 0)
+					return p;
+			}
+			p++;
+			command = word = TRUE;
+			continue;
+		}
+
+		command = joined = word = FALSE;
+		if (*p == '\\' && p[1] != '\0')
+			p += 2;
+		else if (*p == '\'' || *p == '"')
+			p = bacon_scan_quoted(p);
+		else if ((end = bacon_scan_substitution(p, FALSE)) != NULL)
+			p = end;
+		else if (*p == '(' && (end = scan_paren(p + 1, depth)) != NULL)
+			p = end + 1; /* an array, or a pattern */
+		else if (*p == '{' && (end = bacon_scan_brace(p + 1)) != NULL)
+			p = end + 1; /* C given to a command, or a list to expand */
+		else
+			p++;
+	}
+
+	return statement ? p : NULL;
+}
+
+/* The position after the case command whose keyword is at @p. */
+static const gchar *
+scan_case(const gchar *p, gboolean *open, guint depth)
+{
+	static const gchar *const ends[] = { ";;", "esac", NULL };
+
+	*open = TRUE;
+	p = skip_space(p + strlen("case"));
+	p = skip_space(bacon_scan_word(p));
+	if (!at_word(p, "in"))
+		return NULL;
+
+	for (p = skip_space(p + strlen("in")); !at_word(p, "esac"); p = skip_space(p)) {
+		p = bacon_scan_pattern(p);
+		if (p == NULL)
+			return NULL;
+		*open = FALSE;
+		p = scan_list(p + 1, ends, FALSE, open, depth);
+		*open = TRUE;
+		if (p == NULL)
+			return NULL;
+		if (*p == ';')
+			p += p[1] == ';' && p[2] == '&' ? 3 : 2;
+	}
+	*open = FALSE;
+	return p + strlen("esac");
+}
+
+/*
+ * scan_compound:
+ *
+ * The body of bacon_scan_compound(), counting the nesting.
+ */
+static const gchar *
+scan_compound(const gchar *p, gboolean *open, guint depth)
+{
+	static const struct {
+		const gchar *open;
+		const gchar *close[2];
+	} kinds[] = {
+		{ "if",     { "fi", NULL } },
+		{ "for",    { "done", NULL } },
+		{ "while",  { "done", NULL } },
+		{ "until",  { "done", NULL } },
+		{ "select", { "done", NULL } },
+		{ "{",      { "}", NULL } }
+	};
+	static const gchar *const paren[] = { ")", NULL };
+	const gchar *end;
+	guint i;
+
+	*open = FALSE;
+	for (i = 0; i < G_N_ELEMENTS(kinds); i++) {
+		if (!at_word(p, kinds[i].open))
+			continue;
+		p = scan_list(p + strlen(kinds[i].open), kinds[i].close, FALSE,
+		              open, depth);
+		*open = p == NULL;
+		return p != NULL ? p + strlen(kinds[i].close[0]) : NULL;
+	}
+	if (at_word(p, "case"))
+		return scan_case(p, open, depth);
+
+	if (p[0] == '[' && p[1] == '[' && g_ascii_isspace(p[2])) {
+		end = bacon_scan_test(p + 2);
+		*open = end == NULL;
+		return end != NULL ? end + 2 : NULL;
+	}
+
+	if (p[0] == '(' && p[1] == '(') {
+		guint level = 0;
+
+		for (end = p + 2; *end != '\0'; end++) {
+			if (*end == '(')
+				level++;
+			else if (*end == ')' && level > 0)
+				level--;
+			else if (*end == ')' && end[1] == ')')
+				return end + 2;
+		}
+	}
+	if (*p == '(') {
+		end = scan_list(p + 1, paren, FALSE, open, depth);
+		*open = end == NULL;
+		return end != NULL ? end + 1 : NULL;
+	}
+
+	/* A function: name() { ... }, function name { ... } */
+	{
+		gboolean keyword = at_word(p, "function");
+
+		if (keyword)
+			p = skip_space(p + strlen("function"));
+		end = p + strspn(p, G_CSET_A_2_Z G_CSET_a_2_z G_CSET_DIGITS "_-.:");
+		if (end == p)
+			return NULL;
+		p = end + strspn(end, " \t");
+		if (*p == '(' && p[1 + strspn(p + 1, " \t")] == ')')
+			p = strchr(p, ')') + 1;
+		else if (!keyword)
+			return NULL;
+		p = skip_space(p);
+		if (*p == '\0') {
+			*open = TRUE;
+			return NULL;
+		}
+		return *p == '{' || *p == '(' ? scan_compound(p, open, depth + 1) : NULL;
+	}
+}
+
+/*
+ * bacon_scan_compound:
+ * @p: where a command starts
+ * @open: (out) (optional): whether one starts there and is not closed
+ *
+ * Returns: (nullable): the position after the compound command or function
+ *   definition starting at @p, or NULL
+ */
+const gchar *
+bacon_scan_compound(const gchar *p, gboolean *open)
+{
+	gboolean unclosed;
+	const gchar *end = scan_compound(p, &unclosed, 0);
+
+	if (open != NULL)
+		*open = unclosed;
+	return end;
+}
+
+/*
+ * bacon_scan_statement:
+ * @p: where a statement starts
+ * @open: (out): whether a compound command in it is not closed
+ *
+ * Returns: the position of the ";", "&&", "||" or newline that ends the
+ *   statement, or the end of the text
+ */
+const gchar *
+bacon_scan_statement(const gchar *p, gboolean *open)
+{
+	const gchar *end;
+
+	*open = FALSE;
+	end = scan_list(p, NULL, TRUE, open, 0);
+	return end != NULL ? end : p + strlen(p);
+}
+
+/*
+ * bacon_scan_until:
+ * @p: where a command may start
+ * @words: what to look for, as for a list
+ *
+ * Returns: (nullable): the position of the first of @words that belongs to
+ *   the list starting at @p and not to a command nested in it, or NULL
+ */
+const gchar *
+bacon_scan_until(const gchar *p, const gchar *const *words)
+{
+	gboolean open = FALSE;
+
+	return scan_list(p, words, FALSE, &open, 0);
+}
+
+/*
+ * bacon_scan_pattern:
+ * @p: the start of a pattern of a case command, or the "(" before it
+ *
+ * Returns: (nullable): the ")" that ends the pattern, or NULL
+ */
+const gchar *
+bacon_scan_pattern(const gchar *p)
+{
+	guint level = 0;
+
+	if (*p == '(')
+		p++;
+	while (*p != '\0') {
+		const gchar *end = bacon_scan_substitution(p, FALSE);
+
+		if (end != NULL)
+			p = end;
+		else if (*p == '\'' || *p == '"')
+			p = bacon_scan_quoted(p);
+		else if (*p == '\\' && p[1] != '\0')
+			p += 2;
+		else if (*p == ')' && level == 0)
+			return p;
+		else {
+			if (*p == '(')
+				level++;
+			else if (*p == ')')
+				level--;
+			p++;
+		}
+	}
+	return NULL;
+}
+
+/*
+ * bacon_scan_brace:
+ * @p: the position after an opening brace
+ *
+ * Returns: (nullable): the brace closing it, or NULL
+ */
+const gchar *
+bacon_scan_brace(const gchar *p)
+{
+	guint level = 0;
+
+	while (*p != '\0') {
+		const gchar *end = bacon_scan_substitution(p, FALSE);
+
+		if (end != NULL) {
+			p = end;
+			continue;
+		}
+		if (*p == '\'' || *p == '"') {
+			p = bacon_scan_quoted(p);
+			continue;
+		}
+		if (*p == '{')
+			level++;
+		else if (*p == '}' && level-- == 0)
+			return p;
+		p++;
+	}
+	return NULL;
+}
+
+/*
+ * bacon_scan_test:
+ * @p: the position after the "[[" of an extended test
+ *
+ * Only a word of its own closes the test: in "[[:space:]]" and in quotes
+ * the brackets belong to an operand.
+ *
+ * Returns: (nullable): the "]]" that closes it, or NULL
+ */
+const gchar *
+bacon_scan_test(const gchar *p)
+{
+	gboolean word = TRUE;
+
+	while (*p != '\0') {
+		const gchar *end;
+
+		if (word && at_word(p, "]]"))
+			return p;
+		word = g_ascii_isspace(*p);
+		end = bacon_scan_substitution(p, FALSE);
+		if (end != NULL)
+			p = end;
+		else if (*p == '\'' || *p == '"')
+			p = bacon_scan_quoted(p);
+		else
+			p += *p == '\\' && p[1] != '\0' ? 2 : 1;
+	}
+	return NULL;
+}

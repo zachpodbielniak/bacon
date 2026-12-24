@@ -131,7 +131,35 @@ static const ShellCase cases[] = {
 	{ "nested-comment", "echo \"$(echo a # it's )\n)\"; echo b" },
 	{ "nested-case", "echo \"$(case a in a) echo q;; esac)\" $(echo case in esac)" },
 	{ "nested-arithmetic", "echo $(( (1+2)*3 )) \"$((2*(3)))\"" },
-	{ "long-option", "cat --show-ends /dev/null; echo OK" }
+	{ "long-option", "cat --show-ends /dev/null; echo OK" },
+
+	/* Each command of a list is expanded when it runs, whatever stands
+	 * between them and wherever the list is. */
+	{ "lines", "x=1\ny=$x$x\n\n# note; echo WRONG\necho $y" },
+	{ "for-lines", "for i in 1 2\ndo\nx=$i\necho $x\ndone\necho end$x" },
+	{ "while-lines", "n=0\nwhile [ $n -lt 3 ]; do\nn=$((n+1))\nm=$n\necho $m\ndone" },
+	{ "until-lines", "n=2\nuntil [ $n -eq 0 ]; do\nn=$((n-1))\necho $n\ndone" },
+	{ "arithmetic-for-lines", "for ((i=0;i<3;i+=1)); do\nj=$((i*2))\necho $j\ndone" },
+	{ "if-lines", "if x=1\n[ $x = 2 ]\nthen\necho WRONG\nelif y=2\n[ $y = 2 ]\nthen\nz=3\necho $z\nelse\necho WRONG\nfi" },
+	{ "else-lines", "if false; then echo WRONG; else\nz=4\necho $z\nfi" },
+	{ "case-lines", "case b in\na) echo WRONG ;;\nb)\nq=1\ncase $q in\n1) echo inner ;;\nesac\necho outer$q\n;;\n*) echo WRONG ;;\nesac\necho end" },
+	{ "function-lines", "f() {\nx=$1\nif [ $x = a ]; then\nreturn 3\nfi\necho $x\n}\nf a\necho $?\nf b" },
+	{ "function-next-line", "f()\n{\necho $1\n}\nf a" },
+	{ "brace-lines", "x=1\n{\nx=2\necho $x\n}\necho $x" },
+	{ "subshell-lines", "x=1\n( x=2\necho $x )\necho $x" },
+	{ "nested-lines", "for i in 1 2; do\nif [ $i = 1 ]; then\nfor j in a b; do\nk=$i$j\necho $k\ndone\nfi\necho $i\ndone" },
+	{ "keyword-arguments", "for i in 1 do; do echo done $i; if echo then; then echo fi; fi; done" },
+	{ "quoted-lines", "for i in 1; do\nx='a\ndone\nb'\necho \"$x\"\ndone" },
+	{ "commented-lines", "for i in 1 2; do # it's one\n# done\nx=$i # done\necho $x\ndone" },
+	{ "operator-newline", "true &&\n\necho one\nfalse ||\n# note\necho two" },
+	{ "after-compound", "if true; then echo a; fi; echo b; { echo c; } && echo d; (exit 3) || echo e" },
+	{ "after-test", "[[ a == b ]] || echo no; [[ a == a ]] && echo yes" },
+	{ "break-lines", "for i in 1 2 3; do\nif [ $i = 2 ]; then\nbreak\nfi\necho $i\ndone\necho after" },
+	{ "continue-lines", "for i in 1 2 3; do\n[ $i = 2 ] && continue\necho $i\ndone" },
+	{ "outer-loop", "for i in 1 2; do for j in a b c; do [ $j = b ] && continue 2; echo $i$j; done; echo WRONG; done; for i in 1 2; do for j in a; do break 2; done; echo WRONG; done" },
+	{ "break-in-function", "f() { break 2>/dev/null; }; for i in 1 2; do f; echo $i; done" },
+	{ "exit-in-loop", "while true; do exit 5; done; echo WRONG" },
+	{ "data-is-not-a-line", "x='a\necho WRONG; echo WRONG'\nfor i in 1; do\ny=$x\necho \"$y\"\necho $y\ndone" },
 };
 
 /* Read a capture after flushing all C/GLib output. The shell runs with
@@ -206,6 +234,37 @@ compare_bash(gconstpointer data)
 	g_assert_cmpint(result, ==, WEXITSTATUS(status));
 	if (result == 0)
 		g_assert_cmpstr(actual_errors, ==, diagnostic);
+}
+
+/*
+ * The same through the reader of script files, which gathers the lines of
+ * a compound command itself.
+ */
+static void
+test_script_lines(void)
+{
+	static const gchar *const script =
+		"f() {\nx=$1\necho $x\n}\nf one\n"
+		"n=0; while [ $n -lt 2 ]; do\nn=$((n+1))\nif [ $n = 2 ]; then\n"
+		"y=$n\necho two$y\nfi\ndone\n( z=3\necho $z )\n";
+	g_autoptr(BaconShell) shell = bacon_shell_new(0);
+	g_auto(GStrv) lines = g_strsplit(script, "\n", -1);
+	g_autofree gchar *actual = NULL;
+	FILE *output = tmpfile();
+	gint saved_out;
+
+	g_assert_nonnull(output);
+	bacon_shell_register_default_builtins(shell);
+	fflush(NULL);
+	saved_out = dup(STDOUT_FILENO);
+	g_assert_cmpint(dup2(fileno(output), STDOUT_FILENO), >=, 0);
+	bacon_shell_execute_lines(shell, lines);
+	fflush(NULL);
+	g_assert_cmpint(dup2(saved_out, STDOUT_FILENO), >=, 0);
+	close(saved_out);
+	actual = read_capture(output);
+	fclose(output);
+	g_assert_cmpstr(actual, ==, "one\ntwo2\n3\n");
 }
 
 /* Use the production tokenizer, including the zero-length WORD tokens
@@ -308,6 +367,7 @@ main(int argc, char **argv)
 		g_autofree gchar *path = g_strconcat("/shell-compat/", cases[i].name, NULL);
 		g_test_add_data_func(path, &cases[i], compare_bash);
 	}
+	g_test_add_func("/shell-compat/script-lines", test_script_lines);
 	g_test_add_func("/shell-compat/real-tokenizer", test_real_tokenizer);
 	g_test_add_func("/shell-compat/discriminator", test_discriminator);
 	g_test_add_func("/shell-compat/quoted-parameters", test_quoted_parameters);
