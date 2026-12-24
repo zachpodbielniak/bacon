@@ -1636,7 +1636,8 @@ strip_shell_value(const gchar **pp, const gchar *end)
         if (*p == '"') {
             p++;
             while (p < end && *p != '"') {
-                if (*p == '\\' && (p + 1) < end) {
+                if (*p == '\\' && (p + 1) < end &&
+                    strchr("$`\"\\", p[1]) != NULL) {
                     p++;
                     g_string_append_c(val, *p);
                 } else {
@@ -1711,7 +1712,8 @@ parse_array_literal(const gchar *p, const gchar *end)
                 if (*p == '"') {
                     p++;
                     while (p < end && *p != '"') {
-                        if (*p == '\\' && (p + 1) < end) {
+                        if (*p == '\\' && (p + 1) < end &&
+                            strchr("$`\"\\", p[1]) != NULL) {
                             p++;
                             g_string_append_c(elem, *p);
                         } else {
@@ -5126,7 +5128,10 @@ execute_text(BaconShell *self, const gchar *text, gboolean typed)
     /* History expansion (before alias) */
     {
         gchar *hist_expanded;
-		g_autofree gchar *uncommented = strip_command_comments(text);
+		g_autofree gchar *decoded = bacon_parser_decode_ansi_c(text);
+		g_autofree gchar *uncommented = NULL;
+
+		uncommented = strip_command_comments(decoded != NULL ? decoded : text);
 
 		/* What a script, a function or a trap says is not typed: a "!"
 		 * there is itself, whatever was run before. */

@@ -444,7 +444,18 @@ static const ShellCase scripts[] = {
 	{ "here-expansions", "x='a  b'\ncat <<E\n$x ${x} $((1+1)) $(echo \"q  r\") `echo s` '$x' \"$x\"\nE\n" },
 	{ "here-join", "cat <<E\na\\\nb\nE\ncat <<'E'\na\\\nb\nE\n" },
 	{ "here-literal", "cat <<'E'\n\\$x \\\\ \\` `echo a` $(echo b) 'c' \"d\"\nE\n" },
-	{ "backtick-escapes", "echo `echo a\\\\\\\\b` \"`echo \\\"a  b\\\"`\" `echo \\`echo n\\``; x=`echo '\\$y'`; echo \"$x\"\n" }
+	{ "backtick-escapes", "echo `echo a\\\\\\\\b` \"`echo \\\"a  b\\\"`\" `echo \\`echo n\\``; x=`echo '\\$y'`; echo \"$x\"\n" },
+
+	/* An assignment is read as any word is */
+	{ "tilde-assignment", "HOME=/h; PATH_=~/bin:~:x~:~/c; echo $PATH_; x=~; echo $x; y=\"~/q\" z=\\~/q; echo $y $z\n" },
+	{ "tilde-export", "HOME=/h; export Q=~/z R=a:~/z; echo $Q $R; declare D=~/d; f() { local l=~/l; echo $l; }; f; echo $D\n" },
+	{ "tilde-word", "HOME=/h; echo ~ ~/a a~ \"~\" '~' a:~/b x=~/c --p=~/c ~:x; a=(~/x ~); echo ${a[@]}; (echo ~); echo ~;echo ~|cat\n" },
+	{ "tilde-list", "HOME=/h; for i in ~/a; do echo $i; done; case ~/a in ~/a) echo m;; esac; echo ${n:-~/d}\n" },
+	{ "ansi-assignment", "x=$'a\\tb'; echo \"$x\"; y=$'c\\nd'e z=$'it\\'s $x'; echo \"$y|$z\"; export Q=$'q\\tr'; echo \"$Q\"\n" },
+	{ "ansi-array", "a=($'p\\tq' r); echo \"${a[0]}|${#a[@]}\"; a[1]=$'s\\tt'; echo \"${a[1]}\"; declare -A m; m[$'k\\t1']=v; echo \"${m[$'k\\t1']}\"\n" },
+	{ "ansi-word", "echo $'a\\\\b' \"$'x'\" 'a$'b # $'c'\ncase $'a\\tb' in $'a\\tb') echo m;; esac\n" },
+	{ "ansi-prefix", "V=$'a\\tb' sh -c 'echo \"$V\"'; IFS=$'\\n'; x=$(printf 'a b\\nc'); set -- $x; echo $#\n" },
+	{ "quoted-value", "x=\"a\\zb\\$c\\\"d\\\\e\"; printf '%s\\n' \"$x\"; a=(\"c\\d\"); printf '%s\\n' \"${a[0]}\"\n" }
 };
 
 /* Read a capture after flushing all C/GLib output. The shell runs with

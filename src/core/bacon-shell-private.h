@@ -36,6 +36,22 @@ G_GNUC_INTERNAL void bacon_shell_report_expansion_error (BaconShell  *self,
                                                          const gchar *message,
                                                          gint         status);
 
+/* One in an expression.  As in bash it gives up the line and not the shell. */
+G_GNUC_INTERNAL void bacon_shell_report_arithmetic_error (BaconShell  *self,
+                                                          const gchar *expression,
+                                                          const gchar *message);
+
+/* Whether what is being expanded has had one. */
+G_GNUC_INTERNAL gboolean bacon_shell_has_expansion_error (BaconShell *self);
+
+/* Runs the text of `eval`: an error that gives up a line gives up one of
+ * this text, and what comes after the eval runs. */
+G_GNUC_INTERNAL gint bacon_shell_run_eval (BaconShell  *self,
+                                           const gchar *text);
+
+/* In bacon-parser.c. */
+G_GNUC_INTERNAL gchar *bacon_parser_decode_ansi_c (const gchar *text);
+
 /* Whether the commands being registered are the ones bacon itself has. */
 G_GNUC_INTERNAL void bacon_shell_set_registering_defaults (BaconShell *self,
                                                            gboolean    registering);

@@ -226,6 +226,66 @@ read_ansi_c_quoted(const gchar *p, const gchar *end, GString *out, gboolean *clo
 	return p;
 }
 
+/*
+ * bacon_parser_decode_ansi_c:
+ * @text: source that has not been expanded
+ *
+ * Writes each $'...' as the same text in '...'.  A word is read in several
+ * places, and an assignment was one that did not know the form: `x=$'a\tb'`
+ * was the text `$a\tb`.  Done first, no reader after it has to know it.
+ *
+ * Returns: (nullable) (transfer full): the text, or NULL when it has none
+ */
+gchar *
+bacon_parser_decode_ansi_c(const gchar *text)
+{
+	GString *out;
+	const gchar *end = text + strlen(text);
+	const gchar *p = text;
+
+	if (strstr(text, "$'") == NULL)
+		return NULL;
+
+	out = g_string_sized_new((gsize)(end - text));
+	while (*p != '\0') {
+		const gchar *next;
+
+		if (*p == '$' && p[1] == '\'') {
+			g_autoptr(GString) value = g_string_new(NULL);
+			gboolean closed;
+			const gchar *c;
+
+			next = read_ansi_c_quoted(p + 2, end, value, &closed);
+			if (closed) {
+				g_string_append_c(out, '\'');
+				for (c = value->str; *c != '\0'; c++) {
+					if (*c == '\'')
+						g_string_append(out, "'\\''");
+					else
+						g_string_append_c(out, *c);
+				}
+				g_string_append_c(out, '\'');
+				p = next;
+				continue;
+			}
+		}
+		/* What is quoted, and the source of a substitution, stays. */
+		next = bacon_scan_substitution(p, FALSE);
+		if (next == NULL && (*p == '\'' || *p == '"'))
+			next = bacon_scan_quoted(p);
+		else if (next == NULL && *p == '\\' && p[1] != '\0')
+			next = p + 2;
+		else if (next == NULL && *p == '#' &&
+		         (p == text || strchr(" \t\n;|&()<>", p[-1]) != NULL))
+			next = p + strcspn(p, "\n");
+		if (next == NULL)
+			next = p + 1;
+		g_string_append_len(out, p, (gssize)(next - p));
+		p = next;
+	}
+	return g_string_free(out, FALSE);
+}
+
 /**
  * read_double_quoted:
  * @p: pointer into the input (positioned after the opening ")
@@ -1169,6 +1229,7 @@ static gchar *
 expand_subscript(BaconParser *self, const gchar *bracket, BaconEnvironment *env)
 {
 	g_autofree gchar *source = NULL;
+	g_autofree gchar *decoded = NULL;
 	g_autofree gchar *quoted = NULL;
 	g_autofree gchar *expanded = NULL;
 	gchar *subscript = NULL;
@@ -1176,7 +1237,8 @@ expand_subscript(BaconParser *self, const gchar *bracket, BaconEnvironment *env)
 
 	/* as the target of an assignment, where nothing is split */
 	source = g_strdup_printf("a%.*s=", (gint)(end - bracket), bracket);
-	quoted = bacon_scan_quote_subscripts(source);
+	decoded = bacon_parser_decode_ansi_c(source);
+	quoted = bacon_scan_quote_subscripts(decoded != NULL ? decoded : source);
 	expanded = expand_variables_internal(self, quoted, env, TRUE);
 	if (bacon_scan_subscript(expanded + 1, &subscript) == NULL)
 		return g_strdup("");
@@ -3010,31 +3072,6 @@ bacon_parser_expand_shell_words(BaconParser *self, const gchar *text,
 	return expand_variables_internal(self, text, env, TRUE);
 }
 
-/**
- * expand_tilde_word:
- * @word: a single word that may start with '~'
- * @home: the user's home directory
- *
- * If @word starts with '~' followed by end-of-string or '/',
- * replace the '~' with @home.  Otherwise return a copy unchanged.
- */
-static gchar *
-expand_tilde_word(const gchar *word,
-                  const gchar *home)
-{
-    if (word[0] != '~')
-        return g_strdup(word);
-
-    if (word[1] == '\0')
-        return g_strdup(home);
-
-    if (word[1] == '/')
-        return g_strconcat(home, word + 1, NULL);
-
-    /* ~user form — not implemented yet, pass through */
-    return g_strdup(word);
-}
-
 gchar *
 bacon_parser_expand_tilde(BaconParser  *self,
                           const gchar *text)
@@ -3044,11 +3081,17 @@ bacon_parser_expand_tilde(BaconParser  *self,
     const gchar *p;
     gboolean in_single_quote;
     gboolean in_double_quote;
+	const gchar *value = NULL; /* of the assignment p is in */
+	BaconParserPrivate *priv = bacon_parser_get_instance_private(self);
 
     g_return_val_if_fail(BACON_IS_PARSER(self), NULL);
     g_return_val_if_fail(text != NULL, NULL);
 
-    home = g_get_home_dir();
+	/* HOME may have been set by the script; no home, the system's */
+	home = priv->shell != NULL ?
+	       bacon_environment_get(bacon_shell_get_environment(priv->shell), "HOME") : NULL;
+	if (home == NULL)
+		home = g_get_home_dir();
     if (home == NULL)
         return g_strdup(text);
 
@@ -3095,36 +3138,23 @@ bacon_parser_expand_tilde(BaconParser  *self,
             continue;
         }
 
-        /*
-         * Expand ~ only when unquoted and at a word boundary:
-         * start of string, or preceded by whitespace.
-         */
-        if (*p == '~' && !in_single_quote && !in_double_quote) {
-            gboolean at_word_start;
+		if (!in_single_quote && !in_double_quote) {
+			gboolean starts = p == text || strchr(" \t\n;|&()<>", p[-1]) != NULL;
 
-            at_word_start = (p == text)
-                || p[-1] == ' '
-                || p[-1] == '\t';
+			/* A word that reads NAME=value is an assignment wherever it
+			 * stands: `x=~/a`, `export x=~/a` and `make x=~/a`. */
+			if (starts)
+				value = bacon_scan_assignment(p);
 
-            if (at_word_start) {
-                const gchar *end;
-                gchar *word;
-                gchar *expanded;
-
-                /* Grab the whole word up to whitespace or end */
-                end = p;
-                while (*end != '\0' && *end != ' ' && *end != '\t')
-                    end++;
-
-                word = g_strndup(p, (gsize)(end - p));
-                expanded = expand_tilde_word(word, home);
-                g_string_append(result, expanded);
-                g_free(word);
-                g_free(expanded);
-                p = end;
-                continue;
-            }
-        }
+			/* In its value one may follow a colon too, as in PATH. */
+			if (*p == '~' && (starts || (value != NULL && p >= value &&
+			                             (p == value || p[-1] == ':'))) &&
+			    (p[1] == '\0' || strchr("/: \t\n;|&()<>", p[1]) != NULL)) {
+				g_string_append(result, home);
+				p++;
+				continue;
+			}
+		}
 
         g_string_append_c(result, *p);
         p++;
