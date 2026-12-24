@@ -74,6 +74,8 @@ static const ShellCase cases[] = {
 	{ "referenced-descriptor", "echo HIDDEN 9>/dev/null 1>&9; echo VISIBLE" },
 	{ "reserved-word-prefix", "x=old; filename=new; echo \"$filename\"" },
 	{ "pipeline-newline", "printf OK |\ncat" },
+	/* The shell may have seen the end of a job before `wait` asks. */
+	{ "wait-ended-job", "{ exit 4; } & /bin/sleep 0.1; true; wait $!; echo $?; /bin/false & /bin/sleep 0.1; true; wait $!; echo $?" },
 	{ "descriptor-overflow", "true | echo WRONG 1>&4294967297" },
 	{ "assign-variable-blanks", "y='a printf WRONG'; x=$y; echo \"[$x]\"" },
 	{ "assign-substitution-blanks", "x=$(echo a printf WRONG); echo \"[$x]\"" },

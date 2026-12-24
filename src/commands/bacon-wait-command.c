@@ -53,6 +53,36 @@ bacon_wait_command_get_help(BaconCommand *cmd)
 	return "Wait for background jobs to complete.";
 }
 
+/*
+ * finished_job:
+ * @status: (out): its status
+ *
+ * The shell looks after its jobs between two lines, and one that had ended
+ * by then is no longer there for waitpid().  Of several jobs that had the
+ * same process number the last one is meant.
+ *
+ * Returns: whether @pid was such a job, which is then forgotten
+ */
+static gboolean
+finished_job(BaconJobManager *mgr, pid_t pid, gint *status)
+{
+	GList *jobs = bacon_job_manager_list_jobs(mgr);
+	const BaconJob *job = NULL;
+	GList *l;
+	gboolean finished;
+
+	for (l = jobs; l != NULL; l = l->next)
+		if (((const BaconJob *)l->data)->pid == pid)
+			job = l->data;
+	finished = job != NULL && !job->running && !job->stopped && job->exit_code >= 0;
+	if (finished) {
+		*status = job->exit_code;
+		bacon_job_manager_remove_job(mgr, job->id);
+	}
+	g_list_free_full(jobs, (GDestroyNotify)bacon_job_free);
+	return finished;
+}
+
 static gint
 bacon_wait_command_run(BaconCommand  *cmd,
                        gint          argc,
@@ -160,6 +190,9 @@ bacon_wait_command_run(BaconCommand  *cmd,
 				}
 				pid = (pid_t)val;
 			}
+
+			if (mgr != NULL && finished_job(mgr, pid, &last_status))
+				continue;
 
 			r = waitpid(pid, &status, 0);
 			if (r < 0) {

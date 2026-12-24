@@ -1065,6 +1065,8 @@ wait: abc: not a pid
 Finished jobs (from =%N= specs) are removed from the job table as
 they're reaped, matching CLAUDE.md's documented behavior.
 
+The status of a job that has ended is kept until =wait= asks for it by its process number or =%jobid=.
+
 * Introspection and misc
 
 ** alias / unalias
