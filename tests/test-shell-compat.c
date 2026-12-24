@@ -455,7 +455,17 @@ static const ShellCase scripts[] = {
 	{ "ansi-array", "a=($'p\\tq' r); echo \"${a[0]}|${#a[@]}\"; a[1]=$'s\\tt'; echo \"${a[1]}\"; declare -A m; m[$'k\\t1']=v; echo \"${m[$'k\\t1']}\"\n" },
 	{ "ansi-word", "echo $'a\\\\b' \"$'x'\" 'a$'b # $'c'\ncase $'a\\tb' in $'a\\tb') echo m;; esac\n" },
 	{ "ansi-prefix", "V=$'a\\tb' sh -c 'echo \"$V\"'; IFS=$'\\n'; x=$(printf 'a b\\nc'); set -- $x; echo $#\n" },
-	{ "quoted-value", "x=\"a\\zb\\$c\\\"d\\\\e\"; printf '%s\\n' \"$x\"; a=(\"c\\d\"); printf '%s\\n' \"${a[0]}\"\n" }
+	{ "quoted-value", "x=\"a\\zb\\$c\\\"d\\\\e\"; printf '%s\\n' \"$x\"; a=(\"c\\d\"); printf '%s\\n' \"${a[0]}\"\n" },
+
+	/* Division by zero ends its line and no more */
+	{ "zero-word", "echo $((1/0)); echo n\necho $?\nx=$((5%0)); echo n\necho \"$? [$x]\"\nexit 3\n" },
+	{ "zero-command", "(( 1/0 )); echo $?\nif (( 1%0 )); then echo y; else echo n; fi\nx=5; ((x/=0)); echo $x $?\nfor ((i=1/0; i<2; i++)); do echo b; done; echo $?\nexit 3\n" },
+	{ "zero-around", "f() { echo $((1/0)); echo n; }\nf; echo n\necho $?\nfor i in 1 2; do echo $((1/0)); done; echo n\necho $?\necho $((1/0)) || echo n\nexit 3\n" },
+	{ "zero-copy", "x=$(echo $((1/0)); echo n); echo \"[$x] $?\"\n(echo $((1/0)); echo n); echo $?\neval 'echo $((1/0)); echo n'; echo $?\nexit 3\n" },
+	{ "zero-errexit", "set -e\necho $((1/0)); echo a\necho n\nx=$(echo $((1/0)))\necho m\n" },
+	{ "zero-unused", "n=0; echo $((n && 1/n)) $((1 || 1/n)) $((n ? 1/n : 7)) $((1 ? 2 : (n=9)/0)) $((0 && (n=9))); echo $n\n" },
+	{ "arithmetic-step", "i=1; echo $((i++)) $i $((++i)) $((i--)) $((--i)) $((-i)) $((- -i)) $((3+-1)); for ((i=0, j=9; i<3; i++, j--)); do echo $i $j; done; echo $((i=4, i+1))\n" },
+	{ "one-line-compound", "for ((i=0; i<2; i++)); do echo $i; done\nwhile (( i-- )); do echo w; done\nif (( 1 )); then echo y; fi\n" }
 };
 
 /* Read a capture after flushing all C/GLib output. The shell runs with

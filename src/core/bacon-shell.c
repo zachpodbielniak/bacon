@@ -113,6 +113,9 @@ struct _BaconShellPrivate
 	gboolean          child;           /* a copy that ends with its command */
 	gint              error_status;    /* of the expansion that failed */
     gboolean          unbound_error;   /* an expansion failed: ${x?}, or $x under set -u */
+	gboolean          error_in_line;   /* it ends the line, not the shell: $((1/0)) */
+	gboolean          discarding;      /* stopped, up to the end of that line */
+	guint             top_depth;       /* line_depth of the text whose lines those are */
     gboolean          did_shutdown;    /* bacon_shell_shutdown() has run */
 };
 
@@ -739,7 +742,16 @@ bacon_shell_report_unbound_variable(BaconShell  *self,
     g_printerr("bacon: %s: unbound variable\n",
                name != NULL ? name : "");
     priv->unbound_error = TRUE;
+	priv->error_in_line = FALSE;
 	priv->error_status = 127;
+}
+
+gboolean
+bacon_shell_has_expansion_error(BaconShell *self)
+{
+	BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
+
+	return priv->unbound_error;
 }
 
 void
@@ -753,6 +765,7 @@ bacon_shell_report_expansion_error(BaconShell *self, const gchar *parameter,
 		return;
 	g_printerr("bacon: %s: %s\n", parameter, message);
 	priv->unbound_error = TRUE;
+	priv->error_in_line = FALSE;
 	priv->error_status = status;
 }
 
@@ -780,6 +793,51 @@ bacon_shell_enter_child(BaconShell *self)
 	priv->child = TRUE;
 }
 
+void
+bacon_shell_report_arithmetic_error(BaconShell *self, const gchar *expression,
+                                    const gchar *message)
+{
+	BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
+
+	if (priv->unbound_error)
+		return;
+	bacon_shell_report_expansion_error(self, expression, message, 1);
+	priv->error_in_line = TRUE;
+}
+
+/*
+ * arithmetic_failed:
+ *
+ * In (( )) and for (( )) a bad expression is the failure of that command and
+ * of nothing around it.
+ */
+static gboolean
+arithmetic_failed(BaconShellPrivate *priv, gint *status)
+{
+	if (!priv->unbound_error || !priv->error_in_line)
+		return FALSE;
+	priv->unbound_error = priv->error_in_line = FALSE;
+	*status = 1;
+	return TRUE;
+}
+
+/*
+ * line_discarded:
+ *
+ * An error that gives up a line stops the shell as `exit` does, so that every
+ * list, loop and function around it ends.  Whoever reads the lines asks here,
+ * and goes on with the next one.  A copy of the shell has ended.
+ */
+static gboolean
+line_discarded(BaconShellPrivate *priv)
+{
+	if (!priv->discarding || priv->running || priv->child)
+		return FALSE;
+	priv->discarding = FALSE;
+	priv->running = TRUE;
+	return TRUE;
+}
+
 /*
  * expansion_failed:
  * @status: (out): the status of the command, if so
@@ -795,7 +853,11 @@ expansion_failed(BaconShellPrivate *priv, gint *status)
 	priv->unbound_error = FALSE;
 	*status = priv->child ? 1 : priv->error_status;
 	priv->last_exit_code = *status;
-	if (!(priv->flags & BACON_FLAG_INTERACTIVE))
+	if (priv->error_in_line) {
+		priv->error_in_line = FALSE;
+		priv->discarding = TRUE;
+		priv->running = FALSE;
+	} else if (!(priv->flags & BACON_FLAG_INTERACTIVE))
 		priv->running = FALSE;
 	return TRUE;
 }
@@ -3500,8 +3562,12 @@ try_for_command(BaconShell  *self,
             for (;;) {
                 long long cond_val;
 
+				if (arithmetic_failed(priv, exit_code))
+					break;
                 cond_val = bacon_parser_eval_arithmetic(
                     priv->parser, cond_str, priv->env);
+				if (arithmetic_failed(priv, exit_code))
+					break;
                 if (cond_val == 0)
                     break;
 
@@ -4033,6 +4099,7 @@ typedef enum {
 typedef struct {
     gchar       *text;
     StatementOp  prev_op;  /* operator that preceded this statement */
+	gboolean     new_line; /* and that was the end of a line */
 } Statement;
 
 
@@ -4057,6 +4124,7 @@ split_top_level_statements(const gchar *line)
 	GArray *parts = g_array_new(FALSE, TRUE, sizeof(Statement));
 	const gchar *p = line;
 	StatementOp pending = STMT_OP_SEQ;
+	gboolean new_line = TRUE;
 
 	for (;;) {
 		Statement st;
@@ -4070,6 +4138,8 @@ split_top_level_statements(const gchar *line)
 		if (*end == '&' && end[1] != '&') {
 			st.text = g_strndup(p, (gsize)(end + 1 - p));
 			st.prev_op = pending;
+			st.new_line = new_line;
+			new_line = FALSE;
 			g_array_append_val(parts, st);
 			p = end + 1;
 			pending = STMT_OP_SEQ;
@@ -4081,11 +4151,14 @@ split_top_level_statements(const gchar *line)
 		/* An empty line separates nothing: `a &&` goes on after it. */
 		if (*end == '\n' && p + strspn(p, " \t\r\n") >= end) {
 			p = end + 1;
+			new_line = pending == STMT_OP_SEQ;
 			continue;
 		}
 
 		st.text = g_strndup(p, (gsize)(end - p));
 		st.prev_op = pending;
+		st.new_line = new_line;
+		new_line = *end == '\n';
 		g_array_append_val(parts, st);
 		if (*end == '\0')
 			break;
@@ -4447,7 +4520,8 @@ try_compound_command(BaconShell  *self,
             val = bacon_parser_eval_arithmetic(priv->parser, expr,
                                                priv->env);
             g_free(expr);
-            if (expansion_failed(priv, exit_code))
+            if (arithmetic_failed(priv, exit_code) ||
+                expansion_failed(priv, exit_code))
                 return TRUE;
             *exit_code = (val != 0) ? 0 : 1;
             return TRUE;
@@ -5397,6 +5471,13 @@ execute_text(BaconShell *self, const gchar *text, gboolean typed)
 				else
 					rc = bacon_shell_run_script(self, body);
 
+				/* The rest of the line is not run, but the next one is. */
+				if (priv->line_depth == priv->top_depth + 1 && line_discarded(priv)) {
+					while (si + 1 < stmts->len &&
+					       !g_array_index(stmts, Statement, si + 1).new_line)
+						si++;
+					continue;
+				}
                 if (!priv->running || bacon_return_is_requested())
                     break;
                 /* What is left of a loop's body is not run. */
@@ -6039,6 +6120,8 @@ run_text(BaconShell *self, const gchar *text, gboolean typed)
 	priv->line_depth++;
 	status = execute_text(self, text, typed);
 	priv->line_depth--;
+	if (priv->line_depth == priv->top_depth)
+		line_discarded(priv);
 	if (priv->line_depth == 0 && priv->running)
 		priv->running = was_running;
 	return status;
@@ -6062,6 +6145,19 @@ gint
 bacon_shell_run_script(BaconShell *self, const gchar *text)
 {
 	return run_text(self, text, FALSE);
+}
+
+gint
+bacon_shell_run_eval(BaconShell *self, const gchar *text)
+{
+	BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
+	guint top_depth = priv->top_depth;
+	gint status;
+
+	priv->top_depth = priv->line_depth;
+	status = run_text(self, text, FALSE);
+	priv->top_depth = top_depth;
+	return status;
 }
 
 /* ---- Forward declarations for C block support ---- */
@@ -7062,6 +7158,7 @@ bacon_shell_execute_lines(BaconShell  *self,
     int brace_depth;
     BaconShellPrivate *priv;
     gboolean was_running;
+	guint top_depth;
 
     g_return_if_fail(BACON_IS_SHELL(self));
     g_return_if_fail(lines != NULL);
@@ -7078,6 +7175,8 @@ bacon_shell_execute_lines(BaconShell  *self,
      */
     was_running = priv->running;
     priv->running = TRUE;
+	top_depth = priv->top_depth;
+	priv->top_depth = priv->line_depth;
 
     c_accum = NULL;
     shell_accum = NULL;
@@ -7315,6 +7414,7 @@ bacon_shell_execute_lines(BaconShell  *self,
         flush_c_region(self, c_accum);
         g_string_free(c_accum, TRUE);
     }
+	priv->top_depth = top_depth;
 }
 
 /* ---- Property getters/setters ---- */

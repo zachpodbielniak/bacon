@@ -463,11 +463,16 @@ $ bacon --norc /tmp/arith2.sh
 compound-assignment forms (=x+=1=, =x<<=2=, etc; see
 =bacon-parser.c:643-701=), same as bash.
 
-**Not implemented:** pre/post increment/decrement (=x++=, =++x=,
-=x--=, =--x=) have no dedicated code path in =arith_parse_atom()= /
-=arith_parse_unary()= — only plain unary =+ - ! ~= are handled, so
-=$((x++))= will not do what it does in bash (it falls through the
-"unknown character" branch, returning 0, without touching =x=).
+=x++=, =++x=, =x--= and =--x= step a variable, and =a, b= evaluates both and is =b=.
+
+A division by zero, with =/= or =%=, is reported and has no value. The rest of the line it is on is not run, with every loop and function that runs there, the status is 1, and the script goes on with its next line; =eval= counts as a script of its own. In =(( ))= and =for (( ))= it is that command that fails with status 1, and the line goes on. The side of =&&=, =||= or =?:= that is not needed is not evaluated, so =$((n && total / n))= is safe.
+
+#+begin_example
+$ printf 'echo $((1/0)); echo not run\necho "status $?"\n' > /tmp/zero.sh
+$ bacon --norc /tmp/zero.sh
+bacon: 1/0: division by 0
+status 1
+#+end_example
 
 ** =(( ))= as a standalone command
 
@@ -477,11 +482,7 @@ etc.), backed by the same evaluator via
 
 ** C-style =for ((...))=
 
-*Not supported.* There is no C-style for-loop handler in
-=bacon-shell.c= — only =try_for_command()= (word-list =for VAR in
-LIST=) exists. =for ((i=0;i<3;i++))= is parsed as an ordinary =for=
-with an empty/malformed word list and does not iterate; do not rely on
-this bash extension.
+=for ((i=0; i<3; i++)); do ...; done= evaluates the first expression, runs the body while the second is not zero, and evaluates the third after each round.
 
 * Command Substitution: =$(...)= and Backticks
 
@@ -774,7 +775,7 @@ $ bacon --norc -c 'x="a b"; for i in "$x" $x; do echo "[$i]"; done'
 [b]
 #+end_example
 
-C-style =for ((i=0;i<3;i+=1))= works too; =i++= does not, see *Arithmetic: $(( ))*.
+C-style =for ((i=0;i<3;i++))= works too, see *Arithmetic: $(( ))*.
 
 ** while / until
 
@@ -1106,7 +1107,7 @@ it will bite:
 
 14. *(Fixed.)* =pipefail= decides the status of a pipeline.
 
-15. **=++= and =--=** are not implemented in arithmetic, so =for ((i=0;i<3;i++))= never ends; write =i+=1=.
+15. *(Fixed.)* =++= and =--= work in arithmetic; =for ((i=0;i<3;i++))= never ended.
 
 16. *(Fixed.)* =[!...]= negates like =[^...]=. The =!= was taken for history.
 
@@ -1130,7 +1131,7 @@ it will bite:
 Everything *not* listed here in this section — quoting, the core
 =${VAR...}= forms besides =:?= and negative-offset substring, brace
 expansion, positional parameters (including the =$10= vs =${10}=
-gotcha), arithmetic (besides =++=/=--= and C-style =for=), command and
+gotcha), arithmetic, command and
 process substitution, glob basics, =[[ ]]= operators used as an =if=
 condition, redirection basics, heredocs, subshells/brace groups used
 standalone (not chained), and single-line control flow — was verified

@@ -56,6 +56,9 @@ This audit follows command input through completion, shell/C selection, statemen
 | =${ }= | Operators were searched for in the text in turn; =${x-w}=, =${x?}=, =${x: -1}=, =${@:2}= and others came out empty or as the value | A name, a subscript and one operator are read in order, and what is not a form is an error |
 | =read=, =unset=, =test= | =read= split at spaces and could not read a here-string, =unset= left arrays and functions, =[ "(" = "(" ]= was false | As in Bash, see the matrix |
 | Arithmetic | =$name= was not expanded inside =$(( ))= | It is |
+| Here-documents | A =<<= in arithmetic or quotes started one, the delimiter took a following =\vert{}= or =>= with it, and backslashes in the body were taken off wrongly | =bacon_scan_heredocs()= reads the source; they work in =-c=, =eval= and compound commands too |
+| Assignments | =~= and =$'...'= in a value were left as they were written | A value is read as a word is |
+| Division by zero | The result was 0 | It is an error that ends the line, as in Bash |
 | Test coverage | =test-parser.c= implemented its own substitute lexer and expanders | Its existing assertions now call production APIs |
 
 * Architectural findings

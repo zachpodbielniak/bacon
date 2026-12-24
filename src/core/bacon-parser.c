@@ -612,7 +612,7 @@ static gchar *expand_variables_internal(BaconParser *self, const gchar *text,
  * Supports: integers, variable references, +, -, *, /, %, **,
  * comparisons (==, !=, <, >, <=, >=), logical (&&, ||, !),
  * bitwise (&, |, ^, ~, <<, >>), ternary (? :), unary +/-,
- * parentheses, and assignment (=, +=, -=, *=, /=, %=,
+ * ++ and --, the comma, parentheses, and assignment (=, +=, -=, *=, /=, %=,
  * <<=, >>=, &=, ^=, |=).
  */
 
@@ -622,9 +622,12 @@ typedef struct
 	BaconEnvironment *env;
 	gboolean read_only;  /* nothing may be assigned */
 	gboolean error;      /* something was to be */
+	gboolean by_zero;    /* a division by zero has been read */
+	guint skipped;       /* in a part whose value is not wanted, > 0 */
 } ArithCtx;
 
 static long long arith_parse_ternary(ArithCtx *ctx);
+static long long arith_parse_comma(ArithCtx *ctx);
 
 static void
 arith_skip_ws(ArithCtx *ctx)
@@ -642,6 +645,40 @@ arith_lookup_var(ArithCtx *ctx, const gchar *name)
 	if (val == NULL)
 		return 0;
 	return strtoll(val, NULL, 0);
+}
+
+/*
+ * arith_divide:
+ *
+ * There is no result to give for a zero: the expression is an error, except
+ * where it is only read past, as in "n && total / n".
+ */
+static long long
+arith_divide(ArithCtx *ctx, long long left, long long right, gboolean modulo)
+{
+	if (right == 0) {
+		if (ctx->skipped == 0)
+			ctx->by_zero = TRUE;
+		return 0;
+	}
+	/* the smallest number has no positive counterpart, and the processor
+	 * traps on it */
+	if (right == -1)
+		return modulo ? 0 : (long long)-(unsigned long long)left;
+	return modulo ? left % right : left / right;
+}
+
+/* Gives @name a value, unless the assignment is in a part that is skipped or
+ * has failed. */
+static void
+arith_assign(ArithCtx *ctx, const gchar *name, long long value)
+{
+	gchar text[32];
+
+	if (ctx->skipped > 0 || ctx->by_zero)
+		return;
+	g_snprintf(text, sizeof(text), "%lld", value);
+	bacon_environment_set(ctx->env, name, text);
 }
 
 /* Whether an assignment operator comes next. */
@@ -667,7 +704,7 @@ arith_parse_atom(ArithCtx *ctx)
 	/* Parenthesised sub-expression */
 	if (*ctx->pos == '(') {
 		ctx->pos++;
-		val = arith_parse_ternary(ctx);
+		val = arith_parse_comma(ctx);
 		arith_skip_ws(ctx);
 		if (*ctx->pos == ')')
 			ctx->pos++;
@@ -704,12 +741,9 @@ arith_parse_atom(ArithCtx *ctx)
 			return 0;
 		}
 		if (*ctx->pos == '=' && ctx->pos[1] != '=') {
-			gchar buf[32];
-
 			ctx->pos++;
 			val = arith_parse_ternary(ctx);
-			g_snprintf(buf, sizeof(buf), "%lld", val);
-			bacon_environment_set(ctx->env, name, buf);
+			arith_assign(ctx, name, val);
 			g_free(name);
 			return val;
 		}
@@ -721,7 +755,6 @@ arith_parse_atom(ArithCtx *ctx)
 		{
 			gchar op;
 			long long cur;
-			gchar buf[32];
 
 			op = ctx->pos[0];
 			ctx->pos += 2;
@@ -731,14 +764,13 @@ arith_parse_atom(ArithCtx *ctx)
 			case '+': cur += val; break;
 			case '-': cur -= val; break;
 			case '*': cur *= val; break;
-			case '/': cur = (val != 0) ? cur / val : 0; break;
-			case '%': cur = (val != 0) ? cur % val : 0; break;
+			case '/': cur = arith_divide(ctx, cur, val, FALSE); break;
+			case '%': cur = arith_divide(ctx, cur, val, TRUE); break;
 			case '&': cur &= val; break;
 			case '^': cur ^= val; break;
 			case '|': cur |= val; break;
 			}
-			g_snprintf(buf, sizeof(buf), "%lld", cur);
-			bacon_environment_set(ctx->env, name, buf);
+			arith_assign(ctx, name, cur);
 			g_free(name);
 			return cur;
 		}
@@ -746,14 +778,12 @@ arith_parse_atom(ArithCtx *ctx)
 		    ctx->pos[2] == '=')
 		{
 			long long cur;
-			gchar buf[32];
 
 			ctx->pos += 3;
 			cur = arith_lookup_var(ctx, name);
 			val = arith_parse_ternary(ctx);
 			cur <<= val;
-			g_snprintf(buf, sizeof(buf), "%lld", cur);
-			bacon_environment_set(ctx->env, name, buf);
+			arith_assign(ctx, name, cur);
 			g_free(name);
 			return cur;
 		}
@@ -761,19 +791,25 @@ arith_parse_atom(ArithCtx *ctx)
 		    ctx->pos[2] == '=')
 		{
 			long long cur;
-			gchar buf[32];
 
 			ctx->pos += 3;
 			cur = arith_lookup_var(ctx, name);
 			val = arith_parse_ternary(ctx);
 			cur >>= val;
-			g_snprintf(buf, sizeof(buf), "%lld", cur);
-			bacon_environment_set(ctx->env, name, buf);
+			arith_assign(ctx, name, cur);
 			g_free(name);
 			return cur;
 		}
 
 		val = arith_lookup_var(ctx, name);
+		/* i++ is the value before */
+		if ((*ctx->pos == '+' || *ctx->pos == '-') && ctx->pos[1] == *ctx->pos) {
+			if (ctx->read_only)
+				ctx->error = TRUE;
+			else
+				arith_assign(ctx, name, *ctx->pos == '+' ? val + 1 : val - 1);
+			ctx->pos += 2;
+		}
 		g_free(name);
 		return val;
 	}
@@ -787,6 +823,24 @@ arith_parse_unary(ArithCtx *ctx)
 {
 	arith_skip_ws(ctx);
 
+	/* ++i, but "+ +1" and "--1" are signs */
+	if ((*ctx->pos == '+' || *ctx->pos == '-') && ctx->pos[1] == *ctx->pos) {
+		const gchar *name = ctx->pos + 2 + strspn(ctx->pos + 2, " \t");
+		gsize length = strspn(name, G_CSET_A_2_Z G_CSET_a_2_z G_CSET_DIGITS "_");
+
+		if (length > 0 && !g_ascii_isdigit(*name)) {
+			g_autofree gchar *copy = g_strndup(name, length);
+			long long value = arith_lookup_var(ctx, copy);
+
+			value += *ctx->pos == '+' ? 1 : -1;
+			if (ctx->read_only)
+				ctx->error = TRUE;
+			else
+				arith_assign(ctx, copy, value);
+			ctx->pos = name + length;
+			return value;
+		}
+	}
 	if (*ctx->pos == '-') {
 		ctx->pos++;
 		return -arith_parse_unary(ctx);
@@ -848,20 +902,11 @@ arith_parse_mul(ArithCtx *ctx)
 			ctx->pos++;
 			left *= arith_parse_power(ctx);
 		} else if (*ctx->pos == '/' && ctx->pos[1] != '=') {
-			long long right;
-
 			ctx->pos++;
-			right = arith_parse_power(ctx);
-			/* the smallest number has no positive counterpart, and
-			 * the processor traps on it */
-			left = right == 0 ? 0 : right == -1 ?
-			       (long long)-(unsigned long long)left : left / right;
+			left = arith_divide(ctx, left, arith_parse_power(ctx), FALSE);
 		} else if (*ctx->pos == '%' && ctx->pos[1] != '=') {
-			long long right;
-
 			ctx->pos++;
-			right = arith_parse_power(ctx);
-			left = (right != 0 && right != -1) ? left % right : 0;
+			left = arith_divide(ctx, left, arith_parse_power(ctx), TRUE);
 		} else {
 			break;
 		}
@@ -1046,8 +1091,12 @@ arith_parse_logand(ArithCtx *ctx)
 	for (;;) {
 		arith_skip_ws(ctx);
 		if (ctx->pos[0] == '&' && ctx->pos[1] == '&') {
+			gboolean skip = left == 0;
+
 			ctx->pos += 2;
-			left = left && arith_parse_bitor(ctx);
+			ctx->skipped += skip;
+			left = arith_parse_bitor(ctx) != 0 && !skip;
+			ctx->skipped -= skip;
 		} else {
 			break;
 		}
@@ -1066,8 +1115,12 @@ arith_parse_logor(ArithCtx *ctx)
 	for (;;) {
 		arith_skip_ws(ctx);
 		if (ctx->pos[0] == '|' && ctx->pos[1] == '|') {
+			gboolean skip = left != 0;
+
 			ctx->pos += 2;
-			left = left || arith_parse_logand(ctx);
+			ctx->skipped += skip;
+			left = arith_parse_logand(ctx) != 0 || skip;
+			ctx->skipped -= skip;
 		} else {
 			break;
 		}
@@ -1089,14 +1142,33 @@ arith_parse_ternary(ArithCtx *ctx)
 		long long if_false;
 
 		ctx->pos++;
+		ctx->skipped += cond == 0;
 		if_true = arith_parse_ternary(ctx);
+		ctx->skipped -= cond == 0;
 		arith_skip_ws(ctx);
 		if (*ctx->pos == ':')
 			ctx->pos++;
+		ctx->skipped += cond != 0;
 		if_false = arith_parse_ternary(ctx);
+		ctx->skipped -= cond != 0;
 		return cond ? if_true : if_false;
 	}
 	return cond;
+}
+
+/* a, b: both are evaluated, and the last one is the value */
+static long long
+arith_parse_comma(ArithCtx *ctx)
+{
+	long long value = arith_parse_ternary(ctx);
+
+	for (;;) {
+		arith_skip_ws(ctx);
+		if (*ctx->pos != ',')
+			return value;
+		ctx->pos++;
+		value = arith_parse_ternary(ctx);
+	}
 }
 
 /*
@@ -1140,6 +1212,18 @@ arith_nests_deeply(const gchar *text)
 	return levels > 1024;
 }
 
+/* The one thing an expression cannot give a value for. */
+static void
+arithmetic_error(BaconParser *self, const gchar *expression)
+{
+	BaconParserPrivate *priv = bacon_parser_get_instance_private(self);
+
+	if (priv->shell != NULL)
+		bacon_shell_report_arithmetic_error(priv->shell, expression, "division by 0");
+	else
+		g_printerr("bacon: %s: division by 0\n", expression);
+}
+
 /*
  * bacon_parser_eval_arithmetic:
  *
@@ -1151,8 +1235,9 @@ bacon_parser_eval_arithmetic(BaconParser      *self,
                               const gchar     *expr,
                               BaconEnvironment *env)
 {
-	ArithCtx ctx = { NULL, NULL, FALSE, FALSE };
+	ArithCtx ctx = { NULL, NULL, FALSE, FALSE, FALSE, 0 };
 	g_autofree gchar *expanded = NULL;
+	long long value;
 
 	/* A name needs no "$" here, but may have one, and ${x:-1} is as good. */
 	expanded = expand_variables_internal(self, expr, env, FALSE);
@@ -1162,8 +1247,14 @@ bacon_parser_eval_arithmetic(BaconParser      *self,
 	}
 	ctx.pos = expanded;
 	ctx.env = env;
+	value = arith_parse_comma(&ctx);
+	if (!ctx.by_zero)
+		return value;
 
-	return arith_parse_ternary(&ctx);
+	/* 0 was the result, and the script went on with it */
+	g_strstrip(expanded);
+	arithmetic_error(self, expanded);
+	return 0;
 }
 
 /* What a subscript may be at most: elements are stored without gaps, and
@@ -1192,7 +1283,7 @@ bacon_parser_eval_subscript(BaconParser      *self,
                             BaconEnvironment *env,
                             guint            *index)
 {
-	ArithCtx ctx = { NULL, NULL, TRUE, FALSE };
+	ArithCtx ctx = { NULL, NULL, TRUE, FALSE, FALSE, 0 };
 	GPtrArray *array = bacon_environment_get_array(env, name);
 	long long value = 0;
 
@@ -1208,7 +1299,7 @@ bacon_parser_eval_subscript(BaconParser      *self,
 	/* a[-1] is the last one */
 	if (value < 0 && array != NULL)
 		value += array->len;
-	if (ctx.error || *ctx.pos != '\0' || value < 0 || value > SUBSCRIPT_MAX_INDEX) {
+	if (ctx.error || ctx.by_zero || *ctx.pos != '\0' || value < 0 || value > SUBSCRIPT_MAX_INDEX) {
 		g_printerr("bacon: %s[%.*s]: bad array subscript\n", name,
 		           SUBSCRIPT_MAX_LENGTH, subscript);
 		return FALSE;
@@ -1960,7 +2051,7 @@ static gboolean
 eval_offset(Expansion *x, const gchar *source, long long *value)
 {
 	g_autofree gchar *text = NULL;
-	ArithCtx ctx = { NULL, NULL, TRUE, FALSE };
+	ArithCtx ctx = { NULL, NULL, TRUE, FALSE, FALSE, 0 };
 
 	text = expand_variables_internal(x->parser, source, x->env, FALSE);
 	*value = 0;
@@ -1969,6 +2060,10 @@ eval_offset(Expansion *x, const gchar *source, long long *value)
 	if (strlen(text) <= SUBSCRIPT_MAX_LENGTH) {
 		*value = arith_parse_ternary(&ctx);
 		arith_skip_ws(&ctx);
+		if (ctx.by_zero) {
+			arithmetic_error(x->parser, source);
+			return FALSE;
+		}
 		if (!ctx.error && *ctx.pos == '\0')
 			return TRUE;
 	}
@@ -2170,13 +2265,16 @@ expand_braced(Expansion *x, const gchar *start, const gchar *close)
 		}
 		if (!set && action == '=') {
 			g_autofree gchar *value = NULL;
+			BaconParserPrivate *priv;
 
 			if (at || star || !(g_ascii_isalpha(*name) || *name == '_')) {
 				expansion_error(x, name, "cannot assign in this way", 1);
 				return TRUE;
 			}
 			value = word_value(x, word);
-			set_parameter(x->parser, x->env, name, value);
+			priv = bacon_parser_get_instance_private(x->parser);
+			if (priv->shell == NULL || !bacon_shell_has_expansion_error(priv->shell))
+				set_parameter(x->parser, x->env, name, value);
 			add_value(x, value, -1);
 			return TRUE;
 		}
