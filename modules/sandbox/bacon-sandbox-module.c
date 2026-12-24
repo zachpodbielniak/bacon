@@ -36,6 +36,7 @@
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <linux/sched.h>
 #include <fcntl.h>
 
@@ -199,6 +200,37 @@ struct _ChildArgs
 	int        sync_pipe[2];  /* parent writes after uid/gid map setup */
 };
 
+/*
+ * child_complain:
+ *
+ * The child has only the thread that forked, and a lock of GLib or stdio that
+ * another one held is never released in it: no g_printerr(), no g_strerror().
+ */
+static void
+child_complain(const char *what, const char *subject)
+{
+	struct iovec parts[5];
+	const char *why;
+
+	switch (errno) {
+	case ENOENT: why = ": not found\n"; break;
+	case EACCES:
+	case EPERM:  why = ": permission denied\n"; break;
+	default:     why = "\n"; break;
+	}
+	parts[0].iov_base = (void *)"sandbox: ";
+	parts[1].iov_base = (void *)what;
+	parts[2].iov_base = (void *)": ";
+	parts[3].iov_base = (void *)subject;
+	parts[4].iov_base = (void *)why;
+	parts[0].iov_len = 9;
+	parts[1].iov_len = strlen(what);
+	parts[2].iov_len = 2;
+	parts[3].iov_len = strlen(subject);
+	parts[4].iov_len = strlen(why);
+	(void)!writev(STDERR_FILENO, parts, 5);
+}
+
 static int
 sandbox_child_func(void *arg)
 {
@@ -217,8 +249,7 @@ sandbox_child_func(void *arg)
 	/* make all mounts private so our changes don't propagate */
 	if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0)
 	{
-		g_printerr("sandbox: failed to make / private: %s\n",
-		           g_strerror(errno));
+		child_complain("failed to make private", "/");
 		_exit(126);
 	}
 
@@ -236,15 +267,10 @@ sandbox_child_func(void *arg)
 			BindMount *bm = g_ptr_array_index(ca->bind_mounts, i);
 			unsigned long flags;
 
-			/* ensure mount point exists */
-			if (g_file_test(bm->path, G_FILE_TEST_IS_DIR))
-				g_mkdir_with_parents(bm->path, 0755);
-
 			flags = MS_BIND | MS_REC;
 			if (mount(bm->path, bm->path, NULL, flags, NULL) != 0)
 			{
-				g_printerr("sandbox: bind mount %s failed: %s\n",
-				           bm->path, g_strerror(errno));
+				child_complain("bind mount failed", bm->path);
 				continue;
 			}
 
@@ -255,8 +281,7 @@ sandbox_child_func(void *arg)
 				          MS_REMOUNT | MS_BIND | MS_RDONLY | MS_REC,
 				          NULL) != 0)
 				{
-					g_printerr("sandbox: remount ro %s failed: %s\n",
-					           bm->path, g_strerror(errno));
+					child_complain("remount ro failed", bm->path);
 				}
 			}
 		}
@@ -269,8 +294,7 @@ sandbox_child_func(void *arg)
 	execvp(ca->exec_argv[0], ca->exec_argv);
 
 	/* exec failed */
-	g_printerr("sandbox: exec '%s' failed: %s\n",
-	           ca->exec_argv[0], g_strerror(errno));
+	child_complain("exec failed", ca->exec_argv[0]);
 	_exit(127);
 }
 
@@ -430,8 +454,7 @@ run_unsandboxed(gchar **exec_argv, gint timeout_secs)
 	if (child_pid == 0)
 	{
 		execvp(exec_argv[0], exec_argv);
-		g_printerr("sandbox: exec '%s' failed: %s\n",
-		           exec_argv[0], g_strerror(errno));
+		child_complain("exec failed", exec_argv[0]);
 		_exit(127);
 	}
 
