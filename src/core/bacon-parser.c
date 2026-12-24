@@ -632,8 +632,8 @@ static long long arith_parse_comma(ArithCtx *ctx);
 static void
 arith_skip_ws(ArithCtx *ctx)
 {
-	while (*ctx->pos == ' ' || *ctx->pos == '\t')
-		ctx->pos++;
+	/* an expression may go over several lines */
+	ctx->pos += strspn(ctx->pos, " \t\n");
 }
 
 static long long
@@ -3193,7 +3193,6 @@ bacon_parser_expand_tilde(BaconParser  *self,
     gboolean in_single_quote;
     gboolean in_double_quote;
 	const gchar *value = NULL; /* of the assignment p is in */
-	BaconParserPrivate *priv = bacon_parser_get_instance_private(self);
 
     g_return_val_if_fail(BACON_IS_PARSER(self), NULL);
     g_return_val_if_fail(text != NULL, NULL);

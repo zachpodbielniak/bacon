@@ -4450,7 +4450,8 @@ try_coproc_command(BaconShell  *self,
  * needs_compound_continuation:
  *
  * Returns TRUE if the text holds a compound command that is not yet
- * terminated (missing fi/done/esac/}), first in it or not.
+ * terminated (missing fi/done/esac/}), first in it or not, or a "$(" that
+ * is not: `x="$(cat <<E` ends after its here-document.
  */
 static gboolean
 needs_compound_continuation(const gchar *text)
@@ -4463,7 +4464,7 @@ needs_compound_continuation(const gchar *text)
 		if (*p != '\0')
 			p += *p == '|' || (*p == '&' && p[1] == '&') ? 2 : 1;
 	}
-	return open;
+	return open || bacon_scan_is_open(text);
 }
 
 /**
@@ -5942,9 +5943,9 @@ run_pipelines:
             g_autoptr(BaconChild) child = NULL;
             g_autofree gchar **child_argv = NULL;
             pid_t bg_pid;
-
 			gboolean own_group = (priv->flags &
 			                      (BACON_FLAG_INTERACTIVE | BACON_FLAG_MONITOR)) != 0;
+
             child = prepare_background(self, pipeline, &child_argv);
             fflush(stdout);
             fflush(stderr);

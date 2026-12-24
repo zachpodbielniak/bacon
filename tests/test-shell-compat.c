@@ -437,6 +437,8 @@ static const ShellCase scripts[] = {
 	{ "here-loop", "for i in 1 2; do\ncat <<E\n<$i>\nE\ndone\nwhile read x; do echo $x; done <<E\na\nb\nE\n" },
 	{ "here-function", "f() {\ncat <<E\n[$1]\nE\n}\nf a; f b\nif cat <<E\nq\nE\nthen echo t; fi\n" },
 	{ "here-substitution", "x=$(cat <<E\na  b\nE\n)\necho \"$x\"\n" },
+	{ "here-quoted-substitution", "echo \"$(cat <<'E'\nit's a ) \\\"\nE\n)\" b\nx=\"$(cat <<E\n$((1+1))\nE\n)\" y=3; echo $x$y\n" },
+	{ "open-substitution", "echo \"$(\necho a # )\n)\" \"\\$(\" '$(' # $(\nfor i in $(\necho b c\n); do echo $i; done\necho $((1 +\n2))\n" },
 	{ "here-like-code", "cat <<E\n#include <x.h>\nint main(void) {\nif foo; then\nE\necho a\n" },
 
 	/* The characters a backslash is taken off in one, and the others */
@@ -451,11 +453,11 @@ static const ShellCase scripts[] = {
 	{ "tilde-export", "HOME=/h; export Q=~/z R=a:~/z; echo $Q $R; declare D=~/d; f() { local l=~/l; echo $l; }; f; echo $D\n" },
 	{ "tilde-word", "HOME=/h; echo ~ ~/a a~ \"~\" '~' a:~/b x=~/c --p=~/c ~:x; a=(~/x ~); echo ${a[@]}; (echo ~); echo ~;echo ~|cat\n" },
 	{ "tilde-list", "HOME=/h; for i in ~/a; do echo $i; done; case ~/a in ~/a) echo m;; esac; echo ${n:-~/d}\n" },
-	{ "ansi-assignment", "x=$'a\\tb'; echo \"$x\"; y=$'c\\nd'e z=$'it\\'s $x'; echo \"$y|$z\"; export Q=$'q\\tr'; echo \"$Q\"\n" },
-	{ "ansi-array", "a=($'p\\tq' r); echo \"${a[0]}|${#a[@]}\"; a[1]=$'s\\tt'; echo \"${a[1]}\"; declare -A m; m[$'k\\t1']=v; echo \"${m[$'k\\t1']}\"\n" },
 	/* The home directory is a value, whatever is in it */
 	{ "tilde-is-a-value", "HOME='/h h;echo $x`y`'\\''*'; x=~/a; echo \"$x\"; echo ~/b ${n:-~/c}; PATH_=~/d:~; echo \"$PATH_\"; set -- ~ ~/e; echo $#\nif [[ $HOME/f == ~/f ]]; then echo m; fi; case ~ in ~) echo n;; esac; for i in ~; do echo \"$i\"; done\n" },
 	{ "tilde-empty", "HOME=; set -- ~ ~/a; echo \"$#$1|$2\"; x=~; echo \"[$x]\"\n" },
+	{ "ansi-assignment", "x=$'a\\tb'; echo \"$x\"; y=$'c\\nd'e z=$'it\\'s $x'; echo \"$y|$z\"; export Q=$'q\\tr'; echo \"$Q\"\n" },
+	{ "ansi-array", "a=($'p\\tq' r); echo \"${a[0]}|${#a[@]}\"; a[1]=$'s\\tt'; echo \"${a[1]}\"; declare -A m; m[$'k\\t1']=v; echo \"${m[$'k\\t1']}\"\n" },
 	{ "ansi-word", "echo $'a\\\\b' \"$'x'\" 'a$'b # $'c'\ncase $'a\\tb' in $'a\\tb') echo m;; esac\n" },
 	{ "ansi-prefix", "V=$'a\\tb' sh -c 'echo \"$V\"'; IFS=$'\\n'; x=$(printf 'a b\\nc'); set -- $x; echo $#\n" },
 	{ "quoted-value", "x=\"a\\zb\\$c\\\"d\\\\e\"; printf '%s\\n' \"$x\"; a=(\"c\\d\"); printf '%s\\n' \"${a[0]}\"\n" },

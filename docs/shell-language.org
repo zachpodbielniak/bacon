@@ -693,7 +693,7 @@ $ bacon --norc -c 'cd /tmp/globtest; echo "*.txt"'
 
 An indexed array is made with =arr=(a b c)=, =declare -a= or by assigning an element, an associative one with =declare -A=. =${arr[@]}= and =${arr[*]}= are all elements, =${#arr[@]}= is the count and =${!arr[@]}= the indices or keys.
 
-A subscript is expanded before it is used, in =${arr[...]}=, in =${#arr[...]}= (the length of an element) and in =arr[...]=value=. It is not split, and quotes in it are removed, so a key may hold blanks. The index of an indexed array is an arithmetic expression, and a negative one counts from the end. Operators apply to an element: =${arr[$i]:-none}=, =${arr[$i]%.txt}=.
+A subscript is expanded before it is used, in =${arr[...]}=, in =${#arr[...]}= (the length of an element) and in =arr[...]=value=. It is not split, and quotes in it are removed, so a key may hold blanks. The index of an indexed array is an arithmetic expression, and a negative one counts from the end. It is only read: =${arr[i++]}= and an assignment in it are refused, for a part of it may be the value of a variable. Operators apply to an element: =${arr[$i]:-none}=, =${arr[$i]%.txt}=.
 
 #+begin_example
 $ bacon --norc -c 'arr=(a b c); i=1; echo ${arr[$i]} ${arr[$((i+1))]} ${arr[-1]}'
@@ -1004,7 +1004,7 @@ $ bacon --norc -c 'cat <<< "heredoc-string"'
 heredoc-string
 #+end_example
 
-A here-document may be read by a command anywhere: in a script file, in the text of =-c= or =eval=, in a loop, a function or a =$( )=. Its delimiter is one word, which ends where a word does (=cat <<EOF|sort=, =cat <<EOF>file=). Its lines start after the line of the command and end at a line that is the delimiter and nothing else; if there is none, bacon warns and takes all that is left. A =<<= in arithmetic (=$((1 << 2))=, =((x <<= 1))=), in quotes, in a comment or in a subscript is not one.
+A here-document may be read by a command anywhere: in a script file, in the text of =-c= or =eval=, in a loop, a function or a =$( )=. Its delimiter is one word, which ends where a word does (=cat <<EOF|sort=, =cat <<EOF>file=). Its lines start after the line of the command and end at a line that is the delimiter and nothing else; if there is none, bacon warns and takes all that is left. A =<<= in arithmetic (=$((1 << 2))=, =((x <<= 1))=), in quotes, in a comment or in a subscript is not one. A =$(= that a script file leaves open at the end of a line, in double quotes or not, goes on in the next lines, so =msg="$(cat <<EOF= is closed by a =)"= after the here-document. A quote alone does not.
 
 With the delimiter unquoted, variables, =$( )=, backticks and =$(( ))= in the body are expanded. A backslash is taken off in front of =$=, =`= and another backslash, and joins two lines at the end of one; in front of anything else, a quote included, it stays.
 

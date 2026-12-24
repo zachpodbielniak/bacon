@@ -78,6 +78,8 @@ typedef struct
 
 G_GNUC_INTERNAL GArray *bacon_scan_heredocs (const gchar *text);
 
+G_GNUC_INTERNAL gboolean bacon_scan_is_open (const gchar *text);
+
 G_END_DECLS
 
 #endif /* BACON_SCAN_PRIVATE_H */

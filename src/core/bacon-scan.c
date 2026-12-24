@@ -1039,7 +1039,8 @@ unquote_word(const gchar *p, const gchar *end, gboolean *quoted)
  *
  * Adds the here-document operators between @p and @end to @found.  What is
  * not closed goes on to @end: a here-document starts on a line, and the
- * "$(" or the quote it is in may well end on a later one.
+ * "$(" or the quote it is in may well end on a later one.  @open is set for
+ * such a "$(".
  */
 static void
 scan_heredocs(
@@ -1048,6 +1049,7 @@ scan_heredocs(
 	gboolean dquote,
 	gboolean backtick,
 	GArray *found,
+	gboolean *open,
 	guint depth
 ){
 	gboolean word = TRUE; /* a word starts here */
@@ -1066,17 +1068,23 @@ scan_heredocs(
 		if (*p == '`' || (*p == '$' && p[1] == '(' && p[2] != '(')) {
 			gsize lead = *p == '`' ? 1 : 2;
 
-			close = END_OR(scan_substitution(p, dquote, depth), end);
+			close = scan_substitution(p, dquote, depth);
+			if (close == NULL && lead == 2)
+				*open = TRUE;
+			close = END_OR(close, end);
 			if (p + lead < close)
 				scan_heredocs(p + lead, close, FALSE, backtick || lead == 1,
-				              found, depth + 1);
+				              found, open, depth + 1);
 			p = close;
 			word = FALSE;
 			continue;
 		}
 		/* "<<" shifts in $(( )), and is text in ${ }. */
 		if (*p == '$' && (p[1] == '(' || p[1] == '{')) {
-			p = END_OR(scan_substitution(p, dquote, depth), end);
+			close = scan_substitution(p, dquote, depth);
+			if (close == NULL && p[1] == '(')
+				*open = TRUE;
+			p = END_OR(close, end);
 			word = FALSE;
 			continue;
 		}
@@ -1096,7 +1104,7 @@ scan_heredocs(
 		if (*p == '\'' || *p == '"') {
 			close = END_OR(scan_closed_quote(p, depth), end);
 			if (*p == '"')
-				scan_heredocs(p + 1, close, TRUE, backtick, found, depth + 1);
+				scan_heredocs(p + 1, close, TRUE, backtick, found, open, depth + 1);
 			p = close;
 			word = FALSE;
 			continue;
@@ -1180,8 +1188,24 @@ GArray *
 bacon_scan_heredocs(const gchar *text)
 {
 	GArray *found = g_array_new(FALSE, FALSE, sizeof(BaconHeredoc));
+	gboolean open = FALSE;
 
 	g_array_set_clear_func(found, clear_heredoc);
-	scan_heredocs(text, text + strlen(text), FALSE, FALSE, found, 0);
+	scan_heredocs(text, text + strlen(text), FALSE, FALSE, found, &open, 0);
 	return found;
+}
+
+/* Whether a "$(" in @text, in double quotes or not, is not closed. */
+gboolean
+bacon_scan_is_open(const gchar *text)
+{
+	g_autoptr(GArray) found = NULL;
+	gboolean open = FALSE;
+
+	if (strstr(text, "$(") == NULL)
+		return FALSE;
+	found = g_array_new(FALSE, FALSE, sizeof(BaconHeredoc));
+	g_array_set_clear_func(found, clear_heredoc);
+	scan_heredocs(text, text + strlen(text), FALSE, FALSE, found, &open, 0);
+	return open;
 }
