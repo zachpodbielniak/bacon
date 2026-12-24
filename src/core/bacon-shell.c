@@ -17,6 +17,7 @@
 #include "bacon-io-context.h"
 #include "bacon-glob.h"
 #include "bacon-scan-private.h"
+#include "bacon-cond-private.h"
 #include "bacon-tab-complete.h"
 #include "bacon-c-detect.h"
 #include "../interfaces/bacon-executable.h"
@@ -3596,481 +3597,10 @@ try_function_def(BaconShell  *self,
     return TRUE;
 }
 
-/* ------------------------------------------------------------------ */
-/* [[ ]] extended test — recursive descent evaluator                    */
-/* ------------------------------------------------------------------ */
-
-/*
- * Token type for the [[ ]] tokeniser.  We split on whitespace but
- * keep quoted strings (single or double) as single tokens with the
- * quotes stripped.
- */
-typedef struct {
-	gchar **tokens;
-	gint    count;
-	gint    pos;
-} DblBracketCtx;
-
-static const gchar *
-dbl_peek(DblBracketCtx *ctx)
-{
-	if (ctx->pos >= ctx->count)
-		return NULL;
-	return ctx->tokens[ctx->pos];
-}
-
-static const gchar *
-dbl_advance(DblBracketCtx *ctx)
-{
-	if (ctx->pos >= ctx->count)
-		return NULL;
-	return ctx->tokens[ctx->pos++];
-}
-
-/* Forward declarations for the recursive-descent evaluator */
-static gboolean dbl_eval_or(DblBracketCtx *ctx, BaconEnvironment *env);
-static gboolean dbl_eval_and(DblBracketCtx *ctx, BaconEnvironment *env);
-static gboolean dbl_eval_not(DblBracketCtx *ctx, BaconEnvironment *env);
-static gboolean dbl_eval_primary(DblBracketCtx *ctx, BaconEnvironment *env);
-
-/*
- * dbl_test_file:
- *
- * Evaluate a unary file test operator.
- */
-static gboolean
-dbl_test_file(const gchar *op,
-              const gchar *path)
-{
-	struct stat st;
-
-	if (g_strcmp0(op, "-e") == 0)
-		return (stat(path, &st) == 0);
-	if (g_strcmp0(op, "-f") == 0)
-		return (stat(path, &st) == 0 && S_ISREG(st.st_mode));
-	if (g_strcmp0(op, "-d") == 0)
-		return (stat(path, &st) == 0 && S_ISDIR(st.st_mode));
-	if (g_strcmp0(op, "-r") == 0)
-		return (access(path, R_OK) == 0);
-	if (g_strcmp0(op, "-w") == 0)
-		return (access(path, W_OK) == 0);
-	if (g_strcmp0(op, "-x") == 0)
-		return (access(path, X_OK) == 0);
-	if (g_strcmp0(op, "-s") == 0)
-		return (stat(path, &st) == 0 && st.st_size > 0);
-	if (g_strcmp0(op, "-L") == 0 || g_strcmp0(op, "-h") == 0)
-		return (lstat(path, &st) == 0 && S_ISLNK(st.st_mode));
-	if (g_strcmp0(op, "-p") == 0)
-		return (stat(path, &st) == 0 && S_ISFIFO(st.st_mode));
-	if (g_strcmp0(op, "-S") == 0)
-		return (stat(path, &st) == 0 && S_ISSOCK(st.st_mode));
-	if (g_strcmp0(op, "-b") == 0)
-		return (stat(path, &st) == 0 && S_ISBLK(st.st_mode));
-	if (g_strcmp0(op, "-c") == 0)
-		return (stat(path, &st) == 0 && S_ISCHR(st.st_mode));
-
-	return FALSE;
-}
-
-/*
- * dbl_eval_primary:
- *
- * Evaluate a primary expression inside [[ ]].
- * Handles parenthesised groups, unary operators, binary operators,
- * and bare strings.
- */
-static gboolean
-dbl_eval_primary(DblBracketCtx *ctx,
-                 BaconEnvironment *env)
-{
-	const gchar *tok;
-	const gchar *next;
-
-	tok = dbl_advance(ctx);
-	if (tok == NULL)
-		return FALSE;
-
-	/* parenthesised group */
-	if (g_strcmp0(tok, "(") == 0) {
-		gboolean result;
-
-		result = dbl_eval_or(ctx, env);
-		if (dbl_peek(ctx) != NULL && g_strcmp0(dbl_peek(ctx), ")") == 0)
-			dbl_advance(ctx);
-		return result;
-	}
-
-	/* unary negation — handled by dbl_eval_not, but tolerate it here too */
-	if (g_strcmp0(tok, "!") == 0)
-		return !dbl_eval_primary(ctx, env);
-
-	/* unary string tests: -n STRING, -z STRING */
-	if (g_strcmp0(tok, "-n") == 0) {
-		const gchar *s;
-
-		s = dbl_advance(ctx);
-		return (s != NULL && s[0] != '\0');
-	}
-	if (g_strcmp0(tok, "-z") == 0) {
-		const gchar *s;
-
-		s = dbl_advance(ctx);
-		return (s == NULL || s[0] == '\0');
-	}
-
-	/* unary file tests */
-	if (tok[0] == '-' && tok[1] != '\0' && tok[2] == '\0') {
-		gchar flag = tok[1];
-
-		if (flag == 'f' || flag == 'd' || flag == 'e' ||
-		    flag == 'r' || flag == 'w' || flag == 'x' ||
-		    flag == 's' || flag == 'L' || flag == 'h' ||
-		    flag == 'p' || flag == 'S' || flag == 'b' ||
-		    flag == 'c')
-		{
-			const gchar *path;
-
-			path = dbl_advance(ctx);
-			if (path == NULL)
-				return FALSE;
-			return dbl_test_file(tok, path);
-		}
-	}
-
-	/* binary operators — peek at the next token */
-	next = dbl_peek(ctx);
-	if (next != NULL) {
-		/* =~ regex match */
-		if (g_strcmp0(next, "=~") == 0) {
-			GString *pat_buf;
-			gchar *pat_str;
-			GRegex *regex;
-			GMatchInfo *match_info;
-			GError *err = NULL;
-			gboolean result;
-			gint i;
-
-			dbl_advance(ctx);  /* consume =~ */
-
-			/*
-			 * The regex pattern may span multiple tokens
-			 * because ( and ) are split by the tokeniser.
-			 * Reassemble everything until && || or end.
-			 */
-			pat_buf = g_string_new(NULL);
-			while (ctx->pos < ctx->count) {
-				const gchar *t;
-
-				t = ctx->tokens[ctx->pos];
-				if (g_strcmp0(t, "&&") == 0 ||
-				    g_strcmp0(t, "||") == 0)
-					break;
-				g_string_append(pat_buf, t);
-				ctx->pos++;
-			}
-
-			pat_str = g_string_free(pat_buf, FALSE);
-			if (pat_str[0] == '\0') {
-				g_free(pat_str);
-				return FALSE;
-			}
-
-			regex = g_regex_new(pat_str, 0, 0, &err);
-			if (regex == NULL) {
-				g_clear_error(&err);
-				g_free(pat_str);
-				return FALSE;
-			}
-
-			result = g_regex_match(regex, tok, 0, &match_info);
-
-			/* Store capture groups in BASH_REMATCH_N env vars */
-			if (result && env != NULL) {
-				gint match_count;
-
-				match_count = g_match_info_get_match_count(match_info);
-				for (i = 0; i < match_count; i++) {
-					gchar *captured;
-					gchar var_name[32];
-
-					captured = g_match_info_fetch(match_info, i);
-					g_snprintf(var_name, sizeof(var_name),
-					           "BASH_REMATCH_%d", i);
-					bacon_environment_set(env, var_name,
-					                      captured ? captured : "");
-					g_free(captured);
-				}
-			}
-
-			g_match_info_free(match_info);
-			g_regex_unref(regex);
-			g_free(pat_str);
-			return result;
-		}
-
-		/* == and != with glob pattern matching */
-		if (g_strcmp0(next, "==") == 0) {
-			const gchar *rhs;
-
-			dbl_advance(ctx);
-			rhs = dbl_advance(ctx);
-			if (rhs == NULL)
-				return FALSE;
-			return g_pattern_match_simple(rhs, tok);
-		}
-		if (g_strcmp0(next, "!=") == 0) {
-			const gchar *rhs;
-
-			dbl_advance(ctx);
-			rhs = dbl_advance(ctx);
-			if (rhs == NULL)
-				return TRUE;
-			return !g_pattern_match_simple(rhs, tok);
-		}
-
-		/* < > lexicographic string comparison */
-		if (g_strcmp0(next, "<") == 0) {
-			const gchar *rhs;
-
-			dbl_advance(ctx);
-			rhs = dbl_advance(ctx);
-			if (rhs == NULL)
-				return FALSE;
-			return (g_strcmp0(tok, rhs) < 0);
-		}
-		if (g_strcmp0(next, ">") == 0) {
-			const gchar *rhs;
-
-			dbl_advance(ctx);
-			rhs = dbl_advance(ctx);
-			if (rhs == NULL)
-				return FALSE;
-			return (g_strcmp0(tok, rhs) > 0);
-		}
-
-		/* integer comparisons */
-		if (g_strcmp0(next, "-eq") == 0 || g_strcmp0(next, "-ne") == 0 ||
-		    g_strcmp0(next, "-lt") == 0 || g_strcmp0(next, "-gt") == 0 ||
-		    g_strcmp0(next, "-le") == 0 || g_strcmp0(next, "-ge") == 0)
-		{
-			const gchar *rhs;
-			glong a;
-			glong b;
-
-			dbl_advance(ctx);
-			rhs = dbl_advance(ctx);
-			if (rhs == NULL)
-				return FALSE;
-
-			a = strtol(tok, NULL, 10);
-			b = strtol(rhs, NULL, 10);
-
-			if (g_strcmp0(next, "-eq") == 0) return (a == b);
-			if (g_strcmp0(next, "-ne") == 0) return (a != b);
-			if (g_strcmp0(next, "-lt") == 0) return (a < b);
-			if (g_strcmp0(next, "-gt") == 0) return (a > b);
-			if (g_strcmp0(next, "-le") == 0) return (a <= b);
-			if (g_strcmp0(next, "-ge") == 0) return (a >= b);
-		}
-	}
-
-	/* bare string — true if non-empty */
-	return (tok[0] != '\0');
-}
-
-/*
- * dbl_eval_not:
- *
- * Handle ! negation prefix.
- */
-static gboolean
-dbl_eval_not(DblBracketCtx *ctx,
-             BaconEnvironment *env)
-{
-	if (dbl_peek(ctx) != NULL && g_strcmp0(dbl_peek(ctx), "!") == 0) {
-		dbl_advance(ctx);
-		return !dbl_eval_not(ctx, env);
-	}
-	return dbl_eval_primary(ctx, env);
-}
-
-/*
- * dbl_eval_and:
- *
- * Handle && logical AND (left-associative, short-circuit).
- */
-static gboolean
-dbl_eval_and(DblBracketCtx *ctx,
-             BaconEnvironment *env)
-{
-	gboolean result;
-
-	result = dbl_eval_not(ctx, env);
-
-	while (dbl_peek(ctx) != NULL && g_strcmp0(dbl_peek(ctx), "&&") == 0) {
-		dbl_advance(ctx);
-		if (!result) {
-			/* short-circuit: still parse RHS but discard */
-			(void)dbl_eval_not(ctx, env);
-		} else {
-			result = dbl_eval_not(ctx, env);
-		}
-	}
-
-	return result;
-}
-
-/*
- * dbl_eval_or:
- *
- * Handle || logical OR (left-associative, short-circuit).
- */
-static gboolean
-dbl_eval_or(DblBracketCtx *ctx,
-            BaconEnvironment *env)
-{
-	gboolean result;
-
-	result = dbl_eval_and(ctx, env);
-
-	while (dbl_peek(ctx) != NULL && g_strcmp0(dbl_peek(ctx), "||") == 0) {
-		dbl_advance(ctx);
-		if (result) {
-			/* short-circuit: still parse RHS but discard */
-			(void)dbl_eval_and(ctx, env);
-		} else {
-			result = dbl_eval_and(ctx, env);
-		}
-	}
-
-	return result;
-}
-
-/*
- * dbl_bracket_tokenise:
- *
- * Splits the content between [[ and ]] into tokens.  Whitespace
- * separates tokens.  Quoted strings (single or double) are kept as
- * one token with quotes stripped.  Special two-character operators
- * (&&, ||, ==, !=, =~) are split from adjacent text.
- *
- * Returns a NULL-terminated array of tokens.  Free with g_strfreev().
- * Sets *out_count to the number of tokens.
- */
-static gchar **
-dbl_bracket_tokenise(const gchar *text,
-                     gint        *out_count)
-{
-	GPtrArray *arr;
-	const gchar *p;
-
-	arr = g_ptr_array_new();
-	p = text;
-
-	while (*p != '\0') {
-		/* skip whitespace */
-		while (*p == ' ' || *p == '\t' || *p == '\n')
-			p++;
-		if (*p == '\0')
-			break;
-
-		/* single-quoted string */
-		if (*p == '\'') {
-			GString *s;
-
-			s = g_string_new(NULL);
-			p++;
-			while (*p != '\0' && *p != '\'') {
-				g_string_append_c(s, *p);
-				p++;
-			}
-			if (*p == '\'')
-				p++;
-			g_ptr_array_add(arr, g_string_free(s, FALSE));
-			continue;
-		}
-
-		/* double-quoted string */
-		if (*p == '"') {
-			GString *s;
-
-			s = g_string_new(NULL);
-			p++;
-			while (*p != '\0' && *p != '"') {
-				if (*p == '\\' && *(p + 1) != '\0') {
-					p++;
-					g_string_append_c(s, *p);
-				} else {
-					g_string_append_c(s, *p);
-				}
-				p++;
-			}
-			if (*p == '"')
-				p++;
-			g_ptr_array_add(arr, g_string_free(s, FALSE));
-			continue;
-		}
-
-		/* two-character operators */
-		if ((p[0] == '&' && p[1] == '&') ||
-		    (p[0] == '|' && p[1] == '|') ||
-		    (p[0] == '=' && p[1] == '~') ||
-		    (p[0] == '=' && p[1] == '=') ||
-		    (p[0] == '!' && p[1] == '='))
-		{
-			g_ptr_array_add(arr, g_strndup(p, 2));
-			p += 2;
-			continue;
-		}
-
-		/* single-character specials: ( ) ! < > */
-		if (*p == '(' || *p == ')' || *p == '<' || *p == '>') {
-			g_ptr_array_add(arr, g_strndup(p, 1));
-			p++;
-			continue;
-		}
-		if (*p == '!' && (*(p + 1) == ' ' || *(p + 1) == '\t' ||
-		    *(p + 1) == '(' || *(p + 1) == '\0'))
-		{
-			g_ptr_array_add(arr, g_strndup(p, 1));
-			p++;
-			continue;
-		}
-
-		/* ordinary word */
-		{
-			const gchar *start;
-
-			start = p;
-			while (*p != '\0' && *p != ' ' && *p != '\t' &&
-			       *p != '\n' && *p != '(' && *p != ')' &&
-			       *p != '\'' && *p != '"')
-			{
-				/* stop before two-char operators */
-				if ((p[0] == '&' && p[1] == '&') ||
-				    (p[0] == '|' && p[1] == '|') ||
-				    (p[0] == '=' && p[1] == '~') ||
-				    (p[0] == '=' && p[1] == '=') ||
-				    (p[0] == '!' && p[1] == '='))
-					break;
-				p++;
-			}
-			if (p > start)
-				g_ptr_array_add(arr, g_strndup(start,
-				                (gsize)(p - start)));
-		}
-	}
-
-	g_ptr_array_add(arr, NULL);
-	*out_count = (gint)(arr->len - 1);
-	return (gchar **)g_ptr_array_free(arr, FALSE);
-}
-
 /**
  * try_double_bracket_test:
  *
  * Handles:  [[ EXPRESSION ]]
- * Extended test command with regex, glob, &&/|| support.
  * Returns TRUE if the text was a [[ ]] command.
  */
 static gboolean
@@ -4078,67 +3608,29 @@ try_double_bracket_test(BaconShell  *self,
                         const gchar *text,
                         gint        *exit_code)
 {
-	BaconShellPrivate *priv;
-	const gchar *p;
+	BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
+	g_autofree gchar *expression = NULL;
+	const gchar *p = text + strspn(text, " \t\n");
 	const gchar *close;
-	gchar *inner;
-	gchar *expanded;
-	gchar **tokens;
-	gint count;
-	DblBracketCtx ctx;
-	gboolean result;
 
-	priv = bacon_shell_get_instance_private(self);
-
-	/* Find the start [[ */
-	p = text;
-	while (*p == ' ' || *p == '\t') p++;
-	if (p[0] != '[' || p[1] != '[')
+	if (p[0] != '[' || p[1] != '[' || !g_ascii_isspace(p[2]))
 		return FALSE;
-	if (p[2] != ' ' && p[2] != '\t')
-		return FALSE;
-
-	/* Find the closing ]] */
-	close = strstr(p + 3, "]]");
+	p += 2;
+	close = bacon_scan_test(p);
 	if (close == NULL)
 		return FALSE;
 
-	/* Extract content between [[ and ]] */
-	inner = g_strndup(p + 3, (gsize)(close - (p + 3)));
+	expression = g_strndup(p, (gsize)(close - p));
+	priv->unbound_error = FALSE;
+	*exit_code = bacon_cond_evaluate(priv->parser, priv->env, expression);
 
-	/* Perform variable expansion on the inner content
-	 * (compound commands run before global var expansion) */
-	expanded = bacon_parser_expand_variables(priv->parser, inner, priv->env);
-	g_free(inner);
-
-	/* Tilde expansion */
-	{
-		gchar *tilde_expanded;
-
-		tilde_expanded = bacon_parser_expand_tilde(priv->parser, expanded);
-		g_free(expanded);
-		expanded = tilde_expanded;
+	/* set -u, as for any other command */
+	if (priv->unbound_error) {
+		priv->unbound_error = FALSE;
+		*exit_code = 127;
+		if (!(priv->flags & BACON_FLAG_INTERACTIVE))
+			priv->running = FALSE;
 	}
-
-	/* Tokenise (no word splitting or glob expansion) */
-	tokens = dbl_bracket_tokenise(expanded, &count);
-	g_free(expanded);
-
-	/* Empty expression is false */
-	if (count == 0) {
-		g_strfreev(tokens);
-		*exit_code = 1;
-		return TRUE;
-	}
-
-	ctx.tokens = tokens;
-	ctx.count = count;
-	ctx.pos = 0;
-
-	result = dbl_eval_or(&ctx, priv->env);
-
-	g_strfreev(tokens);
-	*exit_code = result ? 0 : 1;
 	return TRUE;
 }
 
@@ -4688,7 +4180,7 @@ try_compound_command(BaconShell  *self,
         return try_case_command(self, text, exit_code);
 
     /* [[ extended test */
-    if (p[0] == '[' && p[1] == '[' && (p[2] == ' ' || p[2] == '\t'))
+    if (p[0] == '[' && p[1] == '[' && g_ascii_isspace(p[2]))
         return try_double_bracket_test(self, text, exit_code);
 
     /* (( arithmetic command )) */
@@ -6999,7 +6491,7 @@ starts_shell_compound(const gchar *text)
             return FALSE;
         name_end += 2;
         name_end += strspn(name_end, " \t");
-        if (*name_end != '{')
+        if (*name_end != '{' && *name_end != '\0')
             return FALSE;
     }
 

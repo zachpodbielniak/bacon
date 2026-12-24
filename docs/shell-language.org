@@ -926,6 +926,18 @@ $ bacon --norc -c '[[ 1 -lt 2 && 2 -lt 3 ]] && echo both'
 both
 #+end_example
 
+The expression is split into operators and operands as it is written, and an operand is expanded after that, when the test needs it: an operand after =&&= that is not reached does not run its command substitutions. The value of a variable is one operand whatever it holds, is not split or globbed, and never an operator. A malformed expression is an error with status 2.
+
+On the right of ~=~, ~==~ and ~!=~ an unquoted part is a pattern (with =@(a|b)= and the like), also when it comes from a variable, and a quoted part stands for itself. After ==~= the same holds for a regular expression.
+
+#+begin_example
+$ bacon --norc -c 'x="a && b"; [[ $x == "a && b" ]] && echo same'
+same
+$ bacon --norc -c 'p="a*"; [[ abc == $p ]] && echo pattern; [[ abc == "$p" ]] || echo literal'
+pattern
+literal
+#+end_example
+
 =BASH_REMATCH= after ==~= regex matching is populated:
 
 #+begin_example

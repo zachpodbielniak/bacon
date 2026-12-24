@@ -1407,7 +1407,8 @@ for exactly how each was checked):
 | =src/bacon-enums.h= | ~BaconHookPoint~/~BaconHookType~, ~BaconModulePriority~, ~BaconModuleState~ |
 | =src/main.c= | Entry point: CLI parsing, RC-file sourcing, module search-path setup, ~$BACON_ARGS~ merge, ~--dump-tokens~/~--dump-ast~/~--generate-c~ |
 | =src/core/bacon-shell.c= | The REPL, the expansion→parse→execute driver, compound commands, signal self-pipe, prompt rendering |
-| =src/core/bacon-scan.c= | Where a quote, substitution, parenthesis, word or assignment ends in unexpanded text; private, used by every pass that runs before the tokenizer |
+| =src/core/bacon-scan.c= | Where a quote, substitution, parenthesis, word, assignment, statement or compound command ends in unexpanded text; private, used by every pass that runs before the tokenizer |
+| =src/core/bacon-cond.c= | The expression of =[[ ]]=: splits the source, then expands and compares its operands; private |
 | =src/core/bacon-parser.c= | Tokenizer and all five text-expansion passes (variables, tilde, braces, history) plus token→pipeline parsing |
 | =src/core/bacon-pipeline.c= | Fork/exec and in-process execution, redirection application, job-control integration, pipefail/PIPESTATUS |
 | =src/core/bacon-job-manager.c= | Job table, fg/bg, reaping |

@@ -46,6 +46,7 @@ This audit follows command input through completion, shell/C selection, statemen
 | After a compound command | What followed =fi=, =done=, =esac=, =]]=, =)= or =}= on the same line or the next was dropped | The compound command is one statement and what follows is another |
 | Nested compound commands | =done=, =fi= and =esac= were matched by counting one keyword, so a nested loop, or =echo done=, ended the outer one | =bacon-scan.c= steps over a nested command whole and reads a reserved word only where a command may start |
 | =break= and =continue= | The rest of the body ran on, and =continue 2= stayed in the inner loop | The rest of the list is not run, and what is left of a level goes to the loop around |
+| Operands of =[[ ]]= | The text was expanded and split after, so =&&=, === or =)= in a value was read as part of the expression, and a quoted pattern still matched as one | =bacon-cond.c= splits the source and expands each operand when it is needed; what was quoted stands for itself in a pattern or a regular expression |
 | Test coverage | =test-parser.c= implemented its own substitute lexer and expanders | Its existing assertions now call production APIs |
 
 * Architectural findings
@@ -74,7 +75,7 @@ These are not claims of Bash parity. The wider language implementation still nee
 - Under =set -e= a failing condition, or a command before =&&= or =||=, ends the shell; bash ignores it there.
 - A pipe, a =&= or a redirection after =done=, =fi=, =esac= or =}= is ignored.
 - Assignment-value expansion and adjacent expansions still use a serialized-word representation rather than a complete Bash word AST; the splitting regressions do not certify all array contexts. In =a=1 b=$a= every value is expanded before the first is assigned.
-- =[[ ]]= still expands its text before splitting it into operands, so a quote or operator in a value is read as part of the expression.
+- =[[ ]]= matches ==~= with PCRE and not POSIX extended regular expressions, and compares integers without evaluating arithmetic in the operands.
 
 * Regression commands
 

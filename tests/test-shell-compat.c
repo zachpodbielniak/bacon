@@ -160,6 +160,29 @@ static const ShellCase cases[] = {
 	{ "break-in-function", "f() { break 2>/dev/null; }; for i in 1 2; do f; echo $i; done" },
 	{ "exit-in-loop", "while true; do exit 5; done; echo WRONG" },
 	{ "data-is-not-a-line", "x='a\necho WRONG; echo WRONG'\nfor i in 1; do\ny=$x\necho \"$y\"\necho $y\ndone" },
+
+	/* The operators of [[ ]] are the ones written in it.  An operand is
+	 * expanded afterwards, without splitting or globbing. */
+	{ "test-value-and", "x='a && b'; [[ $x == 'a && b' ]] && echo yes; [[ $x ]] && echo set" },
+	{ "test-value-or", "x='a || z'; [[ z == $x ]] || echo no; x='1 || 1'; [[ $x -eq 0 ]] || echo no" },
+	{ "test-value-equals", "x='='; [[ $x == '=' ]] && echo yes; x='a = a'; [[ $x == a ]] || echo no; [[ -n $x ]] && echo set" },
+	{ "test-value-paren", "x=')'; [[ ( $x == ')' ) ]] && echo yes; x='( a'; [[ $x == '( a' ]] && echo yes" },
+	{ "test-value-operators", "for x in -f ! '<' '>' == '=~' ']]' -n; do [[ $x == \"$x\" ]] && echo \"$x\"; [[ $x ]] && echo set; done" },
+	{ "test-value-empty", "x=; [[ $x == '' ]] && echo empty; [[ -z $x ]] && echo z; [[ -n $x ]] || echo n; [[ $x ]] || echo bare; [[ $nope != a ]] && echo unset" },
+	{ "test-value-blanks", "x='a  b '; [[ $x == 'a  b ' ]] && echo yes; [[ $x == a* ]] && echo pattern; [[ -n $x ]] && echo set" },
+	{ "test-value-quotes", "x='\"a\"'; [[ $x == '\"a\"' ]] && echo yes; [[ $x == a ]] || echo no; x=\"'\"; [[ $x == \"'\" ]] && echo yes" },
+	{ "test-value-backslash", "x='a\\b'; [[ $x == 'a\\b' ]] && echo yes; [[ $x == \"$x\" ]] && echo yes; p='a\\*'; [[ 'a*' == $p ]] && echo escaped" },
+	{ "test-value-substitution", "x='$(echo WRONG >&2)`echo WRONG >&2`'; [[ $x == *WRONG* ]] && echo data; [[ $(printf 'a) && b') == 'a) && b' ]] && echo output" },
+	{ "test-no-glob", "[[ * == '*' ]] && echo yes; x='*'; [[ $x == '*' ]] && echo yes" },
+	{ "test-pattern", "p='a*'; [[ abc == $p ]] && echo pattern; [[ abc = $p ]] && echo pattern; [[ abc == \"$p\" ]] || echo literal; [[ 'a*' == \"$p\" ]] && echo same; [[ abc != \"$p\" ]] && echo differs" },
+	{ "test-pattern-parts", "[[ abc == \"a\"* ]] && echo a; [[ abc == a\"*\" ]] || echo b; [[ 'a*' == a\\* ]] && echo c; [[ abc == 'a'?c ]] && echo d; [[ abc == [^b]bc ]] && echo e; [[ x.c == *.@(c|h) ]] && echo f" },
+	{ "test-regex", "r='^(a|b)+$'; [[ abab =~ $r ]] && echo pattern \"${BASH_REMATCH[1]}\"; [[ abab =~ \"$r\" ]] || echo literal; [[ $r =~ \"$r\" ]] && echo same; [[ abc =~ a\".\"c ]] || echo dot; [[ abc =~ a\\.c ]] || echo dot" },
+	{ "test-regex-word", "[[ 'a b' =~ (a b) ]] && echo group; [[ ab =~ x|b ]] && echo or; [[ ( ab =~ ^[[:alpha:]]+$ ) && a == a ]] && echo class; r='a b'; [[ 'xa b' =~ $r ]] && echo blank" },
+	{ "test-short-circuit", "[[ a == b && $(echo WRONG >&2) == x ]]; echo $?; [[ a == a || $(echo WRONG >&2) ]]; echo $?" },
+	{ "test-grouping", "[[ ! a == a || b == b ]] && echo a; [[ ! ( a == b ) && ( a == b || c == c ) ]] && echo b; [[ a==b ]] && echo word" },
+	{ "test-brackets", "[[ 'a ]] b' == a* ]] && echo a; [[ 'x]]' == *\"]]\" ]] && echo b; x=']]'; [[ $x == ']]' ]] && echo c" },
+	{ "test-lines", "[[ a == a &&\nb == b\n]] && echo yes" },
+	{ "test-set", "x=; [[ -v x ]] && echo set; [[ -v nope ]] || echo unset" },
 };
 
 /* Read a capture after flushing all C/GLib output. The shell runs with
@@ -245,6 +268,7 @@ test_script_lines(void)
 {
 	static const gchar *const script =
 		"f() {\nx=$1\necho $x\n}\nf one\n"
+		"g()\n{\nx=$1$1\necho $x\n}\ng o\n"
 		"n=0; while [ $n -lt 2 ]; do\nn=$((n+1))\nif [ $n = 2 ]; then\n"
 		"y=$n\necho two$y\nfi\ndone\n( z=3\necho $z )\n";
 	g_autoptr(BaconShell) shell = bacon_shell_new(0);
@@ -264,7 +288,7 @@ test_script_lines(void)
 	close(saved_out);
 	actual = read_capture(output);
 	fclose(output);
-	g_assert_cmpstr(actual, ==, "one\ntwo2\n3\n");
+	g_assert_cmpstr(actual, ==, "one\noo\ntwo2\n3\n");
 }
 
 /* Use the production tokenizer, including the zero-length WORD tokens

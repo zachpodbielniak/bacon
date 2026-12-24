@@ -112,7 +112,7 @@ The documented set is kept in sync with the code by `tests/test-docs-consistency
 7. C code detection (crispy)
 8. Tokenize + parse
 
-A pass that reads text before tokenization never tracks quotes by toggling a flag at `"`: a quote inside `$( )` belongs to the substitution. Ask `bacon_scan_quoted()` / `bacon_scan_substitution()` (`src/core/bacon-scan-private.h`).
+A pass that reads text before tokenization never tracks quotes by toggling a flag at `"`: a quote inside `$( )` belongs to the substitution. Ask `bacon_scan_quoted()` / `bacon_scan_substitution()` (`src/core/bacon-scan-private.h`). The same file says where a statement, a compound command or the list in one ends: never look for `done`, `fi` or `]]` with a string search. Syntax is split first and values are expanded after, so that a value never becomes an operator; `[[ ]]` does it in `src/core/bacon-cond.c`.
 
 ### Variable Expansion Forms
 

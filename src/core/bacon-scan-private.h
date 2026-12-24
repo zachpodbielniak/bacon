@@ -27,6 +27,9 @@ G_GNUC_INTERNAL const gchar *bacon_scan_quoted (const gchar *p);
 G_GNUC_INTERNAL const gchar *bacon_scan_substitution (const gchar *p,
                                                       gboolean     in_dquote);
 
+G_GNUC_INTERNAL const gchar *bacon_scan_expansion (const gchar *p,
+                                                   gboolean     in_dquote);
+
 G_GNUC_INTERNAL const gchar *bacon_scan_paren (const gchar *p);
 
 G_GNUC_INTERNAL const gchar *bacon_scan_word (const gchar *p);

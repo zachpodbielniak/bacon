@@ -277,6 +277,31 @@ bacon_scan_substitution(const gchar *p, gboolean in_dquote)
 }
 
 /*
+ * bacon_scan_expansion:
+ * @p: a position outside single quotes
+ * @in_dquote: whether @p is inside double quotes
+ *
+ * Returns: (nullable): the position after the substitution, $name or
+ *   parameter of one character starting at @p, or NULL
+ */
+const gchar *
+bacon_scan_expansion(const gchar *p, gboolean in_dquote)
+{
+	const gchar *end = bacon_scan_substitution(p, in_dquote);
+
+	if (end != NULL || *p != '$')
+		return end;
+	p++;
+	if (g_ascii_isalpha(*p) || *p == '_') {
+		while (g_ascii_isalnum(*p) || *p == '_')
+			p++;
+		return p;
+	}
+	return g_ascii_isdigit(*p) || (*p != '\0' && strchr("?$!#@*-", *p) != NULL) ?
+	       p + 1 : NULL;
+}
+
+/*
  * bacon_scan_paren:
  * @p: the position after an opening parenthesis
  *
@@ -423,17 +448,7 @@ bacon_scan_quote_subscripts(const gchar *text)
 				p += 2;
 				continue;
 			}
-			end = bacon_scan_substitution(p, FALSE);
-			if (end == NULL && *p == '$') {
-				/* $name, or a parameter of one character */
-				end = p + 1;
-				if (g_ascii_isalpha(*end) || *end == '_') {
-					while (g_ascii_isalnum(*end) || *end == '_')
-						end++;
-				} else if (*end != ']') {
-					end++;
-				}
-			}
+			end = bacon_scan_expansion(p, FALSE);
 			if (end == NULL) {
 				p++;
 				continue;
