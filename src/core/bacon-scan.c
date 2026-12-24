@@ -543,12 +543,19 @@ skip_space(const gchar *p)
 
 static const gchar *scan_compound (const gchar *p, gboolean *open, guint depth);
 
+/* What ends a list besides the words asked for. */
+typedef enum {
+	LIST_WHOLE,     /* nothing */
+	LIST_STATEMENT, /* the operator after the first statement */
+	LIST_PART       /* that, or the pipe after the first command */
+} ListExtent;
+
 /*
  * scan_list:
  * @p: where a command may start
  * @words: (nullable): what ends the list: reserved words, which count only
  *   where a command may start, ")" and ";;"
- * @statement: whether the operator after the first statement ends it too
+ * @extent: what else ends it
  * @open: (out): set when a compound command in the list is not closed
  *
  * A compound command is stepped over whole, so a word or an operator of
@@ -561,7 +568,7 @@ static const gchar *
 scan_list(
 	const gchar *p,
 	const gchar *const *words,
-	gboolean statement,
+	ListExtent extent,
 	gboolean *open,
 	guint depth
 ){
@@ -592,7 +599,7 @@ scan_list(
 			continue;
 		}
 		if (*p == '\n') {
-			if (statement && !joined)
+			if (extent != LIST_WHOLE && !joined)
 				return p;
 			p++;
 			command = word = TRUE;
@@ -610,24 +617,30 @@ scan_list(
 			continue;
 		}
 		if (*p == ';' || (*p == '&' && p[1] == '&') || (*p == '|' && p[1] == '|')) {
-			if (statement)
+			if (extent != LIST_WHOLE)
 				return p;
 			p += *p == ';' ? 1 : 2;
 			command = word = TRUE;
 			continue;
 		}
 		if (*p == '|') {
+			if (extent == LIST_PART)
+				return p;
 			p += p[1] == '&' ? 2 : 1;
 			command = joined = word = TRUE;
 			continue;
 		}
 		if (*p == '<' || *p == '>' || (*p == '&' && p[1] == '>')) {
 			p += strspn(p, "<>&");
+			if (*p == '|' && p[-1] == '>')
+				p++; /* ">|" is no pipe */
 			command = joined = FALSE;
 			word = TRUE;
 			continue;
 		}
 		if (*p == '&') {
+			if (extent != LIST_WHOLE)
+				return p;
 			p++;
 			command = word = TRUE;
 			joined = FALSE;
@@ -703,7 +716,7 @@ scan_list(
 			p++;
 	}
 
-	return statement ? p : NULL;
+	return extent != LIST_WHOLE ? p : NULL;
 }
 
 /* The position after the case command whose keyword is at @p. */
@@ -723,7 +736,7 @@ scan_case(const gchar *p, gboolean *open, guint depth)
 		if (p == NULL)
 			return NULL;
 		*open = FALSE;
-		p = scan_list(p + 1, ends, FALSE, open, depth);
+		p = scan_list(p + 1, ends, LIST_WHOLE, open, depth);
 		*open = TRUE;
 		if (p == NULL)
 			return NULL;
@@ -761,7 +774,7 @@ scan_compound(const gchar *p, gboolean *open, guint depth)
 	for (i = 0; i < G_N_ELEMENTS(kinds); i++) {
 		if (!at_word(p, kinds[i].open))
 			continue;
-		p = scan_list(p + strlen(kinds[i].open), kinds[i].close, FALSE,
+		p = scan_list(p + strlen(kinds[i].open), kinds[i].close, LIST_WHOLE,
 		              open, depth);
 		*open = p == NULL;
 		return p != NULL ? p + strlen(kinds[i].close[0]) : NULL;
@@ -788,7 +801,7 @@ scan_compound(const gchar *p, gboolean *open, guint depth)
 		}
 	}
 	if (*p == '(') {
-		end = scan_list(p + 1, paren, FALSE, open, depth);
+		end = scan_list(p + 1, paren, LIST_WHOLE, open, depth);
 		*open = end == NULL;
 		return end != NULL ? end + 1 : NULL;
 	}
@@ -840,8 +853,8 @@ bacon_scan_compound(const gchar *p, gboolean *open)
  * @p: where a statement starts
  * @open: (out): whether a compound command in it is not closed
  *
- * Returns: the position of the ";", "&&", "||" or newline that ends the
- *   statement, or the end of the text
+ * Returns: the position of the ";", "&", "&&", "||" or newline that ends
+ *   the statement, or the end of the text
  */
 const gchar *
 bacon_scan_statement(const gchar *p, gboolean *open)
@@ -849,7 +862,25 @@ bacon_scan_statement(const gchar *p, gboolean *open)
 	const gchar *end;
 
 	*open = FALSE;
-	end = scan_list(p, NULL, TRUE, open, 0);
+	end = scan_list(p, NULL, LIST_STATEMENT, open, 0);
+	return end != NULL ? end : p + strlen(p);
+}
+
+/*
+ * bacon_scan_part:
+ * @p: where a part of a pipeline starts
+ * @open: (out): whether a compound command in it is not closed
+ *
+ * Returns: the position of the "|" or of the operator that ends the part,
+ *   or the end of the text
+ */
+const gchar *
+bacon_scan_part(const gchar *p, gboolean *open)
+{
+	const gchar *end;
+
+	*open = FALSE;
+	end = scan_list(p, NULL, LIST_PART, open, 0);
 	return end != NULL ? end : p + strlen(p);
 }
 
@@ -866,7 +897,7 @@ bacon_scan_until(const gchar *p, const gchar *const *words)
 {
 	gboolean open = FALSE;
 
-	return scan_list(p, words, FALSE, &open, 0);
+	return scan_list(p, words, LIST_WHOLE, &open, 0);
 }
 
 /*

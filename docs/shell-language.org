@@ -258,71 +258,48 @@ one-liner starting with an assignment does not work)
 
 ** Default / assign / alternative / error forms
 
-| Syntax                 | Effect                        | Verified |
-|-------------------------+--------------------------------+----------|
-| =${VAR:-default}=      | Use default if unset/empty     | yes |
-| =${VAR:=default}=      | Assign default if unset/empty  | yes |
-| =${VAR:+value}=        | Use value if VAR is set        | yes |
-| =${VAR:?message}=      | Error if unset/empty           | *does not error* — see below |
+| Syntax | Unset | Set and empty | Otherwise |
+|--------+-------+---------------+-----------|
+| =${VAR-word}= | word | (empty) | the value |
+| =${VAR:-word}= | word | word | the value |
+| =${VAR=word}= | assigns word | (empty) | the value |
+| =${VAR:=word}= | assigns word | assigns word | the value |
+| =${VAR+word}= | (empty) | word | word |
+| =${VAR:+word}= | (empty) | (empty) | word |
+| =${VAR?word}= | error | (empty) | the value |
+| =${VAR:?word}= | error | error | the value |
+
+The word is expanded only when it is used. It is read as the text around it is: its quotes group and are removed, and what is not quoted is split. VAR may be an element, =$@= or an array:
 
 #+begin_example
-$ bacon --norc -c 'echo ${VAR:-N}'
-N
-$ cat > /tmp/strops.sh <<'EOF'
-v=""
-echo ${v:-default}
-echo ${v:=assigned}
-echo $v
-echo ${w:+has}
-EOF
-$ bacon --norc /tmp/strops.sh
-default
-assigned
-assigned
-(blank -- w stays unset)
+$ bacon --norc -c 'for i in ${x:-"a b" c}; do echo "<$i>"; done'
+<a b>
+<c>
+$ bacon --norc -c 'a=(); echo "${a[@]:-none}"'
+none
 #+end_example
 
-*Divergence / limitation:* =${VAR:?message}= does *not* raise an error or
-change the exit status when =VAR= is unset — it silently expands to the
-empty string:
+An error prints the word, or =parameter not set=, and the command is not run. Outside a prompt the shell ends there with status 127, or 1 in a subshell, as it does for an unset variable under =set -u=. What is no form of =${ }= at all is an error too, =bad substitution=, with status 1.
 
 #+begin_example
-$ bacon --norc -c 'echo ${y?msg}'; echo "exit:$?"
-exit:0
+$ bacon --norc -c 'echo ${y?msg}; echo not reached'; echo "exit:$?"
+bacon: y: msg
+exit:127
 #+end_example
-bash would print =bash: y: msg= to stderr and exit 1 (in a script) or
-abort the command (interactively). Treat =${VAR:?...}= as unimplemented
-in bacon for now.
 
 ** Substring
 
-| Syntax                   | Effect                          |
-|---------------------------+----------------------------------|
-| =${VAR:offset}=          | Substring from offset            |
-| =${VAR:offset:length}=   | Substring with length            |
+=${VAR:offset}= and =${VAR:offset:length}=. Both are arithmetic expressions that, like an array index, only read. A negative offset counts from the end and needs a blank or parentheses, because =${VAR:-N}= is the default-value operator. A negative length is a position counted from the end. On =$@=, =$*= and all the elements of an array the operator selects elements, and =$@= counts from 1.
 
 #+begin_example
-$ cat > /tmp/sub.sh <<'EOF'
-u=foobar
-echo ${u:2}
-echo ${u:2:3}
-EOF
-$ bacon --norc /tmp/sub.sh
-obar
-oba
+$ bacon --norc -c 'x=abcdef; i=2; echo ${x:$i} ${x:2:3} ${x: -3} ${x:1:-1}'
+cdef cde def bcde
+$ bacon --norc -c 'set -- a b c d; echo ${@:2:2}; a=(x y z); echo ${a[@]:1}'
+b c
+y z
 #+end_example
 
-*Known limitation (documented in CLAUDE.md, confirmed here):* bash's
-negative-offset form =${VAR: -N}= (space before the minus, meaning "N
-from the end") is not supported — it silently expands to empty rather
-than counting from the end:
-
-#+begin_example
-$ bacon --norc -c 'x=abcdef; echo ${x: -3}'
-(empty)
-#+end_example
-=${VAR:-N}= (no space) is the *different*, and supported, default-value
-operator — do not confuse the two.
+*Divergence:* offsets and lengths count bytes, not characters, and so does =${#VAR}=.
 
 ** Prefix/suffix stripping and glob substitution
 
@@ -334,6 +311,8 @@ operator — do not confuse the two.
 | =${VAR%%pattern}=   | Strip longest matching suffix  |
 | =${VAR/pat/rep}=    | Replace first match             |
 | =${VAR//pat/rep}=   | Replace all matches             |
+
+The pattern is expanded, and what is quoted in it stands for itself: =${f%$ext}=, =${p//\//:}=, =${x#"$literal"}=. The pattern of a replacement ends at the first =/= that is neither quoted nor escaped. On =$@= and on all the elements of an array each operator applies to every element.
 
 All of these use glob (=fnmatch()=) patterns, not regexes
 (=glob_replace()=/=glob_match_substr()=, =bacon-parser.c:1200-1330=), so
@@ -400,6 +379,8 @@ $ bacon --norc /tmp/ind.sh
 hello
 #+end_example
 
+The operators apply to the variable that is named: =${!name:-none}=, =${!name%.txt}=. The name of an array element or =a[@]= will do as well. A name that is not set is an error. =${!prefix*}= and =${!prefix@}= are the names of the variables that start with =prefix=.
+
 ** Array-related forms
 
 See *Arrays* below for =${arr[i]}=, =${#arr[@]}=, =${arr[@]}=,
@@ -458,7 +439,7 @@ $ bacon --norc /tmp/arith.sh
 -5 5 1 0
 #+end_example
 
-Variable references work without a leading =$= inside =$(( ))=, and all
+The expression is expanded first, so =$x=, =${x:-1}= and =$(cmd)= may stand in it. Variable references work without a leading =$= inside =$(( ))=, and all
 the compound-assignment operators mutate the shell variable directly
 (=arith_parse_atom()=, =bacon-parser.c:631-706=):
 
@@ -531,6 +512,15 @@ Backticks work the same way and can be nested inside double quotes:
 $ bacon --norc -c 'echo `echo nested`'
 nested
 #+end_example
+
+The status of the last substitution is the status of the command when nothing else in it runs, so an assignment can be tested:
+
+#+begin_example
+$ bacon --norc -c 'x=$(exit 3) || echo "failed: $?"'
+failed: 3
+#+end_example
+
+A command that expands to nothing, such as =$empty=, does nothing and has status 0.
 
 * Process Substitution: =<(cmd)= / =>(cmd)=
 
@@ -666,16 +656,7 @@ $ bacon --norc -c 'cd /tmp/globtest; echo [^a]*.txt'
 b.txt
 #+end_example
 
-*Minor bug:* bash's alternate negation syntax =[!...]= (as opposed to
-=[^...]=) does not work cleanly — it produced a garbled literal
-(=[]*.txt=) rather than either a correct negated match or the untouched
-original pattern:
-
-#+begin_example
-$ bacon --norc -c 'cd /tmp/globtest; echo [!a]*.txt'
-[]*.txt
-#+end_example
-Use =[^...]= instead.
+=[!...]= negates as =[^...]= does.
 
 ** The dot-rule
 
@@ -814,39 +795,12 @@ w2
 
 ** case, with glob patterns and =|= alternation
 
-*Serious bug:* the =case= subject is *not variable-expanded* before
-pattern matching (=try_case_command()= extracts the raw text between
-=case= and =in= via =extract_between()=, =bacon-shell.c:3050=, with no
-call to =bacon_parser_expand_variables()= on it). =case $VAR in ...=
-therefore matches the literal, unexpanded string =\"$VAR\"= against each
-pattern. (Fixed: the subject is now expanded before matching.)
+The subject and the patterns are expanded. What is quoted in a pattern stands for itself, a =|= in quotes included, and patterns are matched with =fnmatch()=, so =[a-z]= works.
 
 #+begin_example
-$ cat > /tmp/case.sh <<'EOF'
-w=stop
-echo debug:$w
-case $w in stop) echo stopping ;; *) echo unknown ;; esac
-EOF
-$ bacon --norc /tmp/case.sh
-debug:stop
-unknown
+$ bacon --norc -c 'w=stop; case $w in "st*") echo no ;; st*|go) echo $w ;; esac'
+stop
 #+end_example
-=$w= is confirmed to correctly hold =stop= (the =echo debug:$w= line
-proves it), yet the =case= falls through to the =*)= arm. A literal
-subject works fine:
-
-#+begin_example
-$ bacon --norc -c 'case stop in stop) echo stopping ;; *) echo unknown ;; esac'
-stopping
-#+end_example
-
-Glob patterns and =|= alternation in the arms themselves are correctly
-implemented (fnmatch-based, same as the tests in
-=tests/test-control-flow.c=) — the bug is specifically that the subject
-being matched against them is never expanded when it is a variable
-reference (or any other expansion). **Given this bug, =case= is not
-safe to use on a variable today; treat it as broken for that, the single
-most common use of =case=, until fixed.**
 
 ** break / continue
 
@@ -949,7 +903,7 @@ $ bacon --norc -c '(cd /tmp; pwd)'
 /tmp
 #+end_example
 
-Redirections after the closing =)= apply to the subshell.
+Redirections after the closing =)= apply to the subshell, as those after any compound command do, see *Redirection*.
 
 ** Brace groups: ={ cmd1; cmd2; }=
 
@@ -1035,6 +989,17 @@ bash would refuse with =bash: /tmp/nc.txt: cannot overwrite existing
 file= and a non-zero status. Do not rely on =set -C= for safety in
 bacon today.
 
+** Compound commands
+
+Redirections after =done=, =fi=, =esac=, =}=, =)= and =]]= are for everything in the command. They are expanded once, before it runs, and undone after it:
+
+#+begin_example
+$ bacon --norc -c 'while read a b; do echo "$b"; done <<< "1 2"; { echo x; echo y; } > /dev/null'
+2
+#+end_example
+
+A file that cannot be opened is reported, and the command is not run and has status 1. Anything but a redirection after a compound command is a syntax error with status 2. A redirection in the definition of a function is not supported.
+
 ** Here-strings and heredocs
 
 #+begin_example
@@ -1072,31 +1037,32 @@ second
 
 * Pipelines
 
-Multi-stage pipelines (=cmd1 | cmd2 | cmd3=) work across builtins,
-external binaries, and crispy/bash stages alike (see
-=test-pipeline-exec.c=). =pipefail= is a recognized =set -o= option, but:
-
-** Bug/limitation: =pipefail= did not change the observed exit status
+The parts of =cmd1 | cmd2 | cmd3= run at the same time, each in a process of its own. A part may be a program, a builtin, a function, an assignment or any compound command. What a part sets is gone when it ends, as in bash without =lastpipe=:
 
 #+begin_example
-$ bacon --norc -c 'set -o pipefail; false | true; echo $?'
-0
-$ bacon --norc -c 'false | true; echo $?'
+$ bacon --norc -c 'printf "1\n2\n" | while read x; do echo "got $x"; done'
+got 1
+got 2
+$ bacon --norc -c 'n=0; echo a | { read x; n=1; }; echo $n'
 0
 #+end_example
-With =pipefail= on, bash would report the pipeline's exit status as the
-rightmost *non-zero* stage's status, i.e. 1 here, not the trailing
-=true='s 0. Both bacon runs above report 0 regardless of the
-=pipefail= setting, so treat the pipefail exit-status semantics as not
-currently reliable — verify with your own bacon build/version before
-depending on it in a script.
+
+When one part is a compound command or an assignment, every part is expanded by the copy of the shell that runs it. Command interceptors of modules are not offered such a pipeline; the commands in its parts are offered to them one by one.
+
+A command that does not exist is reported by its own part, with status 127 in =PIPESTATUS=, and the others run.
+
+The status is that of the last part, or under =set -o pipefail= of the last one that failed. =!= in front inverts it, for a compound command as well. A =&= after a compound command or a pipeline runs it in the background. The =[1] PID= line is shown only by a shell somebody types at.
+
+** =set -e=
+
+A command that fails ends the shell, except when its status is looked at: the condition of =if=, =while= or =until=, a command before =&&= or =||=, and one after =!=. That holds for everything such a command runs, a function included. An assignment whose =$( )= fails counts as a failing command. Inside a =$( )= the option is off, as in bash.
 
 * Divergences from bash
 
 A consolidated list of everything above, roughly in order of how often
 it will bite:
 
-1. *(Fixed.)* What followed a compound command, a =[[ ]]= test, a subshell or an assignment on the same line was dropped. Each is a statement of its own now. A pipe, a =&= or a redirection after =done=, =fi=, =esac= or =}= is still ignored.
+1. *(Fixed.)* What followed a compound command, a =[[ ]]= test, a subshell or an assignment on the same line was dropped. Each is a statement of its own now. A pipe, a =&= or a redirection after it works too.
 
 2. *(Fixed.)* Compound commands and function definitions may span lines in a script file, and each line of a body is expanded when it runs. A line that is only ={= starts a C block there, not a brace group.
 
@@ -1108,17 +1074,13 @@ it will bite:
 
 4. *(Fixed.)* =case $VAR in ...= now matches. The subject was
    compared unexpanded, so it never matched any arm, including =*)=. It
-   is expanded and unquoted before matching. A quoted *pattern* is still
-   compared with its quotes.
+   is expanded and unquoted before matching, and so are the patterns.
 
 5. *(Fixed.)* Compound commands nest in any combination.
 
-6. **=${VAR:?message}=** does not error on an unset variable; it
-   silently expands to empty.
+6. *(Fixed.)* =${VAR:?message}= is an error on an unset variable.
 
-7. **=${VAR: -N}=** (bash negative-offset substring, space required
-   before the minus) is not supported; use =${VAR:offset:length}= with
-   a non-negative offset, or compute the offset yourself.
+7. *(Fixed.)* =${VAR: -N}= counts from the end. Substrings count bytes, not characters.
 
 8. *(Fixed.)* Negative array indices count from the end.
 
@@ -1142,14 +1104,11 @@ it will bite:
 13. **=set -C= (noclobber) does not prevent overwriting an existing
     file** despite being a recognized flag.
 
-14. **=pipefail=** did not change the observed exit status of a failing
-    pipeline in this build — verify independently before relying on it.
+14. *(Fixed.)* =pipefail= decides the status of a pipeline.
 
 15. **=++= and =--=** are not implemented in arithmetic, so =for ((i=0;i<3;i++))= never ends; write =i+=1=.
 
-16. **=[!...]=** bracket-negation syntax in globs produces a garbled
-    result; use =[^...]= instead (fnmatch's negation form, which works
-    correctly).
+16. *(Fixed.)* =[!...]= negates like =[^...]=. The =!= was taken for history.
 
 17. *(Fixed.)* =FOO=bar cmd= and any leading =NAME=value= used to
     swallow the rest of the line: the value ran to end-of-input, so the

@@ -11,6 +11,8 @@
 #include "bacon-environment.h"
 #include "bacon-io-context.h"
 #include "bacon-shell.h"
+#include "bacon-shell-private.h"
+#include "bacon-pipeline-private.h"
 #include "bacon-job-manager.h"
 #include "bacon-terminal-private.h"
 #include "../interfaces/bacon-executable.h"
@@ -529,6 +531,19 @@ apply_redirections_child(BaconPipelineStage *stage)
     return TRUE;
 }
 
+gboolean
+bacon_pipeline_stage_redirect(BaconPipelineStage *stage, int **saved_fds,
+                              guint *n_saved)
+{
+	return apply_redirections_inprocess(stage, saved_fds, n_saved);
+}
+
+void
+bacon_pipeline_stage_restore(int *saved_fds, guint n_saved)
+{
+	restore_redirections_inprocess(saved_fds, n_saved);
+}
+
 /**
  * build_argv_strv:
  * @stage: a #BaconPipelineStage
@@ -554,6 +569,49 @@ build_argv_strv(BaconPipelineStage *stage)
     result[argv->len] = NULL;
 
     return result;
+}
+
+/*
+ * run_stage_in_child:
+ *
+ * Runs a stage of the shell's own in the child forked for it: source, a
+ * function or a builtin.  They used to be looked up as programs, so a loop
+ * or `read` could not stand in a pipeline.
+ *
+ * Returns: whether it was one; for a program it returns FALSE
+ */
+static gboolean
+run_stage_in_child(BaconPipelineStage *stage, BaconShell *shell, gint *code)
+{
+	GPtrArray *argv = bacon_pipeline_stage_get_argv(stage);
+	BaconExecutable *exec = bacon_pipeline_stage_get_executable(stage);
+	g_autoptr(GError) error = NULL;
+
+	if (shell == NULL)
+		return FALSE;
+
+	if (bacon_pipeline_stage_is_source(stage)) {
+		bacon_shell_enter_child(shell);
+		*code = bacon_shell_run_script(shell, g_ptr_array_index(argv, 0));
+	} else if (bacon_shell_has_function(shell, g_ptr_array_index(argv, 0))) {
+		bacon_shell_enter_child(shell);
+		*code = bacon_shell_call_function(shell, argv);
+	} else if (exec != NULL && BACON_IS_COMMAND(exec)) {
+		g_autofree gchar **argv_strv = build_argv_strv(stage);
+
+		bacon_shell_enter_child(shell);
+		*code = bacon_command_run(BACON_COMMAND(exec), (gint)argv->len,
+		                          argv_strv, shell, &error);
+		if (error != NULL) {
+			g_printerr("bacon: %s\n", error->message);
+			*code = 1;
+		}
+	} else {
+		return FALSE;
+	}
+	fflush(stdout);
+	fflush(stderr);
+	return TRUE;
 }
 
 gint
@@ -684,6 +742,10 @@ bacon_pipeline_execute(BaconPipeline  *self,
         }
     }
 
+    /* A child that goes on as the shell flushes what it inherits. */
+    fflush(stdout);
+    fflush(stderr);
+
     /* Fork/exec each stage */
     for (i = 0; i < n_stages; i++) {
         BaconPipelineStage *stage;
@@ -809,6 +871,13 @@ bacon_pipeline_execute(BaconPipeline  *self,
                 if (!apply_redirections_child(stage))
                     _exit(1);
 
+                {
+                    gint code;
+
+                    if (run_stage_in_child(stage, shell, &code))
+                        _exit(code);
+                }
+
                 /* Exec.  If lookup already resolved a full path, use
                  * execve so the child does not walk PATH a second time.
                  * argv[0] stays as typed (bash does this).  Pass the
@@ -841,6 +910,8 @@ bacon_pipeline_execute(BaconPipeline  *self,
                 }
 
                 /* If exec fails */
+				if (errno == ENOENT)
+					g_printerr("bacon: %s: command not found\n", argv_strv[0]);
                 _exit(BACON_EXIT_NOT_FOUND);
             }
 

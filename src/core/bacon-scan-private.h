@@ -53,6 +53,9 @@ G_GNUC_INTERNAL const gchar *bacon_scan_compound (const gchar *p,
 G_GNUC_INTERNAL const gchar *bacon_scan_statement (const gchar *p,
                                                    gboolean    *open);
 
+G_GNUC_INTERNAL const gchar *bacon_scan_part (const gchar *p,
+                                              gboolean    *open);
+
 G_GNUC_INTERNAL const gchar *bacon_scan_until (const gchar        *p,
                                                const gchar *const *words);
 

@@ -15,6 +15,7 @@
 #include "bacon-parser.h"
 #include "bacon-pipeline.h"
 #include "bacon-pipeline-stage.h"
+#include "bacon-pipeline-private.h"
 #include "bacon-io-context.h"
 #include "bacon-glob.h"
 #include "bacon-scan-private.h"
@@ -90,6 +91,8 @@ struct _BaconShellPrivate
     gboolean           running;
     guint              loop_depth;        /* loops around this command */
 	guint              line_depth;        /* texts being run; the first may be typed */
+	guint              errexit_ignored;   /* set -e is not for a condition */
+	gint               substitution_status; /* of the last $( ), or -1 */
 
     /*
      * Self-pipe used to defer module signal-handler dispatch out of the
@@ -101,6 +104,7 @@ struct _BaconShellPrivate
     int               sig_pipe[2];
     gboolean          in_input_filter; /* re-entrancy guard for the input-filter chain */
     gboolean          assignment_error; /* a subscript was not one */
+	gboolean          child;           /* a copy that ends with its command */
 	gint              error_status;    /* of the expansion that failed */
     gboolean          unbound_error;   /* an expansion failed: ${x?}, or $x under set -u */
     gboolean          did_shutdown;    /* bacon_shell_shutdown() has run */
@@ -597,6 +601,7 @@ bacon_shell_new(BaconFlags flags)
     priv->in_input_filter = FALSE;
     priv->unbound_error = FALSE;
     priv->did_shutdown = FALSE;
+	priv->substitution_status = -1;
 	/* On for what is typed, as in bash, until `set +H`. */
 	if (priv->flags & BACON_FLAG_INTERACTIVE)
 		priv->flags |= BACON_FLAG_HISTEXPAND;
@@ -737,6 +742,30 @@ bacon_shell_report_expansion_error(BaconShell *self, const gchar *parameter,
 	priv->error_status = status;
 }
 
+void
+bacon_shell_set_substitution_status(BaconShell *self, gint status)
+{
+	BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
+
+	priv->substitution_status = status;
+}
+
+/*
+ * bacon_shell_enter_child:
+ *
+ * A copy of the shell has no terminal to hand to its jobs, nobody types
+ * at it, and an error in it ends it.
+ */
+void
+bacon_shell_enter_child(BaconShell *self)
+{
+	BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
+
+	priv->flags &= ~(BACON_FLAG_INTERACTIVE | BACON_FLAG_MONITOR);
+	priv->running = TRUE;
+	priv->child = TRUE;
+}
+
 /*
  * expansion_failed:
  * @status: (out): the status of the command, if so
@@ -750,11 +779,39 @@ expansion_failed(BaconShellPrivate *priv, gint *status)
 	if (!priv->unbound_error)
 		return FALSE;
 	priv->unbound_error = FALSE;
-	*status = priv->error_status;
+	*status = priv->child ? 1 : priv->error_status;
 	priv->last_exit_code = *status;
 	if (!(priv->flags & BACON_FLAG_INTERACTIVE))
 		priv->running = FALSE;
 	return TRUE;
+}
+
+/*
+ * command_done:
+ *
+ * Records the @status of a command, which under `set -e` may be the last.
+ */
+static gint
+command_done(BaconShellPrivate *priv, gint status)
+{
+	priv->last_exit_code = status;
+	if (status != 0 && (priv->flags & BACON_FLAG_ERREXIT) &&
+	    priv->errexit_ignored == 0)
+		priv->running = FALSE;
+	return status;
+}
+
+/* Runs a condition, which may fail without ending the shell. */
+static gint
+run_condition(BaconShell *self, const gchar *text)
+{
+	BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
+	gint status;
+
+	priv->errexit_ignored++;
+	status = bacon_shell_run_script(self, text);
+	priv->errexit_ignored--;
+	return status;
 }
 
 BaconCommand *
@@ -813,6 +870,78 @@ bacon_shell_remove_function(BaconShell *self, const gchar *name)
 	BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
 
 	return g_hash_table_remove(priv->shell_funcs, name);
+}
+
+/*
+ * bacon_shell_call_function:
+ * @argv: (element-type gchar*): the name of a function and its arguments
+ *
+ * Runs the function in this process, with $1 and on set for its duration.
+ *
+ * Returns: its status
+ */
+gint
+bacon_shell_call_function(BaconShell *self, GPtrArray *argv)
+{
+	BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
+	g_autoptr(GPtrArray) saved = g_ptr_array_new_with_free_func(g_free);
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *saved_count = NULL;
+	guint saved_loops = priv->loop_depth;
+	guint count;
+	guint i;
+	gchar key[16];
+	gint status;
+
+	/* A copy: the function may define itself anew, or unset itself. */
+	body = g_strdup(g_hash_table_lookup(priv->shell_funcs,
+	                                    g_ptr_array_index(argv, 0)));
+	saved_count = g_strdup(bacon_environment_get(priv->env, "#"));
+	count = saved_count != NULL ? (guint)strtoul(saved_count, NULL, 10) : 0;
+	for (i = 1; i <= count; i++) {
+		g_snprintf(key, sizeof(key), "%u", i);
+		g_ptr_array_add(saved, g_strdup(bacon_environment_get(priv->env, key)));
+		bacon_environment_unset(priv->env, key);
+	}
+	for (i = 1; i < argv->len; i++) {
+		g_snprintf(key, sizeof(key), "%u", i);
+		bacon_environment_set(priv->env, key, g_ptr_array_index(argv, i));
+	}
+	g_snprintf(key, sizeof(key), "%u", argv->len - 1);
+	bacon_environment_set(priv->env, "#", key);
+
+	/* `break` in here is not for the caller's loop. */
+	priv->loop_depth = 0;
+	status = bacon_shell_run_script(self, body);
+	priv->loop_depth = saved_loops;
+	bacon_break_clear();
+	bacon_continue_clear();
+	if (bacon_return_is_requested()) {
+		status = bacon_return_get_value();
+		bacon_return_clear();
+	}
+
+	/* `set --` or `shift` in the function changed how many there are. */
+	{
+		const gchar *now = bacon_environment_get(priv->env, "#");
+
+		count = now != NULL ? (guint)strtoul(now, NULL, 10) : 0;
+	}
+	for (i = 1; i <= MAX(count, argv->len - 1); i++) {
+		g_snprintf(key, sizeof(key), "%u", i);
+		bacon_environment_unset(priv->env, key);
+	}
+	for (i = 0; i < saved->len; i++) {
+		if (g_ptr_array_index(saved, i) == NULL)
+			continue;
+		g_snprintf(key, sizeof(key), "%u", i + 1);
+		bacon_environment_set(priv->env, key, g_ptr_array_index(saved, i));
+	}
+	if (saved_count != NULL)
+		bacon_environment_set(priv->env, "#", saved_count);
+	else
+		bacon_environment_unset(priv->env, "#");
+	return status;
 }
 
 gboolean
@@ -3019,6 +3148,7 @@ try_if_command(BaconShell  *self,
                gint        *exit_code)
 {
 	static const gchar *const ends[] = { "elif", "else", "fi", NULL };
+	BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
 	const gchar *p;
 
 	p = text + strspn(text, " \t\n");
@@ -3037,7 +3167,11 @@ try_if_command(BaconShell  *self,
 		if (then_kw == NULL)
 			return FALSE;
 		cond = extract_between(p, then_kw);
-		ret = bacon_shell_execute_line(self, cond);
+		ret = run_condition(self, cond);
+		if (!priv->running) {
+			*exit_code = ret;
+			return TRUE;
+		}
 
 		p = then_kw + strlen("then");
 		end = bacon_scan_until(p, ends);
@@ -3057,7 +3191,7 @@ try_if_command(BaconShell  *self,
 		{
 			g_autofree gchar *body = extract_between(p, end);
 
-			*exit_code = bacon_shell_execute_line(self, body);
+			*exit_code = bacon_shell_run_script(self, body);
 		}
 		return TRUE;
 	}
@@ -3159,7 +3293,7 @@ try_for_command(BaconShell  *self,
                 if (cond_val == 0)
                     break;
 
-                *exit_code = bacon_shell_execute_line(self, body_arith);
+                *exit_code = bacon_shell_run_script(self, body_arith);
                 if (loop_ends(priv))
                     break;
 
@@ -3296,7 +3430,7 @@ try_for_command(BaconShell  *self,
     for (i = 0; words[i] != NULL; i++) {
         bacon_environment_set(priv->env, var_name, words[i]);
 
-        *exit_code = bacon_shell_execute_line(self, body);
+        *exit_code = bacon_shell_run_script(self, body);
         if (loop_ends(priv))
             break;
     }
@@ -3356,10 +3490,14 @@ try_while_command(BaconShell  *self,
     while (TRUE) {
         gint ret;
 
-        ret = bacon_shell_execute_line(self, cond);
-        if (!priv->running || (is_until ? (ret == 0) : (ret != 0)))
+        ret = run_condition(self, cond);
+        if (!priv->running) {
+            *exit_code = ret;
             break;
-        *exit_code = bacon_shell_execute_line(self, body);
+        }
+        if (bacon_return_is_requested() || (is_until ? (ret == 0) : (ret != 0)))
+            break;
+        *exit_code = bacon_shell_run_script(self, body);
         if (loop_ends(priv))
             break;
     }
@@ -3692,8 +3830,8 @@ typedef struct {
  * Splits @line into statements at the newlines and the `;`, `&&` and `||`
  * between them, recording which operator preceded each so the caller can
  * short-circuit.  A compound command is one statement with everything in
- * it, and what follows it is another.  A `|` (pipe) and a `&` (background)
- * do not split.
+ * it, and what follows it is another.  A `|` (pipe) does not split, and a
+ * `&` (background) stays with the statement it ends.
  *
  * Returns %NULL when @line holds a single statement and nothing else, so
  * the caller can take its ordinary path.
@@ -3716,6 +3854,17 @@ split_top_level_statements(const gchar *line)
 		end = bacon_scan_statement(p, &open);
 		if (open)
 			end = p + strlen(p);
+
+		if (*end == '&' && end[1] != '&') {
+			st.text = g_strndup(p, (gsize)(end + 1 - p));
+			st.prev_op = pending;
+			g_array_append_val(parts, st);
+			p = end + 1;
+			pending = STMT_OP_SEQ;
+			if (p[strspn(p, " \t\r\n")] == '\0')
+				break;
+			continue;
+		}
 
 		/* An empty line separates nothing: `a &&` goes on after it. */
 		if (*end == '\n' && p + strspn(p, " \t\r\n") >= end) {
@@ -3778,158 +3927,16 @@ try_brace_group(BaconShell  *self,
 	/* Extract the body between { and } */
 	body = g_strndup(p + 1, (gsize)(close - (p + 1)));
 
-	*exit_code = bacon_shell_execute_line(self, body);
+	*exit_code = bacon_shell_run_script(self, body);
 	return TRUE;
-}
-
-/**
- * apply_subshell_redirections:
- *
- * Parses and applies I/O redirections from text following a subshell
- * close paren.  Called in the forked child before executing the body.
- * Handles: < file, > file, >> file, 2> file, 2>> file, 2>&N, >&N.
- */
-static void
-apply_subshell_redirections(const gchar *text)
-{
-	const gchar *p;
-
-	p = text;
-	while (*p != '\0') {
-		gchar *file;
-		const gchar *start;
-		int fd;
-		int flags;
-
-		while (*p == ' ' || *p == '\t')
-			p++;
-		if (*p == '\0')
-			break;
-
-		/* 2>&N — redirect stderr to fd N */
-		if (p[0] == '2' && p[1] == '>' && p[2] == '&' &&
-		    g_ascii_isdigit(p[3])) {
-			int target_fd;
-
-			target_fd = p[3] - '0';
-			dup2(target_fd, STDERR_FILENO);
-			p += 4;
-			continue;
-		}
-
-		/* 2>> file — append stderr */
-		if (p[0] == '2' && p[1] == '>' && p[2] == '>') {
-			p += 3;
-			while (*p == ' ' || *p == '\t') p++;
-			start = p;
-			while (*p != '\0' && *p != ' ' && *p != '\t' &&
-			       *p != '<' && *p != '>')
-				p++;
-			file = g_strndup(start, (gsize)(p - start));
-			fd = open(file, O_WRONLY | O_CREAT | O_APPEND, 0644);
-			if (fd >= 0) {
-				dup2(fd, STDERR_FILENO);
-				close(fd);
-			}
-			g_free(file);
-			continue;
-		}
-
-		/* 2> file — redirect stderr */
-		if (p[0] == '2' && p[1] == '>') {
-			p += 2;
-			while (*p == ' ' || *p == '\t') p++;
-			start = p;
-			while (*p != '\0' && *p != ' ' && *p != '\t' &&
-			       *p != '<' && *p != '>')
-				p++;
-			file = g_strndup(start, (gsize)(p - start));
-			fd = open(file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-			if (fd >= 0) {
-				dup2(fd, STDERR_FILENO);
-				close(fd);
-			}
-			g_free(file);
-			continue;
-		}
-
-		/* >> file — append stdout */
-		if (p[0] == '>' && p[1] == '>') {
-			p += 2;
-			while (*p == ' ' || *p == '\t') p++;
-			start = p;
-			while (*p != '\0' && *p != ' ' && *p != '\t' &&
-			       *p != '<' && *p != '>')
-				p++;
-			file = g_strndup(start, (gsize)(p - start));
-			fd = open(file, O_WRONLY | O_CREAT | O_APPEND, 0644);
-			if (fd >= 0) {
-				dup2(fd, STDOUT_FILENO);
-				close(fd);
-			}
-			g_free(file);
-			continue;
-		}
-
-		/* >&N — redirect stdout to fd N */
-		if (p[0] == '>' && p[1] == '&' && g_ascii_isdigit(p[2])) {
-			int target_fd;
-
-			target_fd = p[2] - '0';
-			dup2(target_fd, STDOUT_FILENO);
-			p += 3;
-			continue;
-		}
-
-		/* > file — redirect stdout */
-		if (p[0] == '>') {
-			p += 1;
-			while (*p == ' ' || *p == '\t') p++;
-			start = p;
-			while (*p != '\0' && *p != ' ' && *p != '\t' &&
-			       *p != '<' && *p != '>')
-				p++;
-			file = g_strndup(start, (gsize)(p - start));
-			flags = O_WRONLY | O_CREAT | O_TRUNC;
-			fd = open(file, flags, 0644);
-			if (fd >= 0) {
-				dup2(fd, STDOUT_FILENO);
-				close(fd);
-			}
-			g_free(file);
-			continue;
-		}
-
-		/* < file — redirect stdin */
-		if (p[0] == '<') {
-			p += 1;
-			while (*p == ' ' || *p == '\t') p++;
-			start = p;
-			while (*p != '\0' && *p != ' ' && *p != '\t' &&
-			       *p != '<' && *p != '>')
-				p++;
-			file = g_strndup(start, (gsize)(p - start));
-			fd = open(file, O_RDONLY);
-			if (fd >= 0) {
-				dup2(fd, STDIN_FILENO);
-				close(fd);
-			}
-			g_free(file);
-			continue;
-		}
-
-		/* Skip unknown characters */
-		p++;
-	}
 }
 
 /**
  * try_subshell_group:
  *
  * Handles:  ( cmd1; cmd2; cmd3 )
- *           ( cmd ) < file > file2 2>&1
  * Subshell group: forks, runs commands in child, returns child's
- * exit status.  Redirections after ) are applied to the subshell.
+ * exit status.
  * Returns TRUE if the text was a subshell group.
  */
 static gboolean
@@ -3939,7 +3946,6 @@ try_subshell_group(BaconShell  *self,
 {
 	const gchar *p;
 	const gchar *close;
-	const gchar *suffix;
 	gchar *body;
 	pid_t pid;
 	int status;
@@ -3960,9 +3966,8 @@ try_subshell_group(BaconShell  *self,
 	/* Extract the body between ( and ) */
 	body = g_strndup(p + 1, (gsize)(close - (p + 1)));
 
-	/* Text after ) may contain redirections */
-	suffix = close + 1;
-
+	fflush(stdout);
+	fflush(stderr);
 	pid = fork();
 	if (pid < 0) {
 		g_warning("bacon: fork() failed: %s", g_strerror(errno));
@@ -3972,13 +3977,10 @@ try_subshell_group(BaconShell  *self,
 	}
 
 	if (pid == 0) {
-		/* Child: apply outer redirections, then execute body */
 		gint child_exit;
 
-		/* Apply redirections from text after ) */
-		apply_subshell_redirections(suffix);
-
-		child_exit = bacon_shell_execute_line(self, body);
+		bacon_shell_enter_child(self);
+		child_exit = bacon_shell_run_script(self, body);
 		fflush(NULL);
 		_exit(child_exit);
 	}
@@ -4185,7 +4187,7 @@ needs_compound_continuation(const gchar *text)
 	while (*p != '\0' && !open) {
 		p = bacon_scan_statement(p, &open);
 		if (*p != '\0')
-			p += *p == '&' || *p == '|' ? 2 : 1;
+			p += *p == '|' || (*p == '&' && p[1] == '&') ? 2 : 1;
 	}
 	return open;
 }
@@ -4271,6 +4273,177 @@ try_compound_command(BaconShell  *self,
         return try_function_def(self, text, exit_code);
 
     return FALSE;
+}
+
+/*
+ * run_compound:
+ *
+ * Runs the compound command @text with the redirections that follow it,
+ * which are of everything in it.
+ *
+ * Returns: whether the text was a compound command
+ */
+static gboolean
+run_compound(BaconShell *self, const gchar *text, gint *exit_code)
+{
+	BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
+	const gchar *start = text + strspn(text, " \t\n");
+	const gchar *end = bacon_scan_compound(start, NULL);
+	g_autofree gchar *compound = NULL;
+	g_autoptr(GPtrArray) pipelines = NULL;
+	GPtrArray *stages;
+	BaconPipelineStage *stage;
+	int *saved_fds = NULL;
+	guint n_saved = 0;
+	gboolean handled;
+
+	if (end == NULL || end[strspn(end, " \t\n")] == '\0')
+		return try_compound_command(self, text, exit_code);
+
+	/* Read as those of a command that does nothing. */
+	{
+		g_autofree gchar *source = g_strconcat(": ", end, NULL);
+		g_autofree gchar *tildes = NULL;
+		g_autofree gchar *expanded = NULL;
+
+		tildes = bacon_parser_expand_tilde(priv->parser, source);
+		priv->unbound_error = FALSE;
+		expanded = bacon_parser_expand_shell_words(priv->parser, tildes, priv->env);
+		if (expansion_failed(priv, exit_code))
+			return TRUE;
+		pipelines = bacon_parser_parse(priv->parser, expanded, NULL);
+	}
+	stages = pipelines != NULL && pipelines->len == 1 ?
+	         bacon_pipeline_get_stages(g_ptr_array_index(pipelines, 0)) : NULL;
+	stage = stages != NULL && stages->len == 1 ? g_ptr_array_index(stages, 0) : NULL;
+	if (stage == NULL || bacon_pipeline_stage_get_argv(stage)->len != 1) {
+		g_printerr("bacon: syntax error near `%s'\n", end + strspn(end, " \t\n"));
+		*exit_code = 2;
+		return TRUE;
+	}
+
+	if (!bacon_pipeline_stage_redirect(stage, &saved_fds, &n_saved)) {
+		*exit_code = 1;
+		return TRUE;
+	}
+	compound = g_strndup(start, (gsize)(end - start));
+	handled = try_compound_command(self, compound, exit_code);
+	bacon_pipeline_stage_restore(saved_fds, n_saved);
+	return handled;
+}
+
+/* Whether @text starts with an assignment, which only the shell can run. */
+static gboolean
+starts_with_assignment(const gchar *text)
+{
+	const gchar *p = text;
+
+	if (!g_ascii_isalpha(*p) && *p != '_')
+		return FALSE;
+	p += strspn(p, G_CSET_A_2_Z G_CSET_a_2_z G_CSET_DIGITS "_");
+	if (*p == '[' && bacon_scan_index(p) != NULL)
+		p = bacon_scan_index(p);
+	return *p == '=' || (*p == '+' && p[1] == '=');
+}
+
+/*
+ * source_pipeline:
+ * @text: one statement
+ *
+ * A pipeline with a loop, a group or an assignment in it is not a list of
+ * programs.  Each part of it is run by a copy of the shell, which expands
+ * it there, so that what one part reads or sets is known to all of it.
+ *
+ * Returns: (nullable) (transfer full): the pipeline, or NULL for a statement
+ *   that is none, or that programs, functions and builtins make up
+ */
+static BaconPipeline *
+source_pipeline(const gchar *text)
+{
+	g_autoptr(GPtrArray) parts = g_ptr_array_new_with_free_func(g_free);
+	const gchar *p = text + strspn(text, " \t\n");
+	gboolean negate = FALSE;
+	gboolean background = FALSE;
+	gboolean needed = FALSE;
+	BaconPipeline *pipeline;
+	guint i;
+
+	while (*p == '!' && (p[1] == ' ' || p[1] == '\t')) {
+		negate = !negate;
+		p++;
+		p += strspn(p, " \t");
+	}
+
+	for (;;) {
+		gboolean open;
+		const gchar *end;
+
+		p += strspn(p, " \t\n");
+		end = bacon_scan_part(p, &open);
+		if (open || end == p)
+			return NULL;
+		needed = needed || starts_with_assignment(p) ||
+		         bacon_scan_compound(p, NULL) != NULL;
+		background = *end == '&' && end[1] != '&';
+		if (*end != '\0' && *end != '|' && !background)
+			return NULL;
+		if (*end == '|' && end[1] == '&') {
+			g_autofree gchar *part = g_strndup(p, (gsize)(end - p));
+
+			g_ptr_array_add(parts, g_strconcat(part, " 2>&1", NULL));
+			p = end + 2;
+			continue;
+		}
+		g_ptr_array_add(parts, g_strndup(p, (gsize)(end - p)));
+		if (*end != '|')
+			break;
+		p = end + 1;
+	}
+	if (!needed || (parts->len == 1 && !background))
+		return NULL;
+
+	pipeline = bacon_pipeline_new();
+	for (i = 0; i < parts->len; i++) {
+		g_autoptr(BaconPipelineStage) stage = NULL;
+
+		stage = bacon_pipeline_stage_new_source(g_ptr_array_index(parts, i));
+		bacon_pipeline_add_stage(pipeline, stage);
+	}
+	bacon_pipeline_set_negate(pipeline, negate);
+	bacon_pipeline_set_background(pipeline, background);
+	return pipeline;
+}
+
+/*
+ * run_negated:
+ *
+ * Runs `! { ...; }`, `! [[ ... ]]` and `! x=value` in this process.  What
+ * is a program after the "!" is a pipeline that knows of it.
+ */
+static gboolean
+run_negated(BaconShell *self, const gchar *text, gint *exit_code)
+{
+	const gchar *p = text + strspn(text, " \t\n");
+
+	if (*p != '!' || (p[1] != ' ' && p[1] != '\t'))
+		return FALSE;
+	p++;
+	p += strspn(p, " \t");
+	if (*p != '!' && !starts_with_assignment(p) &&
+	    bacon_scan_compound(p, NULL) == NULL)
+		return FALSE;
+	*exit_code = run_condition(self, p) == 0 ? 1 : 0;
+	return TRUE;
+}
+
+/* Whether the first thing in @text is a redirection. */
+static gboolean
+starts_with_redirection(const gchar *text)
+{
+	const gchar *p = text + strspn(text, " \t\n");
+
+	p += strspn(p, G_CSET_DIGITS);
+	return *p == '<' || *p == '>' || (*p == '&' && p[1] == '>');
 }
 
 /**
@@ -4742,7 +4915,7 @@ execute_text(BaconShell *self, const gchar *text, gboolean typed)
             getrusage(RUSAGE_CHILDREN, &ru_before);
 
             if (*rest != '\0')
-                time_exit = bacon_shell_execute_line(self, rest);
+                time_exit = bacon_shell_run_script(self, rest);
             else
                 time_exit = 0;
 
@@ -4948,7 +5121,12 @@ execute_text(BaconShell *self, const gchar *text, gboolean typed)
                 if (st->prev_op == STMT_OP_OR && rc == 0)
                     continue;
 
-                rc = bacon_shell_execute_line(self, body);
+				/* Only the last of an && or || list is for set -e. */
+				if (si + 1 < stmts->len &&
+				    g_array_index(stmts, Statement, si + 1).prev_op != STMT_OP_SEQ)
+					rc = run_condition(self, body);
+				else
+					rc = bacon_shell_run_script(self, body);
 
                 if (!priv->running || bacon_return_is_requested())
                     break;
@@ -4973,14 +5151,38 @@ execute_text(BaconShell *self, const gchar *text, gboolean typed)
         }
     }
 
+	/* A pipeline with a compound command in it, or one in the background. */
+	{
+		BaconPipeline *pipeline = source_pipeline(expanded);
+
+		if (pipeline != NULL) {
+			pipelines = g_ptr_array_new_with_free_func(g_object_unref);
+			g_ptr_array_add(pipelines, pipeline);
+			var_expanded = expanded;
+			goto run_pipelines;
+		}
+	}
+
     /* Check for compound commands BEFORE variable expansion.
      * Loop bodies (for/while/until) contain $VAR references that must
      * be expanded per-iteration, not before the loop runs. */
     {
         gint compound_exit;
 
-        if (try_compound_command(self, expanded, &compound_exit)) {
-            priv->last_exit_code = compound_exit;
+		if (run_negated(self, expanded, &compound_exit)) {
+			priv->last_exit_code = compound_exit;
+			g_free(expanded);
+			return compound_exit;
+		}
+        if (run_compound(self, expanded, &compound_exit)) {
+			const gchar *start = expanded + strspn(expanded, " \t\n");
+
+			/* The commands of a loop or a group have been judged one by
+			 * one; ( ), (( )) and [[ ]] are commands themselves. */
+			if (*start == '(' || *start == '[')
+				command_done(priv, compound_exit);
+			else
+				priv->last_exit_code = compound_exit;
             g_free(expanded);
             return compound_exit;
         }
@@ -5004,6 +5206,7 @@ execute_text(BaconShell *self, const gchar *text, gboolean typed)
 	}
 	/* Counted before expansion: a value reading "x=1" is not one. */
 	assignments = bacon_scan_count_assignments(expanded);
+	priv->substitution_status = -1;
 	var_expanded = bacon_parser_expand_shell_words(priv->parser,
                                                  expanded, priv->env);
     g_free(expanded);
@@ -5043,7 +5246,10 @@ execute_text(BaconShell *self, const gchar *text, gboolean typed)
 					rc = 1; /* and the command is not run */
 				} else if (assign_rest != NULL && *assign_rest != '\0') {
 					priv->expanded_command = TRUE;
-					rc = bacon_shell_execute_line(self, assign_rest);
+					rc = bacon_shell_run_script(self, assign_rest);
+				} else if (priv->substitution_status > 0) {
+					/* x=$(cmd): nothing else says whether cmd worked */
+					rc = priv->substitution_status;
 				}
             }
 
@@ -5081,8 +5287,7 @@ execute_text(BaconShell *self, const gchar *text, gboolean typed)
 
             g_ptr_array_unref(saved);
             g_free(var_expanded);
-            priv->last_exit_code = rc;
-            return rc;
+			return command_done(priv, rc);
         }
 
         g_ptr_array_unref(saved);
@@ -5144,6 +5349,9 @@ parse_expanded:
 
     if (pipelines == NULL) {
         g_free(var_expanded);
+		/* `$(cmd)` that wrote nothing, or `$empty`: no command is left */
+		if (error == NULL)
+			return command_done(priv, MAX(priv->substitution_status, 0));
         if (error != NULL) {
 			g_printerr("bacon: parse error: %s\n", error->message);
             g_error_free(error);
@@ -5152,6 +5360,7 @@ parse_expanded:
 		return 2;
     }
 
+run_pipelines:
     /* Execute pipeline chain */
     last_exit = 0;
 
@@ -5160,9 +5369,13 @@ parse_expanded:
         BaconPipelineOperator op;
         BaconPipelineResult *result;
         gchar *not_found_cmd;
+		gboolean source; /* the shell itself runs the stages */
+		gboolean finished = FALSE;
 
         not_found_cmd = NULL;
         pipeline = g_ptr_array_index(pipelines, i);
+		source = bacon_pipeline_stage_is_source(
+			g_ptr_array_index(bacon_pipeline_get_stages(pipeline), 0));
 
         /* Check && and || short-circuiting against the previous result */
         if (i > 0) {
@@ -5186,7 +5399,7 @@ parse_expanded:
             guint j;
 
             stages = bacon_pipeline_get_stages(pipeline);
-            for (j = 0; j < stages->len; j++) {
+            for (j = 0; j < stages->len && !source; j++) {
                 BaconPipelineStage *stage;
                 GPtrArray *argv;
                 const gchar *cmd_name;
@@ -5200,102 +5413,21 @@ parse_expanded:
                 cmd_name = g_ptr_array_index(argv, 0);
 
                 /* Check shell functions first */
-                {
-                    const gchar *func_body;
+				if (g_hash_table_contains(priv->shell_funcs, cmd_name)) {
+					int *saved_fds = NULL;
+					guint n_saved = 0;
 
-                    func_body = g_hash_table_lookup(priv->shell_funcs,
-                                                     cmd_name);
-                    if (func_body != NULL && stages->len == 1) {
-                        /* Execute shell function body.
-                         * Save/restore positional params and $# so
-                         * nested function calls don't clobber them. */
-                        guint ai;
-                        guint new_argc;
-                        GPtrArray *saved_params;
-                        const gchar *saved_argc_str;
-                        gchar *saved_argc;
-                        gchar argc_buf[16];
-                        guint saved_loops;
-
-                        new_argc = argv->len - 1;
-
-                        /* Save existing positional params */
-                        saved_params = g_ptr_array_new_with_free_func(
-                                           g_free);
-                        saved_argc_str = bacon_environment_get(
-                                             priv->env, "#");
-                        saved_argc = g_strdup(saved_argc_str);
-                        {
-                            guint old_count;
-
-                            old_count = saved_argc != NULL
-                                        ? (guint)strtoul(saved_argc,
-                                                          NULL, 10)
-                                        : 0;
-                            for (ai = 1; ai <= old_count; ai++) {
-                                gchar k[16];
-                                const gchar *v;
-
-                                g_snprintf(k, sizeof(k), "%u", ai);
-                                v = bacon_environment_get(priv->env, k);
-                                g_ptr_array_add(saved_params,
-                                                g_strdup(v));
-                            }
-                        }
-
-                        /* Set new positional params and $# */
-                        g_snprintf(argc_buf, sizeof(argc_buf), "%u",
-                                   new_argc);
-                        bacon_environment_set(priv->env, "#", argc_buf);
-
-                        for (ai = 1; ai < argv->len; ai++) {
-                            gchar key[16];
-
-                            g_snprintf(key, sizeof(key), "%u", ai);
-                            bacon_environment_set(priv->env, key,
-                                g_ptr_array_index(argv, ai));
-                        }
-
-                        /* `break` in here is not for the caller's loop. */
-                        saved_loops = priv->loop_depth;
-                        priv->loop_depth = 0;
-                        last_exit = bacon_shell_execute_line(self,
-                                                              func_body);
-                        priv->loop_depth = saved_loops;
-                        bacon_break_clear();
-                        bacon_continue_clear();
-                        /* Handle return builtin */
-                        if (bacon_return_is_requested()) {
-                            last_exit = bacon_return_get_value();
-                            bacon_return_clear();
-                        }
-
-                        /* Restore positional params */
-                        for (ai = 1; ai < argv->len; ai++) {
-                            gchar key[16];
-
-                            g_snprintf(key, sizeof(key), "%u", ai);
-                            bacon_environment_unset(priv->env, key);
-                        }
-                        if (saved_argc != NULL) {
-                            bacon_environment_set(priv->env, "#",
-                                                  saved_argc);
-                            for (ai = 0;
-                                 ai < saved_params->len; ai++) {
-                                gchar k[16];
-
-                                g_snprintf(k, sizeof(k), "%u", ai + 1);
-                                bacon_environment_set(priv->env, k,
-                                    g_ptr_array_index(saved_params, ai));
-                            }
-                        } else {
-                            bacon_environment_unset(priv->env, "#");
-                        }
-                        g_free(saved_argc);
-                        g_ptr_array_unref(saved_params);
-                        goto pipeline_done;
-                    }
-                }
+					/* One of several, or in the background, is run by the
+					 * child that stands for it. */
+					if (stages->len > 1 || bacon_pipeline_get_background(pipeline))
+						continue;
+					last_exit = 1;
+					if (bacon_pipeline_stage_redirect(stage, &saved_fds, &n_saved)) {
+						last_exit = bacon_shell_call_function(self, argv);
+						bacon_pipeline_stage_restore(saved_fds, n_saved);
+					}
+					goto pipeline_done;
+				}
 
                 /*
                  * A bare NAME=value standing as its own command.
@@ -5367,7 +5499,7 @@ parse_expanded:
         }
 
         /* xtrace (set -x): print expanded command before execution */
-        if (priv->flags & BACON_FLAG_XTRACE) {
+        if ((priv->flags & BACON_FLAG_XTRACE) && !source) {
             GPtrArray *stages;
             guint j;
 
@@ -5395,7 +5527,7 @@ parse_expanded:
         g_signal_emit(self, signals[SIGNAL_PRE_EXECUTE], 0, pipeline);
 
         /* Dispatch command interceptors (module-provided commands) */
-        if (priv->module_manager != NULL) {
+        if (priv->module_manager != NULL && !source) {
             gint intercept_exit;
 
             if (bacon_module_manager_dispatch_command_interceptor(
@@ -5434,16 +5566,33 @@ parse_expanded:
              * an unknown command printed nothing and left $? at 0, so
              * `set -e` could not see it either.  bash prints a
              * diagnostic and exits 127.
+             *
+             * One of several is reported by the child that stands for
+             * it: the others run, as `nosuch | cat` does in bash.
              */
-            g_printerr("bacon: %s: command not found\n", not_found_cmd);
-            last_exit = 127;
-            goto pipeline_done;
+			{
+				GPtrArray *stages = bacon_pipeline_get_stages(pipeline);
+				int *saved_fds = NULL;
+				guint n_saved = 0;
+
+				if (stages->len == 1) {
+					if (bacon_pipeline_stage_redirect(g_ptr_array_index(stages, 0),
+					                                  &saved_fds, &n_saved)) {
+						g_printerr("bacon: %s: command not found\n", not_found_cmd);
+						bacon_pipeline_stage_restore(saved_fds, n_saved);
+					}
+					last_exit = 127;
+					goto pipeline_done;
+				}
+			}
         }
 
         /* Handle background */
         if (bacon_pipeline_get_background(pipeline)) {
             pid_t bg_pid;
 
+            fflush(stdout);
+            fflush(stderr);
             bg_pid = fork();
             if (bg_pid == 0) {
                 /* Child: run the pipeline and exit */
@@ -5467,7 +5616,9 @@ parse_expanded:
                 /* Register with job manager */
                 job_id = bacon_job_manager_add_job(
                     priv->job_manager, bg_pid, var_expanded);
-                g_print("[%u] %d\n", job_id, (int)bg_pid);
+				/* For who types; in a script it would be output. */
+				if (priv->flags & BACON_FLAG_INTERACTIVE)
+					g_print("[%u] %d\n", job_id, (int)bg_pid);
                 last_exit = 0;
             } else {
                 g_warning("fork failed for background job: %s",
@@ -5527,6 +5678,20 @@ parse_expanded:
             last_exit = 1;
         }
 
+		/* `$(cmd) >file`: the redirection is no command, so $(cmd) is */
+		if (last_exit == 0 && !source && pipelines->len == 1 &&
+		    priv->substitution_status > 0 && starts_with_redirection(var_expanded)) {
+			GPtrArray *stages = bacon_pipeline_get_stages(pipeline);
+			GPtrArray *argv;
+
+			argv = bacon_pipeline_stage_get_argv(g_ptr_array_index(stages, 0));
+			if (stages->len == 1 && argv->len == 1 &&
+			    strcmp(g_ptr_array_index(argv, 0), ":") == 0)
+				last_exit = priv->substitution_status;
+		}
+
+		finished = TRUE;
+
         /* ! prefix negates exit code */
         if (bacon_pipeline_get_negate(pipeline))
             last_exit = (last_exit == 0) ? 1 : 0;
@@ -5544,7 +5709,12 @@ parse_expanded:
 
 pipeline_done:
         op = bacon_pipeline_get_operator(pipeline);
-        (void)op;
+		if (!finished) {
+			/* `! f` for a function, or for what a module runs */
+			if (bacon_pipeline_get_negate(pipeline))
+				last_exit = last_exit == 0 ? 1 : 0;
+			priv->last_exit_code = last_exit;
+		}
         g_free(not_found_cmd);
         not_found_cmd = NULL;
 
@@ -5556,8 +5726,11 @@ pipeline_done:
          * printed x.  Checking it after the label means every path that
          * finishes a pipeline is subject to it.
          */
-        if ((priv->flags & BACON_FLAG_ERREXIT) && last_exit != 0) {
+        if ((priv->flags & BACON_FLAG_ERREXIT) && last_exit != 0 &&
+            priv->errexit_ignored == 0 && !bacon_pipeline_get_negate(pipeline) &&
+            op != BACON_PIPELINE_OP_AND && op != BACON_PIPELINE_OP_OR) {
             g_ptr_array_unref(pipelines);
+            g_free(var_expanded);
             priv->running = FALSE;
             return last_exit;
         }

@@ -7,6 +7,7 @@
 
 #define BACON_COMPILATION
 #include "bacon-pipeline-stage.h"
+#include "bacon-pipeline-private.h"
 #include "../interfaces/bacon-executable.h"
 #include "../boxed/bacon-redirection.h"
 
@@ -29,6 +30,7 @@ struct _BaconPipelineStagePrivate
     GPtrArray      *argv;          /* (element-type gchar*) */
     GPtrArray      *redirections;  /* (element-type BaconRedirection*) */
     BaconExecutable *executable;    /* resolved command (nullable) */
+	gboolean         source;       /* argv is one text for the shell */
 };
 
 struct _BaconPipelineStage
@@ -170,4 +172,32 @@ bacon_pipeline_stage_get_redirections(BaconPipelineStage *self)
     priv = bacon_pipeline_stage_get_instance_private(self);
 
     return priv->redirections;
+}
+
+/*
+ * bacon_pipeline_stage_new_source:
+ * @source: shell source
+ *
+ * Returns: (transfer full): a stage that a copy of the shell runs
+ */
+BaconPipelineStage *
+bacon_pipeline_stage_new_source(const gchar *source)
+{
+	g_autoptr(GPtrArray) argv = g_ptr_array_new();
+	BaconPipelineStage *self;
+	BaconPipelineStagePrivate *priv;
+
+	g_ptr_array_add(argv, (gpointer)source);
+	self = bacon_pipeline_stage_new(argv);
+	priv = bacon_pipeline_stage_get_instance_private(self);
+	priv->source = TRUE;
+	return self;
+}
+
+gboolean
+bacon_pipeline_stage_is_source(BaconPipelineStage *self)
+{
+	BaconPipelineStagePrivate *priv = bacon_pipeline_stage_get_instance_private(self);
+
+	return priv->source;
 }

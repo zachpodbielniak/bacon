@@ -48,6 +48,14 @@ This audit follows command input through completion, shell/C selection, statemen
 | =break= and =continue= | The rest of the body ran on, and =continue 2= stayed in the inner loop | The rest of the list is not run, and what is left of a level goes to the loop around |
 | Operands of =[[ ]]= | The text was expanded and split after, so =&&=, === or =)= in a value was read as part of the expression, and a quoted pattern still matched as one | =bacon-cond.c= splits the source and expands each operand when it is needed; what was quoted stands for itself in a pattern or a regular expression |
 | Subscripts | =${arr[$i]}=, =${m[$k]}= and =${#arr[$i]}= took the subscript as it was written, an index was the number the text started with, and =${x:-a[1]}= was read as an array | A subscript is expanded without splitting; an index is arithmetic that only reads, a key is the text; operators such as =:-= and =%= apply to an element |
+| History in text nobody typed | A =!= in a script, in =-c=, in a function or in an embedded shell was replaced from the history file or removed | Only a line that was typed is expanded |
+| Status of an assignment | =x=$(false)= had status 0, and =$(false)= alone 2 | The status is that of the last substitution |
+| Parts of a pipeline | A loop, group, function or builtin after a =\vert{}= was looked up as a program | A copy of the shell runs it |
+| After a compound command | A pipe, a =&= or a redirection after =done=, =fi=, =esac= or =}= was ignored | Each applies to the whole command |
+| =set -e= | A failing condition, or a command before =&&= or =\vert{}\vert{}=, ended the shell | It does not |
+| =${ }= | Operators were searched for in the text in turn; =${x-w}=, =${x?}=, =${x: -1}=, =${@:2}= and others came out empty or as the value | A name, a subscript and one operator are read in order, and what is not a form is an error |
+| =read=, =unset=, =test= | =read= split at spaces and could not read a here-string, =unset= left arrays and functions, =[ "(" = "(" ]= was false | As in Bash, see the matrix |
+| Arithmetic | =$name= was not expanded inside =$(( ))= | It is |
 | Test coverage | =test-parser.c= implemented its own substitute lexer and expanders | Its existing assertions now call production APIs |
 
 * Architectural findings
@@ -73,9 +81,6 @@ These are not claims of Bash parity. The wider language implementation still nee
 - C type names and shell command names can still collide. Full ambiguity resolution needs namespace-aware policy across script, interactive and completion paths.
 - Compound commands have separate parsing and redirection paths. Full syntax validation, dynamic descriptor words, Bash's complete redirection grammar and expansion timing across pipelines are not certified by the simple-command tests.
 - A script file is read a line at a time: the lines of an open compound command are gathered, but not those of a quote, a =$( )=, a list operator, a pipe or a trailing backslash that goes on to the next line outside one.  A line that is only ={= starts C there.
-- Under =set -e= a failing condition, or a command before =&&= or =||=, ends the shell; bash ignores it there.
-- A pipe, a =&= or a redirection after =done=, =fi=, =esac= or =}= is ignored.
-- =$name= is not expanded inside =$(( ))= and =(( ))=; write the name alone.
 - Assignment-value expansion and adjacent expansions still use a serialized-word representation rather than a complete Bash word AST; the splitting regressions do not certify all array contexts. In =a=1 b=$a= every value is expanded before the first is assigned.
 - =[[ ]]= matches ==~= with PCRE and not POSIX extended regular expressions, and compares integers without evaluating arithmetic in the operands.
 

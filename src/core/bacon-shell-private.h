@@ -19,14 +19,25 @@ G_BEGIN_DECLS
 G_GNUC_INTERNAL gint bacon_shell_run_script (BaconShell  *self,
                                              const gchar *text);
 
+G_GNUC_INTERNAL gint bacon_shell_call_function (BaconShell *self,
+                                                GPtrArray  *argv);
+
 G_GNUC_INTERNAL gboolean bacon_shell_remove_function (BaconShell  *self,
                                                       const gchar *name);
+
+/* The status of the last $( ) of a command, which is the status of the
+ * command when nothing else in it runs. */
+G_GNUC_INTERNAL void bacon_shell_set_substitution_status (BaconShell *self,
+                                                          gint        status);
 
 /* An expansion that failed: the command it is in must not run. */
 G_GNUC_INTERNAL void bacon_shell_report_expansion_error (BaconShell  *self,
                                                          const gchar *parameter,
                                                          const gchar *message,
                                                          gint         status);
+
+/* Called in a child that goes on as a copy of the shell. */
+G_GNUC_INTERNAL void bacon_shell_enter_child (BaconShell *self);
 
 G_END_DECLS
 

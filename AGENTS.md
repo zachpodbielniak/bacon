@@ -103,7 +103,7 @@ The documented set is kept in sync with the code by `tests/test-docs-consistency
 
 ### Expansion Pipeline (order matters)
 
-1. History expansion (`!!`, `!$`, `!^`, `!*`, `!N`, `!-N`, `!string`)
+1. History expansion (`!!`, `!$`, `!^`, `!*`, `!N`, `!-N`, `!string`), of typed text only. Text that bacon runs on its own account goes through `bacon_shell_run_script()` (`src/core/bacon-shell-private.h`), never `bacon_shell_execute_line()`
 2. Alias expansion
 3. **Compound command detection BEFORE variable expansion** — critical so loop bodies see `$i` unexpanded until each iteration
 4. Brace expansion
@@ -122,7 +122,11 @@ A pass that reads text before tokenization never tracks quotes by toggling a fla
 `${VAR/pat/rep}`, `${VAR//pat/rep}`,
 `${VAR^}`, `${VAR^^}`, `${VAR,}`, `${VAR,,}`
 
+Also without the colon (`${VAR-default}`, `=`, `+`, `?`), `${VAR: -N}`, `${@:n:m}`, `${arr[@]:n:m}`, `${!VAR}` and `${!prefix*}`.
+
 Note: `${VAR:-default}` is the default-value operator, NOT negative substring. `${VAR:5:3}` for offset+length.
+
+`expand_braced()` in `bacon-parser.c` reads a name, then its subscript, then the operator: never look for an operator with a search through the text. An error goes through `bacon_shell_report_expansion_error()`, which abandons the command. Patterns are expanded with `bacon_cond_expand()`.
 
 ### Brace Expansion
 
@@ -144,6 +148,8 @@ Note: `${VAR:-default}` is the default-value operator, NOT negative substring. `
 - `until COND; do BODY; done`
 - `case WORD in PAT) BODY;; ... esac` — supports glob patterns and `|` alternation
 - Shell functions: `name() { BODY; }` — positional params `$1`, `$2`, etc. available in body
+
+A compound command, an assignment or a function may be a part of a pipeline, and a compound command may have redirections and `&` after it (`source_pipeline()`, `run_compound()`). A command whose status is looked at runs through `run_condition()`, which keeps `set -e` out of it. In a child that goes on as the shell call `bacon_shell_enter_child()` first.
 
 ### Shell Comments
 
@@ -175,6 +181,7 @@ dumps the full per-case TAP output for every suite.
 
 Test files:
 - `test-which.c` — which output, namespace precedence, all PATH matches, explicit paths, empty/unset PATH, and argument errors
+- `test-main-command.c` — `bacon -c TEXT` from its command line, in an ASCII and a UTF-8 locale
 - `test-shell-compat.c` — each command run by bacon and by bash, comparing output and status; add a row for any splitting, quoting or expansion fix
 - `test-parser.c` — tokenizer, tilde/variable expansion basics
 - `test-parser-expansion.c` — brace expansion, history expansion, ANSI-C quoting, variable string manipulation, glob-based `${var/pat/rep}` with `#`/`%` anchors

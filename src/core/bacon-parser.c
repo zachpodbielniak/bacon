@@ -1319,11 +1319,16 @@ run_cmdsub_in_shell(BaconParser *self, const gchar *cmd)
         if (pid == 0) {
             /* Child: flush any inherited stdout buffer to the original
              * fd (so it is not re-emitted into the capture pipe), then
-             * redirect stdout to the pipe and run @cmd in-shell. */
+             * redirect stdout to the pipe and run @cmd in-shell.
+             * `set -e` is for the command around it, as in bash. */
             gint child_exit;
 
             fflush(stdout);
             close(pipefd[0]);
+            bacon_shell_enter_child(pp->shell);
+            bacon_shell_set_flags(pp->shell,
+                                  bacon_shell_get_flags(pp->shell) &
+                                  ~BACON_FLAG_ERREXIT);
             dup2(pipefd[1], STDOUT_FILENO);
             close(pipefd[1]);
 
@@ -1352,6 +1357,9 @@ run_cmdsub_in_shell(BaconParser *self, const gchar *cmd)
             do {
                 w = waitpid(pid, &status, 0);
             } while (w == -1 && errno == EINTR);
+            bacon_shell_set_substitution_status(pp->shell,
+                w <= 0 ? 1 : WIFEXITED(status) ? WEXITSTATUS(status) :
+                128 + WTERMSIG(status));
 
             output = g_string_free(buf, FALSE);
         }
