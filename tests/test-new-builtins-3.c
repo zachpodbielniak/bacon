@@ -543,7 +543,7 @@ test_declare_integer(void)
 	ret = run_cmd(BACON_COMMAND(decl), shell,
 	              "declare", "-i", "BACON_DECL_INT=42", NULL);
 	g_assert_cmpint(ret, ==, 0);
-	g_assert_true(bacon_declare_is_integer("BACON_DECL_INT"));
+	g_assert_true(bacon_environment_is_integer(bacon_shell_get_environment(shell), "BACON_DECL_INT"));
 
 	g_object_unref(decl);
 	g_object_unref(shell);

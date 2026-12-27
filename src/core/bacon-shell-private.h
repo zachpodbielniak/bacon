@@ -49,7 +49,27 @@ G_GNUC_INTERNAL gboolean bacon_shell_has_expansion_error (BaconShell *self);
 G_GNUC_INTERNAL gint bacon_shell_run_eval (BaconShell  *self,
                                            const gchar *text);
 
+/* Takes over what a redirection saved, for `exec` without a command. */
+G_GNUC_INTERNAL void bacon_shell_keep_redirections (BaconShell *self,
+                                                    int        *saved_fds,
+                                                    guint       n_saved);
+
+/*
+ * Reads an argument of declare, export and the like: NAME, NAME=value or
+ * NAME+=value.  @value is what the variable is to have, or NULL for a NAME.
+ * Returns: FALSE when an integer was given no expression, which was reported
+ */
+G_GNUC_INTERNAL gboolean bacon_shell_read_assignment (BaconShell   *self,
+                                                      const gchar  *word,
+                                                      gchar       **name,
+                                                      gchar       **value);
+
 /* In bacon-parser.c. */
+/* The value of @text, in which nothing is expanded: it may be data.
+ * Returns: NULL, or what is wrong with it */
+G_GNUC_INTERNAL const gchar *bacon_parser_eval_integer (const gchar      *text,
+                                                        BaconEnvironment *env,
+                                                        long long        *value);
 G_GNUC_INTERNAL const gchar *bacon_parser_get_home (BaconParser *self);
 G_GNUC_INTERNAL gchar *bacon_parser_decode_ansi_c (const gchar *text);
 

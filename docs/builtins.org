@@ -156,7 +156,7 @@ ls is /usr/sbin/ls
 | =getopts= | Control | Parse options in a loop |
 | =trap= | Control | Register signal/pseudo-signal handlers |
 | =exit= | Control | Exit the shell |
-| =exec= | Control | Replace the shell process with a command |
+| =exec= | Control | Replace the shell process with a command, or redirect the shell |
 | =jobs= | Job control | List background/stopped jobs |
 | =bg= | Job control | Resume a stopped job in the background |
 | =fg= | Job control | Bring a job to the foreground |
@@ -325,7 +325,7 @@ the same =BaconDeclareCommand= instance
 | =-p= | Print declarations instead of setting | — |
 | =-r= | Mark readonly (shared table with the =readonly= builtin) | yes |
 | =-x= | Mark for export | yes |
-| =-i= | "Integer" attribute | *stored but never consulted anywhere else* — no arithmetic coercion happens |
+| =-i= | Integer: what the variable is given is evaluated, and =+== adds | yes |
 | =-a= | Indexed array (mutually exclusive with =-A=) | yes |
 | =-A= | Associative array | yes |
 | =-n= | Nameref — undeclared in =get_usage()=/the file's own header comment, but fully implemented at lines 172-174 and 251-262 | yes |
@@ -458,25 +458,27 @@ instead.
 
 ** read
 
-*Synopsis:* =read [-r] [-p prompt] [-n nchars] [-t timeout] [name ...]=
-(=src/commands/bacon-read-command.c:50=)
+*Synopsis:* =read [-rs] [-a array] [-d delim] [-n nchars] [-p prompt] [-t timeout] [-u fd] [name ...]=
 
-*Options table (only flags actually parsed, lines 84-103):*
 | Flag | Effect |
 |------+--------|
 | =-r= | Raw mode: backslash is not an escape character and does not continue a line |
+| =-s= | What is typed at a terminal is not shown |
+| =-a array= | Every field becomes an element of =array= |
+| =-d delim= | The line ends at the first character of =delim= and not at a newline; =-d ''= is a NUL, for =find -print0= |
+| =-n nchars= | Stop after N characters (UTF-8), or at the end of the line |
 | =-p prompt= | Write =prompt= to stderr (no trailing newline) before reading |
-| =-n nchars= | Stop after N bytes, or at the end of the line |
 | =-t timeout= | Integer-second timeout via =poll()=; times out to exit status 1 |
+| =-u fd= | Read from this descriptor, which =exec 3<file= opened |
 | =--= | End option parsing |
 
-Flags may be joined (=-rp PROMPT=). =-a -N -s -d -u -e= are *not* implemented and are refused with status 2.
+Flags may be joined (=-rsp PROMPT=). =-N= and =-e= are *not* implemented and are refused with status 2.
 
 *Description:* With no names the line goes into =$REPLY= as it is. With names it is split at the characters of =$IFS=: blanks around a field are dropped, any other separator delimits one, and the last name gets what is left of the line. Names without a field are set to the empty string. Without =-r= a backslash makes the next character an ordinary one that does not separate, and a backslash at the end of a line joins the next one to it.
 
 Input is read a byte at a time, so that what follows the line is left for the next command.
 
-*Exit status:* 1 when the input ended before the line did (what was read is assigned all the same), on a =-t= timeout, or for a name that is not one; 2 for an option that is not known; 0 otherwise.
+*Exit status:* 1 when the input ended before the line did (what was read is assigned all the same), on a =-t= timeout, for a name that is not one or a descriptor that is not open; 2 for an option that is not known; 0 otherwise.
 
 *Examples:*
 #+begin_src sh
@@ -484,6 +486,8 @@ $ bacon --norc -c 'read -r a b <<< "  1  2 3 "; echo "$a|$b"'
 1|2 3
 $ bacon --norc -c 'printf "x:y\n" | { IFS=: read p q; echo "$q$p"; }'
 yx
+$ bacon --norc -c 'IFS=, read -ra f <<< "a,b c,d"; echo "${#f[@]} ${f[1]}"'
+3 b c
 #+end_src
 
 ** printf
@@ -495,8 +499,8 @@ yx
 string and executed with libc, so flags/width/precision pass through
 verbatim. Supported conversions (the file's own header comment at
 lines 13-14 matches the code): =%s %d %i %o %u %x %X %f %e %g %c %%=,
-plus format-string escapes =\\ \a \b \e \f \n \r \t \v \' \" \0nnn
-\xHH=. The format string is replayed while arguments remain, like
+plus format-string escapes =\\ \a \b \e \f \n \r \t \v \' \" \nnn
+\xHH= (=\0= writes a NUL). The format string is replayed while arguments remain, like
 bash. *=%b= and =%q= are not implemented* — an unrecognized
 conversion character is printed back literally, including its =%=
 and any flags/width already collected.
@@ -578,31 +582,15 @@ $ umask 027; umask
 *Synopsis:* =let expression [expression ...]=
 (=src/commands/bacon-let-command.c:52=)
 
-*Description:* A recursive-descent arithmetic parser (precedence
-lowest to highest: =\|\| -> && -> == != < > <= >= -> + - -> * / % ->
-exponent (right-assoc) -> unary ! - -> ( ) -> number=). *The only
-terminal is a numeric literal* — there is no identifier lookup anywhere in the
-grammar, so =let= cannot reference shell variables and has no
-assignment form. =let x=5= is not "assignment" here; a bareword like
-=x= simply isn't a number and is a syntax error.
+*Description:* Evaluates every argument as an arithmetic expression, by the evaluator of =$(( ))=: variables, =let x=5=, =+==, =++= and the comma work. Quote an expression that has blanks or a =*=, =<= or =>= in it. An argument is evaluated and not expanded again, so a value in it runs no command.
 
-*Exit status (bash-compatible, but easy to misremember):* 0 if the
-*last* expression's numeric result is non-zero ("truthy"), 1 if it is
-zero — the opposite sense of a typical program's return code. Syntax
-errors (including division/modulo by zero) also return 1.
+*Exit status:* 0 when the last expression is not zero and 1 when it is, so =let i=0= fails under =set -e=. An argument that is no expression, and a division by zero, are reported with status 1.
 
-*Verified live:*
 #+begin_src sh
-$ x=5
-$ let "x+1"
-bacon: Execution error: let: syntax error in expression: x+1
-$ echo $?
+$ bacon --norc -c 'let x=5 "y = x * 2"; echo $x $y; let 0; echo $?'
+5 10
 1
 #+end_src
-
-This is a real functional gap versus bash's =let=, which does support
-variable references and assignment; the usage string gives no hint of
-the restriction.
 
 ** eval
 
@@ -903,13 +891,7 @@ does, where it does see the coded 2).
 *Synopsis:* =exec [command [arguments ...]]=
 (=src/commands/bacon-exec-command.c:38=)
 
-*Description:* No arguments returns 0 immediately — redirection-only
-=exec= (bash's =exec 3<file=-style fd manipulation with no command)
-is a stub that does nothing rather than applying redirections to the
-shell itself. With arguments, calls =execvp()= directly, replacing
-the bacon process image on success. On failure, returns 127 if
-=errno == ENOENT=, else 126 — both real, bash-compatible codes. No
-flags (=-a=, =-c=, =-l=) are implemented.
+*Description:* Without a command the redirections are applied to the shell itself and stay: =exec 2>log=, =exec 3<file=, =exec 3<&-=. In a program that embeds bacon they are the program's, until the =BaconShell= is freed (see [[file:embedding.org][Embedding]]). With a command, calls =execvp()=, replacing the bacon process on success. On failure, returns 127 if =errno == ENOENT=, else 126. No flags (=-a=, =-c=, =-l=) are implemented.
 
 *Exit status:* never returns on success; 127 command-not-found; 126
 other exec failure.
@@ -1523,17 +1505,11 @@ divergences — not every bash feature bacon happens not to implement.
   =getopts optstring name= (no explicit =args=) parses =$1 $2 ...=;
   bacon's always reports end-of-options unless =args= are given
   explicitly (=src/commands/bacon-getopts-command.c:128-142=).
-- *=let= has no variable/assignment support.* Only numeric literals
-  are valid terminals in its grammar; referencing a shell variable is
-  a syntax error (=src/commands/bacon-let-command.c=).
+- *(Fixed.)* =let= knew numbers only, and no variable.
 - *=printf= has no =%b= or =%q=.* An unrecognized conversion
   character is echoed back literally instead of erroring or
   interpreting escapes/quoting.
-- *=read= does not reliably work through a pipe or a here-string/heredoc*
-  in this build — only genuine file redirection (=<file=) was
-  observed to deliver data to =read= (=src/commands/bacon-read-command.c=).
-  bash supports all of these equally.
-- *=read= supports only =-r -p -n -t --=* — no =-a -N -s -d -u -e=.
+- *=read= has no =-N= and no =-e=.*
 - *Readonly enforcement is partial.* =readonly=/=declare -r=/=local=
   all consult one shared table, but ordinary =NAME=value= assignment
   syntax bypasses it completely — only assignment *through those three
@@ -1542,9 +1518,7 @@ divergences — not every bash feature bacon happens not to implement.
   comment, it currently writes into the global environment; real
   call-frame-based scoping is a documented TODO
   (=src/commands/bacon-local-command.c:8-14=).
-- *=declare -i= is stored but never enforced* — no arithmetic
-  coercion happens on assignment to an =-i= variable anywhere in the
-  codebase.
+- *(Fixed.)* =declare -i= was stored and had no effect.
 - *=declare -a NAME=(...)= (array literal inline to declare) silently
   fails* when the parenthesized list contains spaces, because normal
   shell word-splitting has already broken it into multiple =argv=

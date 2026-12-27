@@ -38,6 +38,10 @@ G_GNUC_INTERNAL const gchar *bacon_scan_index (const gchar *p);
 
 G_GNUC_INTERNAL const gchar *bacon_scan_assignment (const gchar *p);
 
+G_GNUC_INTERNAL const gchar *bacon_scan_array (const gchar *p);
+
+G_GNUC_INTERNAL gchar *bacon_scan_flatten_arrays (const gchar *text);
+
 G_GNUC_INTERNAL const gchar *bacon_scan_subscript (const gchar  *p,
                                                    gchar       **subscript);
 
@@ -79,6 +83,10 @@ typedef struct
 G_GNUC_INTERNAL GArray *bacon_scan_heredocs (const gchar *text);
 
 G_GNUC_INTERNAL gboolean bacon_scan_is_open (const gchar *text);
+
+G_GNUC_INTERNAL gboolean bacon_scan_in_quote (const gchar *text);
+
+G_GNUC_INTERNAL gboolean bacon_scan_goes_on (const gchar *text);
 
 G_END_DECLS
 

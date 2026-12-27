@@ -17,6 +17,7 @@
 #include "bacon-local-command.h"
 #include "bacon-declare-command.h"
 #include "../core/bacon-shell.h"
+#include "../core/bacon-shell-private.h"
 #include "../core/bacon-environment.h"
 #include "../bacon-types.h"
 
@@ -73,7 +74,7 @@ bacon_local_command_run(BaconCommand  *cmd,
 	}
 
 	for (i = 1; i < argc; i++) {
-		gchar *eq;
+		g_autofree gchar *given = NULL;
 		gchar *name;
 		const gchar *value;
 
@@ -83,14 +84,11 @@ bacon_local_command_run(BaconCommand  *cmd,
 			continue;
 		}
 
-		eq = strchr(argv[i], '=');
-		if (eq != NULL) {
-			name = g_strndup(argv[i], (gsize)(eq - argv[i]));
-			value = eq + 1;
-		} else {
-			name = g_strdup(argv[i]);
-			value = "";
+		if (!bacon_shell_read_assignment(shell, argv[i], &name, &given)) {
+			g_free(name);
+			return 1;
 		}
+		value = given != NULL ? given : "";
 
 		/* Check readonly before setting */
 		if (bacon_declare_is_readonly(name)) {

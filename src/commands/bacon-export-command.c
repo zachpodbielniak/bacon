@@ -8,6 +8,7 @@
 #define BACON_COMPILATION
 #include "bacon-export-command.h"
 #include "../core/bacon-shell.h"
+#include "../core/bacon-shell-private.h"
 #include "../core/bacon-environment.h"
 #include "../bacon-types.h"
 
@@ -95,24 +96,19 @@ bacon_export_command_run(BaconCommand  *cmd,
     }
 
     for (i = 1; i < argc; i++) {
-        gchar *eq;
+		g_autofree gchar *name = NULL;
+		g_autofree gchar *value = NULL;
 
-        eq = strchr(argv[i], '=');
-        if (eq != NULL) {
+		if (!bacon_shell_read_assignment(shell, argv[i], &name, &value))
+			return 1;
+        if (value != NULL) {
             /* NAME=value form */
-            gchar *name;
-            const gchar *value;
-
-            name = g_strndup(argv[i], (gsize)(eq - argv[i]));
-            value = eq + 1;
-
             if (env != NULL) {
                 bacon_environment_set(env, name, value);
                 bacon_environment_export(env, name);
             }
             /* Also set in the process environment for child processes */
             g_setenv(name, value, TRUE);
-            g_free(name);
         } else {
             /* Just "export NAME" — mark for export */
             if (env != NULL) {

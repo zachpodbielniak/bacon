@@ -6,7 +6,7 @@
 /* bacon-exec-command.c - exec builtin: replace the shell process
  *
  * exec CMD ARGS...   replace the shell with CMD
- * exec               with no args, just return 0 (for redirect-only exec)
+ * exec >FILE         redirect the shell itself (the pipeline does it)
  */
 
 #define BACON_COMPILATION
@@ -63,8 +63,8 @@ bacon_exec_command_run(BaconCommand  *cmd,
 
 	if (argc < 2) {
 		/*
-		 * exec with no arguments: in a real shell this would apply
-		 * redirections to the shell itself.  For now, just succeed.
+		 * What there is to do are the redirections, and whoever
+		 * applied them leaves them as they are for this command.
 		 */
 		return 0;
 	}

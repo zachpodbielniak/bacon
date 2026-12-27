@@ -19,6 +19,7 @@
 #include "bacon-terminal-private.h"
 #include "../interfaces/bacon-executable.h"
 #include "../commands/bacon-command.h"
+#include "../commands/bacon-exec-command.h"
 #include "../executables/bacon-external-command.h"
 #include "../module/bacon-module-manager.h"
 #include "../boxed/bacon-redirection.h"
@@ -596,6 +597,16 @@ prepare_child(BaconChild *child, BaconPipelineStage *stage, BaconShell *shell,
 	return FALSE;
 }
 
+/* Whether @stage is `exec` with redirections alone, which are the shell's. */
+static gboolean
+redirects_shell(BaconPipelineStage *stage, BaconShell *shell)
+{
+	BaconExecutable *exec = bacon_pipeline_stage_get_executable(stage);
+
+	return shell != NULL && exec != NULL && BACON_IS_EXEC_COMMAND(exec) &&
+	       bacon_pipeline_stage_get_argv(stage)->len == 1;
+}
+
 gint
 bacon_pipeline_execute(BaconPipeline  *self,
                        BaconShell     *shell,
@@ -698,6 +709,7 @@ bacon_pipeline_execute(BaconPipeline  *self,
      */
     of_mm = (shell != NULL) ? bacon_shell_get_module_manager(shell) : NULL;
     of_active = (of_mm != NULL)
+		&& !(n_stages == 1 && redirects_shell(g_ptr_array_index(priv->stages, 0), shell))
         && bacon_module_manager_has_output_filter(of_mm);
     of_pipe[0] = -1;
     of_pipe[1] = -1;
@@ -774,7 +786,9 @@ bacon_pipeline_execute(BaconPipeline  *self,
                 g_free(argv_strv);
 
                 /* Restore original fds */
-                if (n_saved > 0)
+				if (n_saved > 0 && ret == 0 && redirects_shell(stage, shell))
+					bacon_shell_keep_redirections(shell, saved_fds, n_saved);
+				else if (n_saved > 0)
                     restore_redirections_inprocess(saved_fds, n_saved);
             }
 

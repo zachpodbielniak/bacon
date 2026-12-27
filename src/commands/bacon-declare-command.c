@@ -19,6 +19,7 @@
 #define BACON_COMPILATION
 #include "bacon-declare-command.h"
 #include "../core/bacon-shell.h"
+#include "../core/bacon-shell-private.h"
 #include "../core/bacon-environment.h"
 #include "../core/bacon-subshell-private.h"
 #include "../bacon-types.h"
@@ -28,7 +29,6 @@
 /* ---- Module-level attribute tables ---- */
 
 static GHashTable *readonly_vars;  /* name -> "1" */
-static GHashTable *integer_vars;   /* name -> "1" */
 
 static void
 ensure_tables(void)
@@ -36,9 +36,6 @@ ensure_tables(void)
 	if (readonly_vars == NULL)
 		readonly_vars = g_hash_table_new_full(g_str_hash, g_str_equal,
 		                                      g_free, NULL);
-	if (integer_vars == NULL)
-		integer_vars = g_hash_table_new_full(g_str_hash, g_str_equal,
-		                                     g_free, NULL);
 }
 
 gboolean
@@ -56,39 +53,18 @@ bacon_declare_set_readonly(const gchar *name)
 	                     GINT_TO_POINTER(1));
 }
 
-gboolean
-bacon_declare_is_integer(const gchar *name)
-{
-	ensure_tables();
-	return g_hash_table_contains(integer_vars, name);
-}
-
-void
-bacon_declare_set_integer(const gchar *name)
-{
-	ensure_tables();
-	g_hash_table_replace(integer_vars, g_strdup(name),
-	                     GINT_TO_POINTER(1));
-}
-
 GVariant *
 bacon_declare_save_state(void)
 {
 	ensure_tables();
-	return g_variant_new("(@aay@aay)", bacon_state_from_names(readonly_vars),
-	                     bacon_state_from_names(integer_vars));
+	return bacon_state_from_names(readonly_vars);
 }
 
 void
 bacon_declare_restore_state(GVariant *state)
 {
-	g_autoptr(GVariant) readonly = NULL;
-	g_autoptr(GVariant) integer = NULL;
-
 	ensure_tables();
-	g_variant_get(state, "(@aay@aay)", &readonly, &integer);
-	bacon_state_to_names(readonly, readonly_vars);
-	bacon_state_to_names(integer, integer_vars);
+	bacon_state_to_names(state, readonly_vars);
 }
 
 /* ---- GObject boilerplate ---- */
@@ -247,18 +223,22 @@ bacon_declare_command_run(BaconCommand  *cmd,
 
 	/* Process name[=value] operands */
 	for (; i < argc; i++) {
-		gchar *eq;
+		g_autofree gchar *given = NULL;
 		gchar *name;
 		const gchar *value;
 
-		eq = strchr(argv[i], '=');
-		if (eq != NULL) {
-			name = g_strndup(argv[i], (gsize)(eq - argv[i]));
-			value = eq + 1;
-		} else {
-			name = g_strdup(argv[i]);
-			value = NULL;
+		/* before the value is read, which it changes the meaning of */
+		if (flag_integer && env != NULL) {
+			g_autofree gchar *integer = g_strndup(argv[i], strcspn(argv[i], "+="));
+
+			bacon_environment_set_integer(env, integer);
 		}
+		if (!bacon_shell_read_assignment(shell, argv[i], &name, &given)) {
+			ret = 1;
+			g_free(name);
+			continue;
+		}
+		value = given;
 
 		/* Check readonly before setting */
 		if (bacon_declare_is_readonly(name)) {
@@ -372,9 +352,6 @@ bacon_declare_command_run(BaconCommand  *cmd,
 
 		if (flag_readonly)
 			bacon_declare_set_readonly(name);
-
-		if (flag_integer)
-			bacon_declare_set_integer(name);
 
 		g_free(name);
 	}

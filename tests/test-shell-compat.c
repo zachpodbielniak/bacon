@@ -8,7 +8,9 @@
 #include <glib/gstdio.h>
 #include <stdio.h>
 #include <string.h>
+#include <fcntl.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include "../src/core/bacon-shell.h"
 #include "../src/core/bacon-builtins.h"
@@ -441,6 +443,242 @@ static const ShellCase scripts[] = {
 	{ "open-substitution", "echo \"$(\necho a # )\n)\" \"\\$(\" '$(' # $(\nfor i in $(\necho b c\n); do echo $i; done\necho $((1 +\n2))\n" },
 	{ "here-like-code", "cat <<E\n#include <x.h>\nint main(void) {\nif foo; then\nE\necho a\n" },
 
+	/* A command goes on in the next line for more than a compound command */
+	{ "lines-in-quotes",
+	  "x=\"one  \n"
+	  "   two\n"
+	  "three\"\n"
+	  "echo \"$x\"\n"
+	  "y='a\n"
+	  "  b $x \"\n"
+	  "c'\n"
+	  "echo \"$y\" | cat -A\n"
+	  "echo \"first $(echo in\n"
+	  "echo \"deep  \n"
+	  " x\") last\"\n"
+	  "echo $'tab\\t\n"
+	  "next' | cat -A\n"
+	  "if true; then\n"
+	  "\tz=\"p\n"
+	  "\tq  \n"
+	  "\tr\"\n"
+	  "\techo \"$z\" | cat -A\n"
+	  "fi\n"
+	  "printf '%s\\n' \"a # not\n"
+	  " a comment\" # it's one\n"
+	  "echo `echo back\n"
+	  "echo tick`\n"
+	  "echo \"${x#one\n"
+	  "}\" done\n"
+	  "echo it\\'s fine\n"
+	  "echo end \\\n"
+	  "\tjoined\n"
+	  "echo end\\\n"
+	  "joined2\n" },
+	{ "lines-after-operators",
+	  "f=$(mktemp)\n"
+	  "echo b a |\n"
+	  "\ttr ' ' '\\n' |\n"
+	  "\n"
+	  "\t# in between\n"
+	  "\tsort\n"
+	  "true &&\n"
+	  "\techo yes\n"
+	  "false ||\n"
+	  "\techo no\n"
+	  "echo one two \\\n"
+	  "\tthree\n"
+	  "false || false ||\n"
+	  "  echo last\n"
+	  "echo 'a |'\n"
+	  "echo x\\|\n"
+	  "echo \"&&\"\n"
+	  "echo hi >| $f; cat $f\n"
+	  "echo end # a | \n"
+	  "echo really\n"
+	  "echo back\\\\\n"
+	  "echo \"q\\\\\"\n"
+	  "rm $f\n" },
+	{ "lines-in-arrays",
+	  "a=(\n"
+	  "\tone\n"
+	  "\t\"two words\"   # it's a comment\n"
+	  "\t'three'\n"
+	  "\t$(echo four five)\n"
+	  "\tif case\n"
+	  ")\n"
+	  "echo ${#a[@]} \"${a[1]}\" \"${a[@]: -2}\"\n"
+	  "b=(1 2\n"
+	  " 3)\n"
+	  "b+=(4 \"5 6\")\n"
+	  "echo ${#b[@]} \"${b[4]}\"\n"
+	  "b+=(\n"
+	  " seven\n"
+	  ")\n"
+	  "echo \"${b[*]}\"\n"
+	  "s=x\n"
+	  "s+=(y)\n"
+	  "echo \"${s[@]}\"\n"
+	  "e=()\n"
+	  "e+=(\"a b\")\n"
+	  "echo ${#e[@]} \"${e[0]}\"\n"
+	  "for i in 1 2 3; do e+=(\"$i\"); done\n"
+	  "echo \"${e[@]}\"\n"
+	  "declare -A m\n"
+	  "m[k]=a\n"
+	  "m[k]+=b\n"
+	  "m[z]+=c\n"
+	  "echo \"${m[k]}${m[z]}\"\n"
+	  "b[1]+=zz\n"
+	  "b+=Q\n"
+	  "echo ${b[0]} ${b[1]}\n"
+	  "c=(\"*\" \"a\\\"b\" 'c$d')\n"
+	  "c+=(\"${c[@]}\")\n"
+	  "printf '<%s>' \"${c[@]}\"; echo\n" },
+	{ "lines-in-groups",
+	  "f=$(mktemp)\n"
+	  "{\n"
+	  "\techo a\n"
+	  "\techo b\n"
+	  "} | sort -r\n"
+	  "{\n"
+	  "\t# a comment\n"
+	  "\tx=1\n"
+	  "\techo $x\n"
+	  "}\n"
+	  "{ echo one\n"
+	  "  echo two; }\n"
+	  "{\n"
+	  "\tif true; then echo t; fi\n"
+	  "\t{\n"
+	  "\t\techo nested\n"
+	  "\t}\n"
+	  "} > $f; cat $f\n"
+	  "(\n"
+	  " cd /\n"
+	  " echo $PWD\n"
+	  ")\n"
+	  "fn ()\n"
+	  "{\n"
+	  "\techo in f\n"
+	  "}\n"
+	  "fn\n"
+	  "x=5\n"
+	  "if ((x > 3)); then echo big; fi\n"
+	  "while read -r l\n"
+	  "do\n"
+	  "\techo \"$l\"\n"
+	  "done <<E2\n"
+	  "q's\n"
+	  "\"w\n"
+	  "E2\n"
+	  "rm $f\n" },
+	{ "append",
+	  "x=a\n"
+	  "x+=b\n"
+	  "echo $x\n"
+	  "x+=\"c d\"\n"
+	  "x+=$x\n"
+	  "echo \"$x\"\n"
+	  "u+=new\n"
+	  "echo $u\n"
+	  "p=1 q=2\n"
+	  "p+=3 q+=4\n"
+	  "echo $p $q\n"
+	  "x=1\n"
+	  "x+=2 env | grep ^x=\n"
+	  "echo $x\n"
+	  "export PA=/a\n"
+	  "PA+=:/b\n"
+	  "env | grep ^PA=\n"
+	  "export PA+=:/c\n"
+	  "env | grep ^PA=\n"
+	  "f () { local v=1; v+=2; echo $v; }\n"
+	  "f\n"
+	  "~+= 2>/dev/null\n"
+	  "d=~; d+=/x; [ \"$d\" = \"$HOME/x\" ] && echo tilde\n"
+	  "echo x+=1 a+=b\n" },
+	{ "integers",
+	  "declare -i n=1\n"
+	  "n+=2\n"
+	  "echo $n\n"
+	  "n=3+4\n"
+	  "echo $n\n"
+	  "n=n*2\n"
+	  "echo $n\n"
+	  "n+=-4\n"
+	  "echo $n\n"
+	  "declare -i m=2*3\n"
+	  "echo $m\n"
+	  "let z=3+4\n"
+	  "echo $z\n"
+	  "let \"q = 2 * 3\"\n"
+	  "echo $q\n"
+	  "let q++ z-=1\n"
+	  "echo $q $z\n"
+	  "let 0\n"
+	  "echo $?\n"
+	  "let 'w=q>3?10:20' ; echo $w\n"
+	  "let 'a=1,b=2'; echo $a$b\n"
+	  "declare -i t\n"
+	  "for i in 1 2 3; do t+=i; done\n"
+	  "echo $t\n"
+	  "i=5; let i+=1 && echo $i\n"
+	  "((i+=2)); echo $i\n" },
+	{ "integer-attribute", "declare -i n=2+3; (n=n+1; echo $n); echo $(n+=1; echo $n) | cat; f() { n=n*2; }; f | cat; f; echo $n; unset n; n=1+1; echo $n\n" },
+	{ "characters",
+	  "export LC_ALL=C.UTF-8\n"
+	  "x=héé→z\n"
+	  "echo ${x//?/-} ${x/#?[!q]/-} ${x/%?[!q]/-} ${x//é/e}\n"
+	  "echo ${#x} ${x:1:1} ${x: -2} ${x:1:-1} ${x:3} \"${x#?}\" \"${x##h?}\" \"${x%?}\" \"${x: -9}\"\n"
+	  "y=é; echo \"${y#?}|${y%?}|\"\n"
+	  "a=(éé b); echo ${#a[0]} ${a[0]:1}\n"
+	  "LC_ALL=C\n"
+	  "echo ${#x}\n" },
+	{ "read-options",
+	  "export LC_ALL=C.UTF-8\n"
+	  "echo 'a b  c' | { read -a w; echo ${#w[@]} \"${w[2]}\"; }\n"
+	  "IFS=: read -ra w <<< \"x:y z:q\"; echo \"${#w[@]} ${w[1]}\"\n"
+	  "printf 'one;two;' | while read -d ';' v; do echo \"[$v]\"; done\n"
+	  "printf 'a b\\0c d\\0' | while IFS= read -r -d '' v; do echo \"<$v>\"; done\n"
+	  "echo secret | { read -s p; echo \"$p\"; }\n"
+	  "echo secret | { read -rsp '' p; echo \"$p\"; }\n"
+	  "echo éàb | { read -rn 2 p; echo \"$p\"; }\n"
+	  "echo abc | { read -n1 p; read q; echo \"$p $q\"; }\n"
+	  "read -r a b <<< 'one two three'; echo \"$b\"\n"
+	  "printf 'x\\ny' | while read -r l || [ -n \"$l\" ]; do echo \"$l\"; done\n"
+	  "echo '' | { read -a w; echo ${#w[@]}; }\n"
+	  "printf 'a\\101\\0101|\\0|\\7|\\18' | od -c\n" },
+	/* numbers that nothing in this process has */
+	{ "exec-redirections",
+	  "d=$(mktemp -d)\n"
+	  "exec 63> $d/x3\n"
+	  "echo to three >&63\n"
+	  "echo ls >&63\n"
+	  "exec 63>&-\n"
+	  "cat $d/x3\n"
+	  "exec 64< $d/x3\n"
+	  "read -u 64 l; echo \"$l\"\n"
+	  "read l <&64; echo \"$l\"\n"
+	  "exec 64<&-\n"
+	  "exec 65>&1\n"
+	  "exec > $d/xout\n"
+	  "echo hidden\n"
+	  "env echo hidden too\n"
+	  "(echo sub)\n"
+	  "exec 1>&65 65>&-\n"
+	  "echo visible\n"
+	  "cat $d/xout\n"
+	  "exec 2> $d/xerr\n"
+	  "echo oops >&2\n"
+	  "exec 2>&1\n"
+	  "wc -l < $d/xerr\n"
+	  "f () { exec 2>/dev/null; }\n"
+	  "f\n"
+	  "echo gone >&2\n"
+	  "echo done\n"
+	  "rm -r $d\n" },
+
 	/* The characters a backslash is taken off in one, and the others */
 	{ "here-escapes", "x=v\ncat <<E\n\\$x \\\\ \\` \\a \\\" \" ' \\\\$x\nE\n" },
 	{ "here-expansions", "x='a  b'\ncat <<E\n$x ${x} $((1+1)) $(echo \"q  r\") `echo s` '$x' \"$x\"\nE\n" },
@@ -547,6 +785,8 @@ compare_bash_here(const ShellCase *test, gboolean by_lines)
 	} else {
 		result = bacon_shell_execute_line(shell, test->command);
 	}
+	/* What `exec` replaced it puts back as it goes, so it goes first. */
+	g_clear_object(&shell);
 	fflush(NULL);
 	g_assert_cmpint(dup2(saved_out, STDOUT_FILENO), >=, 0);
 	g_assert_cmpint(dup2(saved_err, STDERR_FILENO), >=, 0);
@@ -770,6 +1010,80 @@ test_index_is_not_code(void)
 	g_assert_cmpstr(bacon_environment_get(env, "r"), ==, "x");
 }
 
+/*
+ * Nor is a number: `let` and an integer variable evaluate a value and expand
+ * nothing in it, so data cannot run a command there either.
+ */
+static void
+test_number_is_not_code(void)
+{
+	static const gchar *const values[] = {
+		"$(touch \"$mark\")", "`touch \"$mark\"`", "1 2", "1 +", "(1", "x y", "1/0", NULL
+	};
+	g_autoptr(BaconShell) shell = bacon_shell_new(0);
+	BaconEnvironment *env = bacon_shell_get_environment(shell);
+	g_autofree gchar *directory = g_dir_make_tmp("bacon-number-XXXXXX", NULL);
+	g_autofree gchar *mark = g_build_filename(directory, "mark", NULL);
+	guint i;
+
+	bacon_shell_register_default_builtins(shell);
+	bacon_environment_set(env, "mark", mark);
+	bacon_shell_execute_line(shell, "declare -i n=5");
+	/* `let` reports through g_warning(), as every builtin's error is */
+	g_log_set_always_fatal(G_LOG_LEVEL_ERROR);
+	for (i = 0; values[i] != NULL; i++) {
+		bacon_environment_set(env, "v", values[i]);
+		g_assert_cmpint(bacon_shell_execute_line(shell, "n=$v"), ==, 1);
+		g_assert_cmpint(bacon_shell_execute_line(shell, "n+=$v"), ==, 1);
+		g_assert_cmpint(bacon_shell_execute_line(shell, "let \"$v\""), ==, 1);
+		g_assert_cmpstr(bacon_environment_get(env, "n"), ==, "5");
+	}
+	/* nor is it one in another shell of this process */
+	{
+		g_autoptr(BaconShell) other = bacon_shell_new(0);
+
+		bacon_shell_register_default_builtins(other);
+		bacon_shell_execute_line(other, "n=1+1");
+		g_assert_cmpstr(bacon_environment_get(bacon_shell_get_environment(other), "n"), ==, "1+1");
+	}
+	g_assert_false(g_file_test(mark, G_FILE_TEST_EXISTS));
+	g_assert_cmpint(g_rmdir(directory), ==, 0);
+}
+
+/* `exec >file` is for all that the shell runs from then on, and a host has its
+ * own descriptors back when the shell is gone. */
+static void
+test_exec_in_host(void)
+{
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *command = NULL;
+	g_autofree gchar *contents = NULL;
+	BaconShell *shell = bacon_shell_new(0);
+	struct stat before;
+	struct stat during;
+	struct stat after;
+	gint fd = g_file_open_tmp("bacon-exec-XXXXXX", &path, NULL);
+
+	g_assert_cmpint(fd, >=, 0);
+	close(fd);
+	bacon_shell_register_default_builtins(shell);
+	command = g_strdup_printf("exec 2>'%s' 57>&2", path);
+	g_assert_cmpint(fstat(STDERR_FILENO, &before), ==, 0);
+	g_assert_cmpint(bacon_shell_execute_line(shell, command), ==, 0);
+	g_assert_cmpint(bacon_shell_execute_line(shell, "echo one >&2"), ==, 0);
+	g_assert_cmpint(bacon_shell_execute_line(shell, "exec 2>&57; echo two >&2"), ==, 0);
+	g_assert_cmpint(fstat(STDERR_FILENO, &during), ==, 0);
+	g_object_unref(shell);
+	g_assert_cmpint(fstat(STDERR_FILENO, &after), ==, 0);
+
+	g_assert_true(g_file_get_contents(path, &contents, NULL, NULL));
+	g_assert_cmpstr(contents, ==, "one\ntwo\n");
+	g_assert_cmpuint(during.st_ino, !=, before.st_ino);
+	g_assert_cmpuint(after.st_ino, ==, before.st_ino);
+	g_assert_cmpint(fcntl(57, F_GETFD), <, 0);
+	g_unlink(path);
+}
+
 /* Use the production tokenizer, including the zero-length WORD tokens
  * that a substitute lexer cannot prove are retained by BaconParser. */
 static void
@@ -883,6 +1197,8 @@ main(int argc, char **argv)
 	g_test_add_func("/shell-compat/typed-history", test_typed_history);
 	g_test_add_func("/shell-compat/host-command", test_host_command);
 	g_test_add_func("/shell-compat/index-is-not-code", test_index_is_not_code);
+	g_test_add_func("/shell-compat/number-is-not-code", test_number_is_not_code);
+	g_test_add_func("/shell-compat/exec-in-host", test_exec_in_host);
 	g_test_add_func("/shell-compat/script-lines", test_script_lines);
 	g_test_add_func("/shell-compat/real-tokenizer", test_real_tokenizer);
 	g_test_add_func("/shell-compat/discriminator", test_discriminator);

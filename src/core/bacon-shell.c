@@ -110,6 +110,7 @@ struct _BaconShellPrivate
     int               sig_pipe[2];
     gboolean          in_input_filter; /* re-entrancy guard for the input-filter chain */
     gboolean          assignment_error; /* a subscript was not one */
+	GHashTable       *kept_fds;       /* what `exec >f` replaced: fd -> copy or -1 */
 	gboolean          child;           /* a copy that ends with its command */
 	gint              error_status;    /* of the expansion that failed */
     gboolean          unbound_error;   /* an expansion failed: ${x?}, or $x under set -u */
@@ -214,6 +215,69 @@ bacon_shell_set_property(GObject      *object,
 
 /* ---- Dispose / Finalize ---- */
 
+/*
+ * bacon_shell_keep_redirections:
+ * @saved_fds: (transfer full): pairs of a descriptor and the copy, or -1, of
+ *   what it was
+ *
+ * `exec 2>log` redirects the shell itself, for all that it runs from then on.
+ * The first copy of each descriptor is kept: the process may be a host's,
+ * which gets its own back when the shell goes.
+ */
+void
+bacon_shell_keep_redirections(BaconShell *self, int *saved_fds, guint n_saved)
+{
+	BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
+	guint i;
+
+	fflush(stdout);
+	fflush(stderr);
+	if (priv->kept_fds == NULL)
+		priv->kept_fds = g_hash_table_new(g_direct_hash, g_direct_equal);
+	for (i = 0; i < n_saved; i++) {
+		gpointer fd = GINT_TO_POINTER(saved_fds[i * 2]);
+		int copy = saved_fds[i * 2 + 1];
+		int high;
+
+		if (g_hash_table_contains(priv->kept_fds, fd)) {
+			if (copy >= 0)
+				close(copy);
+			continue;
+		}
+		/* out of the way of a later `exec 10>f` */
+		high = copy >= 0 ? fcntl(copy, F_DUPFD_CLOEXEC, 200) : -1;
+		if (high >= 0) {
+			close(copy);
+			copy = high;
+		}
+		g_hash_table_insert(priv->kept_fds, fd, GINT_TO_POINTER(copy));
+	}
+	g_free(saved_fds);
+}
+
+static void
+restore_kept_fds(BaconShellPrivate *priv)
+{
+	GHashTableIter iter;
+	gpointer fd;
+	gpointer copy;
+
+	if (priv->kept_fds == NULL)
+		return;
+	fflush(stdout);
+	fflush(stderr);
+	g_hash_table_iter_init(&iter, priv->kept_fds);
+	while (g_hash_table_iter_next(&iter, &fd, &copy)) {
+		if (GPOINTER_TO_INT(copy) >= 0) {
+			dup2(GPOINTER_TO_INT(copy), GPOINTER_TO_INT(fd));
+			close(GPOINTER_TO_INT(copy));
+		} else {
+			close(GPOINTER_TO_INT(fd));
+		}
+	}
+	g_clear_pointer(&priv->kept_fds, g_hash_table_unref);
+}
+
 static void
 bacon_shell_dispose(GObject *object)
 {
@@ -221,6 +285,7 @@ bacon_shell_dispose(GObject *object)
 
     priv = bacon_shell_get_instance_private(BACON_SHELL(object));
 
+	restore_kept_fds(priv);
     g_clear_object(&priv->env);
     g_clear_object(&priv->history);
     g_clear_object(&priv->job_manager);
@@ -1015,7 +1080,7 @@ bacon_shell_save_state(BaconShell *self)
 		g_variant_builder_clear(&modules);
 		return NULL;
 	}
-	return g_variant_new("(iuu@a(ayay)@a(ayay)@aayaay@aay@a(iay)@(aayaay))",
+	return g_variant_new("(iuu@a(ayay)@a(ayay)@aayaay@aay@a(iay)@aay)",
 	                     priv->last_exit_code, priv->loop_depth, priv->errexit_ignored,
 	                     bacon_state_from_table(priv->aliases),
 	                     bacon_state_from_table(priv->shell_funcs),
@@ -1041,7 +1106,7 @@ bacon_shell_restore_state(BaconShell *self, GVariant *state)
 	gchar *text;
 	gint pid;
 
-	g_variant_get(state, "(iuu@a(ayay)@a(ayay)@aayaayaaya(iay)@(aayaay))",
+	g_variant_get(state, "(iuu@a(ayay)@a(ayay)@aayaayaaya(iay)@aay)",
 	              &priv->last_exit_code, &priv->loop_depth, &priv->errexit_ignored,
 	              &aliases, &functions, &commands, &modules, &history, &jobs,
 	              &attributes);
@@ -1809,6 +1874,23 @@ parse_array_literal(const gchar *p, const gchar *end)
     return elems;
 }
 
+/* Puts what the array or the variable @name has before @elems. */
+static void
+prepend_elements(BaconEnvironment *env, const gchar *name, GPtrArray *elems)
+{
+	GPtrArray *array = bacon_environment_get_array(env, name);
+	const gchar *scalar = bacon_environment_get(env, name);
+	guint i;
+
+	if (array == NULL) {
+		if (scalar != NULL)
+			g_ptr_array_insert(elems, 0, g_strdup(scalar));
+		return;
+	}
+	for (i = 0; i < array->len; i++)
+		g_ptr_array_insert(elems, (gint)i, g_strdup(g_ptr_array_index(array, i)));
+}
+
 /*
  * assignment_remainder:
  *
@@ -1857,6 +1939,8 @@ assignment_remainder(const gchar *text, guint count)
          * the cursor back to the start of it, or the caller would be
          * handed `hi` instead of `echo hi`.
          */
+		if (*p == '+' && p[1] == '=')
+			p++;
         if (count == 0 || p == id_start || *p != '=') {
             p = word_start;
             break;
@@ -1915,6 +1999,62 @@ assignment_remainder(const gchar *text, guint count)
     return p;
 }
 
+/*
+ * assigned_value:
+ * @old: (nullable): what @name has now
+ * @append: whether it was "+=" and not "="
+ * @value: what the source gives, expanded
+ *
+ * A variable with the integer attribute gets the value of an expression.
+ *
+ * Returns: (nullable) (transfer full): the new value of @name, or NULL when
+ *   that is no expression, which has been reported
+ */
+static gchar *
+assigned_value(BaconShellPrivate *priv, const gchar *name, const gchar *old,
+               gboolean append, const gchar *value)
+{
+	const gchar *problem;
+	long long number;
+
+	if (!bacon_environment_is_integer(priv->env, name))
+		return append && old != NULL ? g_strconcat(old, value, NULL) : g_strdup(value);
+
+	problem = bacon_parser_eval_integer(value, priv->env, &number);
+	if (problem != NULL) {
+		g_printerr("bacon: %s: %s\n", value, problem);
+		return NULL;
+	}
+	if (append && old != NULL)
+		number = (long long)((unsigned long long)number +
+		                     (unsigned long long)g_ascii_strtoll(old, NULL, 0));
+	return g_strdup_printf("%lld", number);
+}
+
+gboolean
+bacon_shell_read_assignment(BaconShell *self, const gchar *word, gchar **name,
+                            gchar **value)
+{
+	const gchar *equals = strchr(word, '=');
+	gboolean append = equals != NULL && equals > word && equals[-1] == '+';
+
+	*value = NULL;
+	if (equals == NULL) {
+		*name = g_strdup(word);
+		return TRUE;
+	}
+	*name = g_strndup(word, (gsize)(equals - word) - (append ? 1 : 0));
+	if (self == NULL) {
+		*value = g_strdup(equals + 1);
+	} else {
+		BaconShellPrivate *priv = bacon_shell_get_instance_private(self);
+
+		*value = assigned_value(priv, *name, bacon_environment_get(priv->env, *name),
+		                        append, equals + 1);
+	}
+	return *value != NULL;
+}
+
 static gboolean
 try_variable_assignment(BaconShellPrivate *priv, const gchar *text,
                         guint count, const gchar **rest, GPtrArray *saved)
@@ -1924,6 +2064,7 @@ try_variable_assignment(BaconShellPrivate *priv, const gchar *text,
     const gchar *end;
     gchar *name;
     gchar *value;
+	gboolean append;
 
     p = text;
     end = text + strlen(text);
@@ -1946,31 +2087,44 @@ try_variable_assignment(BaconShellPrivate *priv, const gchar *text,
     if (*p == '[') {
         const gchar *equals;
         g_autofree gchar *subscript = NULL;
+		g_autofree gchar *given = NULL;
 
         equals = bacon_scan_subscript(p, &subscript);
+		append = equals != NULL && *equals == '+';
+		if (append)
+			equals++;
         if (equals == NULL || *equals != '=')
             return FALSE;
         name = g_strndup(id_start, (gsize)(p - id_start));
         p = equals + 1;
 
-        value = strip_shell_value(&p, end);
+        given = strip_shell_value(&p, end);
+		value = NULL;
 
         /* Determine if this is an associative or indexed array.
          * If an assoc array with this name already exists, use it.
          * Otherwise treat it as an indexed array. */
         if (bacon_environment_get_assoc(priv->env, name) != NULL) {
-            bacon_environment_set_assoc_element(priv->env, name,
-                                                 subscript, value);
+			value = assigned_value(priv, name,
+				bacon_environment_get_assoc_element(priv->env, name, subscript),
+				append, given);
+			if (value != NULL)
+				bacon_environment_set_assoc_element(priv->env, name,
+				                                    subscript, value);
         } else {
             guint idx;
 
             if (bacon_parser_eval_subscript(priv->parser, name, subscript,
                                             priv->env, &idx))
+				value = assigned_value(priv, name,
+					bacon_environment_get_array_element(priv->env, name, idx),
+					append, given);
+			if (value != NULL)
                 bacon_environment_set_array_element(priv->env, name,
                                                      idx, value);
-            else
-                priv->assignment_error = TRUE;
         }
+		if (value == NULL)
+			priv->assignment_error = TRUE;
 
         while (*p == ' ' || *p == '\t')
             p++;
@@ -1983,12 +2137,13 @@ try_variable_assignment(BaconShellPrivate *priv, const gchar *text,
         return TRUE;
     }
 
-    /* Must be followed by = with no space */
-    if (*p != '=')
+    /* Must be followed by = or += with no space */
+	append = *p == '+' && p[1] == '=';
+	if (*p != '=' && !append)
         return FALSE;
 
     name = g_strndup(id_start, (gsize)(p - id_start));
-    p++;  /* skip = */
+	p += append ? 2 : 1;
 
     /* name=(val1 val2 val3) — array literal */
     if (*p == '(') {
@@ -1996,6 +2151,8 @@ try_variable_assignment(BaconShellPrivate *priv, const gchar *text,
 
         p++; /* skip ( */
         elems = parse_array_literal(p, end);
+		if (append)
+			prepend_elements(priv->env, name, elems);
         bacon_environment_set_array(priv->env, name, elems);
         g_ptr_array_unref(elems);
         g_free(name);
@@ -2005,7 +2162,33 @@ try_variable_assignment(BaconShellPrivate *priv, const gchar *text,
     }
 
     /* Strip surrounding quotes from value if present */
-    value = strip_shell_value(&p, end);
+	{
+		g_autofree gchar *given = strip_shell_value(&p, end);
+		GPtrArray *array = bacon_environment_get_array(priv->env, name);
+
+		/* The name of an array alone is its first element. */
+		value = assigned_value(priv, name, array != NULL ?
+			bacon_environment_get_array_element(priv->env, name, 0) :
+			bacon_environment_get(priv->env, name), append, given);
+		if (value == NULL) {
+			priv->assignment_error = TRUE;
+			g_free(name);
+			if (rest != NULL)
+				*rest = end;
+			return TRUE;
+		}
+		if (append && array != NULL) {
+			bacon_environment_set_array_element(priv->env, name, 0, value);
+			g_free(name);
+			g_free(value);
+			p += strspn(p, " \t");
+			if (rest != NULL)
+				*rest = p;
+			if (rest != NULL && count > 1)
+				try_variable_assignment(priv, p, count - 1, rest, saved);
+			return TRUE;
+		}
+	}
 
     /*
      * Decide what follows the assignment before committing to it.
@@ -4467,6 +4650,37 @@ needs_compound_continuation(const gchar *text)
 	return open || bacon_scan_is_open(text);
 }
 
+/* Whether the command in @text, which is shell, goes on in the next line. */
+static gboolean
+goes_on(const gchar *text)
+{
+	return needs_compound_continuation(text) || bacon_scan_goes_on(text);
+}
+
+/*
+ * dup_line:
+ * @before: (nullable): the lines of the same command that came before
+ * @raw: the next line, as it was read
+ *
+ * Returns: (transfer full): @raw without the blanks around it, except those
+ *   that are inside quotes
+ */
+static gchar *
+dup_line(const gchar *before, const gchar *raw)
+{
+	gboolean quoted = before != NULL && bacon_scan_in_quote(before);
+	gchar *line = g_strdup(raw + (quoted ? 0 : strspn(raw, " \t\r\f\v")));
+	g_autofree gchar *text = before != NULL ? g_strconcat(before, "\n", line, NULL) : NULL;
+	gsize length = strlen(line);
+
+	if (bacon_scan_in_quote(text != NULL ? text : line))
+		return line;
+	while (length > 0 && g_ascii_isspace(line[length - 1]) &&
+	       (length == 1 || line[length - 2] != '\\' || line[length - 1] == '\r'))
+		line[--length] = '\0';
+	return line;
+}
+
 /**
  * try_compound_command:
  *
@@ -5550,7 +5764,8 @@ execute_text(BaconShell *self, const gchar *text, gboolean typed)
 	}
     priv->unbound_error = FALSE;
 	{
-		gchar *quoted = bacon_scan_quote_subscripts(expanded);
+		g_autofree gchar *flat = bacon_scan_flatten_arrays(expanded);
+		gchar *quoted = bacon_scan_quote_subscripts(flat);
 
 		g_free(expanded);
 		expanded = quoted;
@@ -6802,7 +7017,14 @@ bacon_shell_run(BaconShell *self)
                  * Accumulating a compound shell command.
                  * Append this line and check if the command is complete.
                  */
-				gchar *folded = read_heredocs(repl_shell_accum->str, stripped, NULL);
+				gchar *folded;
+
+				/* what is typed inside quotes keeps its blanks */
+				if (bacon_scan_in_quote(repl_shell_accum->str)) {
+					g_free(stripped);
+					stripped = dup_line(repl_shell_accum->str, line);
+				}
+				folded = read_heredocs(repl_shell_accum->str, stripped, NULL);
 
 				if (folded != NULL) {
 					g_free(stripped);
@@ -6810,7 +7032,7 @@ bacon_shell_run(BaconShell *self)
 				}
                 g_string_append_c(repl_shell_accum, '\n');
                 g_string_append(repl_shell_accum, stripped);
-                if (!needs_compound_continuation(repl_shell_accum->str)) {
+                if (!goes_on(repl_shell_accum->str)) {
                     bacon_shell_run_script(self,
                                               repl_shell_accum->str);
                     g_string_free(repl_shell_accum, TRUE);
@@ -6836,7 +7058,7 @@ bacon_shell_run(BaconShell *self)
 						g_free(stripped);
 						stripped = folded;
 					}
-					if (needs_compound_continuation(stripped))
+					if (goes_on(stripped))
 						repl_shell_accum = g_string_new(stripped);
 					else
 						bacon_shell_run_script(self, stripped);
@@ -6845,8 +7067,13 @@ bacon_shell_run(BaconShell *self)
 
             g_free(stripped);
         } else if (repl_shell_accum != NULL) {
-            /* Empty line while accumulating shell compound — keep going */
+            /* Empty line in a command: it ends one that a "\" joined to it */
             g_string_append_c(repl_shell_accum, '\n');
+			if (!goes_on(repl_shell_accum->str)) {
+				bacon_shell_run_script(self, repl_shell_accum->str);
+				g_string_free(repl_shell_accum, TRUE);
+				repl_shell_accum = NULL;
+			}
         } else if (repl_c_accum != NULL) {
             /* Empty line while accumulating — flush C region */
             execute_repl_c(self, repl_c_accum->str);
@@ -7099,6 +7326,57 @@ starts_shell_compound(const gchar *text)
 	return needs_compound_continuation(p) || bacon_scan_compound(p, NULL) != NULL;
 }
 
+/* Whether @line is NAME=( without the ")", which C could not be. */
+static gboolean
+opens_array(const gchar *line)
+{
+	const gchar *value = bacon_scan_assignment(line);
+
+	return value != NULL && *value == '(' && bacon_scan_array(value) == NULL;
+}
+
+/*
+ * opens_shell_group:
+ * @line: a line of a script
+ * @next: (array zero-terminated=1): the lines after it
+ *
+ * A "{" that is not closed on its line starts a group of commands or a block
+ * of C.  What the first statement in it looks like says which.
+ */
+static gboolean
+opens_shell_group(BaconShell *self, const gchar *line, gchar **next)
+{
+	const gchar *p = line;
+	const gchar *end;
+
+	if (*p != '{' || (p[1] != '\0' && !g_ascii_isspace(p[1])) ||
+	    bacon_scan_brace(p + 1) != NULL)
+		return FALSE;
+
+	for (;;) {
+		p += strspn(p, " \t\r");
+		if (*p == '{' && (p[1] == '\0' || g_ascii_isspace(p[1]))) {
+			p++;
+			continue;
+		}
+		if (*p != '\0' && (*p != '#' || g_ascii_isalpha(p[1])))
+			break;
+		if (*next == NULL)
+			return FALSE;
+		p = *next++;
+	}
+
+	if (first_word_is_builtin(self, p))
+		return TRUE;
+	/* a comment, an assignment through a pointer, i++ */
+	if (*p == '#' || *p == '*' || g_str_has_prefix(p, "/*") || g_str_has_prefix(p, "//"))
+		return FALSE;
+	end = p + strspn(p, G_CSET_A_2_Z G_CSET_a_2_z G_CSET_DIGITS "_");
+	if (end > p && (g_str_has_prefix(end, "++") || g_str_has_prefix(end, "--")))
+		return FALSE;
+	return starts_shell_compound(p) || !looks_like_c(p);
+}
+
 /*
  * run_shell_line:
  * @line: a line of a script that is shell and not C
@@ -7136,7 +7414,9 @@ run_shell_line(
 		*p = next - 1;
 		line = folded;
 	}
-	if (needs_compound_continuation(line))
+	/* and in C a "'" may stand alone in '"' or '\'' */
+	if (needs_compound_continuation(line) ||
+	    ((!looks_like_c(start) || starts_shell_compound(start)) && bacon_scan_goes_on(line)))
 		return g_string_new(line);
 	bacon_shell_run_script(self, line);
 	return NULL;
@@ -7187,9 +7467,7 @@ bacon_shell_execute_lines(BaconShell  *self,
     brace_depth = 0;
 
     for (p = lines; *p != NULL; p++) {
-        gchar *line;
-
-        line = g_strstrip(*p);
+		g_autofree gchar *line = dup_line(shell_accum != NULL ? shell_accum->str : NULL, *p);
 
         /* Stopped by errexit or the exit builtin: run no further. */
         if (!priv->running)
@@ -7210,7 +7488,7 @@ bacon_shell_execute_lines(BaconShell  *self,
 				p = next - 1;
             g_string_append_c(shell_accum, '\n');
             g_string_append(shell_accum, folded != NULL ? folded : line);
-            if (!needs_compound_continuation(shell_accum->str)) {
+            if (!goes_on(shell_accum->str)) {
                 bacon_shell_run_script(self, shell_accum->str);
                 g_string_free(shell_accum, TRUE);
                 shell_accum = NULL;
@@ -7300,6 +7578,14 @@ bacon_shell_execute_lines(BaconShell  *self,
                                          &brace_depth, &p);
             continue;
         }
+
+		/* The first line of an array or of a group of commands */
+		if (opens_array(line) ||
+		    (c_accum == NULL && opens_shell_group(self, line, p + 1))) {
+			shell_accum = run_shell_line(self, line, &c_accum,
+			                             &brace_depth, &p);
+			continue;
+		}
 
         /* Brace group { ... } — must check BEFORE looks_like_c
          * because { starts C blocks too */
@@ -7406,7 +7692,7 @@ bacon_shell_execute_lines(BaconShell  *self,
     /* An unterminated compound at EOF: run what we have so the user
      * sees a real parse error rather than silence. */
     if (shell_accum != NULL) {
-        g_warning("bacon: unterminated compound command");
+        g_warning("bacon: unterminated command at the end of the script");
         bacon_shell_run_script(self, shell_accum->str);
         g_string_free(shell_accum, TRUE);
     }

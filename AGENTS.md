@@ -128,6 +128,12 @@ Note: `${VAR:-default}` is the default-value operator, NOT negative substring. `
 
 `expand_braced()` in `bacon-parser.c` reads a name, then its subscript, then the operator: never look for an operator with a search through the text. An error goes through `bacon_shell_report_expansion_error()`, which abandons the command. Patterns are expanded with `bacon_cond_expand()`.
 
+### Assignments and numbers
+
+`NAME=`, `NAME+=`, `NAME[i]+=` and `NAME=( )` are recognised by `bacon_scan_assignment()`, and the value is stored through `assigned_value()` in `bacon-shell.c`, which knows appending and the integer attribute; the builtins that assign go through `bacon_shell_read_assignment()`. Text that is data becomes a number with `bacon_parser_eval_integer()`, which expands nothing in it, so that a value never runs a command.
+
+Whether a character is a byte is the shell's `LC_ALL`/`LC_CTYPE`/`LANG` (`counts_characters()`), never the locale of the process, which is the host's. Whether a line is a whole command is one question with one answer, `goes_on()` in `bacon-shell.c`, for scripts and for the prompt.
+
 ### Brace Expansion
 
 `{a,b,c}`, `{prefix}{a,b}`, `{1..10}`, `{1..10..2}`, `{a..z}`, `{A..Z}`

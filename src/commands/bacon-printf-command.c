@@ -50,8 +50,8 @@ bacon_printf_command_get_help(BaconCommand *cmd)
 	return "Format and print ARGUMENTS under control of FORMAT.";
 }
 
-/* Expand escape sequences in the format string */
-static gchar *
+/* Expand escape sequences in the format string, where \\0 is a byte like any */
+static GString *
 expand_format_escapes(const gchar *fmt)
 {
 	GString *out;
@@ -81,11 +81,13 @@ expand_format_escapes(const gchar *fmt)
 		case 'v':  g_string_append_c(out, '\v'); break;
 		case '\'': g_string_append_c(out, '\''); break;
 		case '"':  g_string_append_c(out, '"'); break;
-		case '0': {
-			guint val = 0;
+		case '0': case '1': case '2': case '3':
+		case '4': case '5': case '6': case '7': {
+			guint val = (guint)(*p - '0');
 			gint i;
 
-			for (i = 0; i < 3 && p[1] >= '0' && p[1] <= '7'; i++) {
+			/* \nnn, the first digit included */
+			for (i = 1; i < 3 && p[1] >= '0' && p[1] <= '7'; i++) {
 				p++;
 				val = val * 8 + (guint)(*p - '0');
 			}
@@ -111,7 +113,7 @@ expand_format_escapes(const gchar *fmt)
 	}
 
 done:
-	return g_string_free(out, FALSE);
+	return out;
 }
 
 /*
@@ -142,7 +144,7 @@ bacon_printf_command_run(BaconCommand  *cmd,
                          GError      **error)
 {
 	const gchar *fmt_raw;
-	gchar *fmt;
+	g_autoptr(GString) fmt = NULL;
 	const gchar *p;
 	gint arg_idx;
 	gboolean has_args;
@@ -167,7 +169,7 @@ bacon_printf_command_run(BaconCommand  *cmd,
 		start_arg_idx = arg_idx;
 		has_args = FALSE;
 
-		for (p = fmt; *p != '\0'; p++) {
+		for (p = fmt->str; p < fmt->str + fmt->len; p++) {
 			if (*p != '%') {
 				putchar(*p);
 				continue;
@@ -292,7 +294,6 @@ bacon_printf_command_run(BaconCommand  *cmd,
 	} while (has_args);
 
 	fflush(stdout);
-	g_free(fmt);
 
 	return 0;
 }

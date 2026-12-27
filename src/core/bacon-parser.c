@@ -31,6 +31,7 @@
 #include <sys/wait.h>
 #include <stdio.h>
 #include <fnmatch.h>
+#include <locale.h>
 
 /**
  * SECTION:bacon-parser
@@ -624,6 +625,7 @@ typedef struct
 	gboolean error;      /* something was to be */
 	gboolean by_zero;    /* a division by zero has been read */
 	guint skipped;       /* in a part whose value is not wanted, > 0 */
+	gboolean malformed;  /* an operand or a ")" is missing */
 } ArithCtx;
 
 static long long arith_parse_ternary(ArithCtx *ctx);
@@ -708,6 +710,8 @@ arith_parse_atom(ArithCtx *ctx)
 		arith_skip_ws(ctx);
 		if (*ctx->pos == ')')
 			ctx->pos++;
+		else
+			ctx->malformed = TRUE;
 		return val;
 	}
 
@@ -815,6 +819,7 @@ arith_parse_atom(ArithCtx *ctx)
 	}
 
 	/* Unknown character — return 0 */
+	ctx->malformed = TRUE;
 	return 0;
 }
 
@@ -1235,7 +1240,7 @@ bacon_parser_eval_arithmetic(BaconParser      *self,
                               const gchar     *expr,
                               BaconEnvironment *env)
 {
-	ArithCtx ctx = { NULL, NULL, FALSE, FALSE, FALSE, 0 };
+	ArithCtx ctx = { NULL, NULL, FALSE, FALSE, FALSE, 0, FALSE };
 	g_autofree gchar *expanded = NULL;
 	long long value;
 
@@ -1255,6 +1260,95 @@ bacon_parser_eval_arithmetic(BaconParser      *self,
 	g_strstrip(expanded);
 	arithmetic_error(self, expanded);
 	return 0;
+}
+
+const gchar *
+bacon_parser_eval_integer(const gchar *text, BaconEnvironment *env, long long *value)
+{
+	ArithCtx ctx = { NULL, NULL, FALSE, FALSE, FALSE, 0, FALSE };
+
+	*value = 0;
+	ctx.pos = text;
+	ctx.env = env;
+	arith_skip_ws(&ctx);
+	if (*ctx.pos == '\0')
+		return NULL;
+	if (arith_nests_deeply(text))
+		return "expression nests too deeply";
+	*value = arith_parse_comma(&ctx);
+	arith_skip_ws(&ctx);
+	if (ctx.by_zero)
+		return "division by 0";
+	return ctx.malformed || *ctx.pos != '\0' ? "syntax error in expression" : NULL;
+}
+
+/*
+ * counts_characters:
+ *
+ * As in bash LC_ALL, LC_CTYPE or LANG says whether a character is a byte, so
+ * that `LC_ALL=C` in a script asks for the size.
+ */
+static gboolean
+counts_characters(BaconEnvironment *env)
+{
+	static const gchar *const names[] = { "LC_ALL", "LC_CTYPE", "LANG" };
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(names); i++) {
+		const gchar *locale = bacon_environment_get(env, names[i]);
+		const gchar *charset;
+
+		if (locale == NULL || *locale == '\0')
+			continue;
+		charset = strchr(locale, '.');
+		return charset != NULL && (g_ascii_strncasecmp(charset, ".utf-8", 6) == 0 ||
+		                           g_ascii_strncasecmp(charset, ".utf8", 5) == 0);
+	}
+	return FALSE;
+}
+
+/*
+ * match_locale:
+ *
+ * fnmatch() counts in the locale of the process, which is the host's when the
+ * shell is embedded. The shell's own says what a "?" is, for this thread only.
+ *
+ * Returns: what to hand uselocale() afterwards
+ */
+static locale_t
+match_locale(gboolean characters)
+{
+	static gsize ready = 0;
+	static locale_t locales[2];
+
+	if (g_once_init_enter(&ready)) {
+		locales[0] = newlocale(LC_CTYPE_MASK, "C", (locale_t)0);
+		locales[1] = newlocale(LC_CTYPE_MASK, "C.UTF-8", (locale_t)0);
+		g_once_init_leave(&ready, 1);
+	}
+	/* zero, which changes nothing, on a system without C.UTF-8 */
+	return uselocale(locales[characters ? 1 : 0]);
+}
+
+/* The character after the one at @p; a byte that is part of none is one. */
+static const gchar *
+next_character(const gchar *p, gboolean characters)
+{
+	if (!characters || (gint)g_utf8_get_char_validated(p, -1) < 0)
+		return p + 1;
+	return g_utf8_next_char(p);
+}
+
+/* How long @value is, which ${#x} and ${x:offset} count in. */
+static gsize
+count_characters(const gchar *value, BaconEnvironment *env)
+{
+	gboolean characters = counts_characters(env);
+	gsize count = 0;
+
+	for (; *value != '\0'; value = next_character(value, characters))
+		count++;
+	return count;
 }
 
 /* What a subscript may be at most: elements are stored without gaps, and
@@ -1283,7 +1377,7 @@ bacon_parser_eval_subscript(BaconParser      *self,
                             BaconEnvironment *env,
                             guint            *index)
 {
-	ArithCtx ctx = { NULL, NULL, TRUE, FALSE, FALSE, 0 };
+	ArithCtx ctx = { NULL, NULL, TRUE, FALSE, FALSE, 0, FALSE };
 	GPtrArray *array = bacon_environment_get_array(env, name);
 	long long value = 0;
 
@@ -2051,7 +2145,7 @@ static gboolean
 eval_offset(Expansion *x, const gchar *source, long long *value)
 {
 	g_autofree gchar *text = NULL;
-	ArithCtx ctx = { NULL, NULL, TRUE, FALSE, FALSE, 0 };
+	ArithCtx ctx = { NULL, NULL, TRUE, FALSE, FALSE, 0, FALSE };
 
 	text = expand_variables_internal(x->parser, source, x->env, FALSE);
 	*value = 0;
@@ -2111,7 +2205,8 @@ cut_values(Expansion *x, GPtrArray *values, const gchar *range, gboolean list,
 		g_ptr_array_insert(values, 0, g_strdup(zero != NULL ? zero : "bacon"));
 	}
 	total = list ? (long long)values->len :
-	        values->len > 0 ? (long long)strlen(g_ptr_array_index(values, 0)) : 0;
+	        values->len > 0 ? (long long)count_characters(g_ptr_array_index(values, 0),
+	                                                      x->env) : 0;
 	if (offset < 0)
 		offset += total;
 	if (offset < 0 || offset > total)
@@ -2133,8 +2228,15 @@ cut_values(Expansion *x, GPtrArray *values, const gchar *range, gboolean list,
 			g_ptr_array_remove_range(values, 0, (guint)offset);
 	} else if (values->len > 0) {
 		gchar *value = g_ptr_array_index(values, 0);
+		gboolean characters = counts_characters(x->env);
+		const gchar *from = value;
+		const gchar *to;
 
-		values->pdata[0] = g_strndup(value + offset, (gsize)(end - offset));
+		for (end -= offset; offset > 0; offset--)
+			from = next_character(from, characters);
+		for (to = from; end > 0; end--)
+			to = next_character(to, characters);
+		values->pdata[0] = g_strndup(from, (gsize)(to - from));
 		g_free(value);
 	}
 	return TRUE;
@@ -2144,7 +2246,7 @@ cut_values(Expansion *x, GPtrArray *values, const gchar *range, gboolean list,
  * the longest one or the shortest. */
 static gchar *
 strip_match(const gchar *value, const gchar *pattern, gboolean suffix,
-            gboolean longest)
+            gboolean longest, gboolean characters)
 {
 	gsize length = strlen(value);
 	gsize i;
@@ -2153,6 +2255,10 @@ strip_match(const gchar *value, const gchar *pattern, gboolean suffix,
 		gsize size = longest ? length - i : i;
 		g_autofree gchar *part = NULL;
 
+		/* "?" is not the first half of a character */
+		if (((guchar)value[suffix ? length - size : size] & 0xC0) == 0x80 && size > 0 &&
+		    characters && g_utf8_validate(value, -1, NULL))
+			continue;
 		part = suffix ? g_strdup(value + length - size) : g_strndup(value, size);
 		if (glob_match_substr(pattern, part))
 			return suffix ? g_strndup(value, length - size) :
@@ -2188,6 +2294,8 @@ replace_match(Expansion *x, const gchar *value, const gchar *spec)
 	gboolean global = *spec == '/';
 	gchar anchor = 0;
 	const gchar *slash;
+	gchar *replaced;
+	locale_t previous;
 
 	if (global)
 		spec++;
@@ -2209,7 +2317,10 @@ replace_match(Expansion *x, const gchar *value, const gchar *spec)
 	pattern = bacon_cond_expand(x->parser, x->env, source, TRUE);
 	replacement = bacon_cond_expand(x->parser, x->env,
 	                                *slash == '/' ? slash + 1 : "", FALSE);
-	return glob_replace(value, pattern, replacement, global, anchor);
+	previous = match_locale(counts_characters(x->env));
+	replaced = glob_replace(value, pattern, replacement, global, anchor);
+	uselocale(previous);
+	return replaced;
 }
 
 /*
@@ -2299,17 +2410,21 @@ expand_braced(Expansion *x, const gchar *start, const gchar *close)
 		}
 		if (*op != '\0' && *op != '/') {
 			gboolean twice = op[1] == *op;
+			gboolean characters = counts_characters(x->env);
 			g_autofree gchar *pattern = NULL;
+			locale_t previous;
 
 			pattern = bacon_cond_expand(x->parser, x->env, op + (twice ? 2 : 1), TRUE);
+			previous = match_locale(characters);
 			for (i = 0; i < values->len; i++) {
 				gchar *value = g_ptr_array_index(values, i);
 
 				values->pdata[i] = *op == '#' || *op == '%' ?
-					strip_match(value, pattern, *op == '%', twice) :
+					strip_match(value, pattern, *op == '%', twice, characters) :
 					change_case(value, pattern, *op == '^', twice);
 				g_free(value);
 			}
+			uselocale(previous);
 		}
 		for (i = 0; *op == '/' && i < values->len; i++) {
 			gchar *value = g_ptr_array_index(values, i);
@@ -2605,8 +2720,8 @@ expand_variables_internal(BaconParser      *self,
                                                          - start - 1));
                             value = get_parameter(self, env, var_name);
                             g_string_append_printf(result, "%zu",
-                                                   value
-                                                   ? strlen(value) : 0);
+                                                   value != NULL ?
+			                                       count_characters(value, env) : 0);
                             g_free(var_name);
                         }
 
@@ -2621,7 +2736,7 @@ expand_variables_internal(BaconParser      *self,
                                          (gsize)(close_brace - start - 1));
                     value = get_parameter(self, env, var_name);
                     g_string_append_printf(result, "%zu",
-                                           value ? strlen(value) : 0);
+			                       value != NULL ? count_characters(value, env) : 0);
                     g_free(var_name);
                     p = close_brace + 1;
                     continue;

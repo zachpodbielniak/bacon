@@ -29,6 +29,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <termios.h>
 #include <poll.h>
 #include <errno.h>
 
@@ -50,7 +52,7 @@ static const gchar *
 bacon_read_command_get_usage(BaconCommand *cmd)
 {
 	(void)cmd;
-	return "read [-r] [-p prompt] [-n nchars] [-t timeout] [name ...]";
+	return "read [-rs] [-a array] [-d delim] [-n nchars] [-p prompt] [-t timeout] [-u fd] [name ...]";
 }
 
 static const gchar *
@@ -63,18 +65,18 @@ bacon_read_command_get_help(BaconCommand *cmd)
 /*
  * read_byte:
  *
- * One byte from standard input, or EOF.  What follows the line is for the
+ * One byte from @fd, or EOF.  What follows the line is for the
  * next command, and the descriptor may be another file by the next `read`,
  * so nothing may be buffered.
  */
 static gint
-read_byte(void)
+read_byte(gint fd)
 {
 	guchar byte;
 	gssize n;
 
 	do {
-		n = read(STDIN_FILENO, &byte, 1);
+		n = read(fd, &byte, 1);
 	} while (n < 0 && errno == EINTR);
 	return n == 1 ? byte : EOF;
 }
@@ -147,6 +149,36 @@ assign_fields(BaconEnvironment *env, const Line *line, gchar **names)
 	}
 }
 
+/* Makes every field of @line an element of the array @name. */
+static void
+assign_array(BaconEnvironment *env, const Line *line, const gchar *name)
+{
+	g_autoptr(GPtrArray) fields = g_ptr_array_new_with_free_func(g_free);
+	gsize i = skip_blanks(line, 0);
+
+	while (i < line->text->len) {
+		gsize start = i;
+		gsize end = next_field(line, &i);
+
+		g_ptr_array_add(fields, g_strndup(line->text->str + start, end - start));
+	}
+	bacon_environment_set_array(env, name, fields);
+}
+
+/* What is typed at @fd is not shown.  Returns: whether @before is to be put
+ * back; what is no terminal shows nothing. */
+static gboolean
+hide_typing(gint fd, struct termios *before)
+{
+	struct termios hidden;
+
+	if (tcgetattr(fd, before) != 0)
+		return FALSE;
+	hidden = *before;
+	hidden.c_lflag &= ~(tcflag_t)ECHO;
+	return tcsetattr(fd, TCSADRAIN, &hidden) == 0;
+}
+
 static gboolean
 is_name(const gchar *text)
 {
@@ -170,7 +202,14 @@ bacon_read_command_run(BaconCommand  *cmd,
 	gint name;
 	gint count = 0;
 	gint ch = 0;
+	gint fd = STDIN_FILENO;
+	gint delimiter = '\n';
+	guint rest = 0; /* bytes that are missing from a character */
+	const gchar *array = NULL;
 	gboolean escaped = FALSE;
+	gboolean silent = FALSE;
+	gboolean hidden;
+	struct termios before;
 	Line line;
 
 	(void)cmd;
@@ -193,15 +232,25 @@ bacon_read_command_run(BaconCommand  *cmd,
 				raw = TRUE;
 				continue;
 			}
+			if (*p == 's') {
+				silent = TRUE;
+				continue;
+			}
 			value = p[1] != '\0' ? p + 1 : i + 1 < argc ? argv[++i] : NULL;
-			if (strchr("pnt", *p) == NULL || value == NULL) {
+			if (strchr("adnptu", *p) == NULL || value == NULL) {
 				g_printerr("bacon: read: -%c: %s\n", *p,
-				           value == NULL && strchr("pnt", *p) != NULL ?
+				           value == NULL && strchr("adnptu", *p) != NULL ?
 				           "option requires an argument" : "invalid option");
 				return 2;
 			}
 			if (*p == 'p')
 				prompt = value;
+			else if (*p == 'a')
+				array = value;
+			else if (*p == 'd')
+				delimiter = (guchar)*value; /* '' is a NUL */
+			else if (*p == 'u')
+				fd = atoi(value);
 			else if (*p == 'n')
 				nchars = atoi(value);
 			else
@@ -210,6 +259,14 @@ bacon_read_command_run(BaconCommand  *cmd,
 		}
 	}
 
+	if (array != NULL && !is_name(array)) {
+		g_printerr("bacon: read: `%s': not a valid identifier\n", array);
+		return 1;
+	}
+	if (fcntl(fd, F_GETFD) < 0) {
+		g_printerr("bacon: read: %d: invalid file descriptor\n", fd);
+		return 1;
+	}
 	for (name = i; name < argc; name++) {
 		if (!is_name(argv[name])) {
 			g_printerr("bacon: read: `%s': not a valid identifier\n", argv[name]);
@@ -227,28 +284,37 @@ bacon_read_command_run(BaconCommand  *cmd,
 	if (timeout_secs >= 0) {
 		struct pollfd pfd;
 
-		pfd.fd = STDIN_FILENO;
+		pfd.fd = fd;
 		pfd.events = POLLIN;
 
 		if (poll(&pfd, 1, timeout_secs * 1000) <= 0)
 			return 1; /* timeout or error */
 	}
 
+	hidden = silent && hide_typing(fd, &before);
 	line.text = g_string_new(NULL);
 	line.quoted = g_string_new(NULL);
 	line.ifs = bacon_environment_get(env, "IFS");
 	if (line.ifs == NULL)
 		line.ifs = " \t\n";
 
-	while ((nchars < 0 || count < nchars) && (ch = read_byte()) != EOF) {
-		count++;
+	while ((nchars < 0 || count < nchars) && (ch = read_byte(fd)) != EOF) {
+		/* -n counts characters, and the last one is read whole */
+		if (rest > 0 && (ch & 0xC0) == 0x80)
+			rest--;
+		else
+			rest = ch >= 0xF0 ? 3 : ch >= 0xE0 ? 2 : ch >= 0xC0 ? 1 : 0;
+		if (rest == 0)
+			count++;
 		if (escaped) {
 			escaped = FALSE;
 			if (ch == '\n')
 				continue; /* line continuation */
 			g_string_append_c(line.quoted, 1);
-		} else if (ch == '\n') {
+		} else if (ch == delimiter) {
 			break;
+		} else if (ch == '\0') {
+			continue; /* no variable can hold one */
 		} else if (ch == '\\' && !raw) {
 			escaped = TRUE;
 			continue;
@@ -258,8 +324,13 @@ bacon_read_command_run(BaconCommand  *cmd,
 		g_string_append_c(line.text, (gchar)ch);
 	}
 
+	if (hidden)
+		tcsetattr(fd, TCSADRAIN, &before);
+
 	/* A line that the input ended is assigned too, but the status tells. */
-	if (i >= argc)
+	if (array != NULL)
+		assign_array(env, &line, array);
+	else if (i >= argc)
 		bacon_environment_set(env, "REPLY", line.text->str);
 	else
 		assign_fields(env, &line, argv + i);

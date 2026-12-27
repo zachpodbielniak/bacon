@@ -37,26 +37,36 @@ $ bacon --norc script.sh
 after
 #+end_example
 
-*Divergence:* an inline trailing comment (=echo hi # note=) is *not*
-stripped — bash removes everything from an unquoted =#= to end of line;
-bacon only recognizes a comment when =#= is the first non-blank character
-of the whole line:
+A =#= that starts a word begins a comment wherever it stands on the line; a quoted or escaped one and one inside a word do not.
 
 #+begin_example
-$ bacon --norc -c 'echo hi # trailing'
-hi # trailing
+$ bacon --norc -c 'echo hi a#b # trailing'
+hi a#b
 #+end_example
 
-** Line continuation
+** A command on several lines
 
-A trailing backslash before a newline joins the next line, exactly like
-bash:
+A command goes on in the next line when it cannot end where the line does: after a backslash, a pipe, =&&= or =||=, inside quotes, a =$( )= or an array =a=(=, and in a compound command. That is so in a script file, at the prompt (which asks for the rest with ~> ~) and in the text of =-c= and =eval=. Blank lines and comments may stand after an operator and between the words of an array. Inside quotes every blank and newline is kept.
 
 #+begin_example
-$ bacon --norc -c 'echo one \
-two'
-one two
+$ cat > /tmp/lines.sh <<'EOF'
+files=(
+	one.txt
+	"two words.txt"   # it's quoted
+)
+printf '%s\n' "${files[@]}" |
+	sort -r &&
+	echo "a message
+  on two lines"
+EOF
+$ bacon --norc /tmp/lines.sh
+two words.txt
+one.txt
+a message
+  on two lines
 #+end_example
+
+A quote or a group that is never closed takes the rest of the script with it, as in bash. bacon says =unterminated command at the end of the script=.
 
 ** Multi-statement lines: =;=, =&=, =&&=, =||=
 
@@ -301,7 +311,7 @@ b c
 y z
 #+end_example
 
-*Divergence:* offsets and lengths count bytes, not characters, and so does =${#VAR}=.
+Offsets, lengths and =${#VAR}= count characters when the shell's =LC_ALL=, =LC_CTYPE= or =LANG=, the first that is set, names UTF-8, and bytes otherwise. So =LC_ALL=C= gives the size, as in bash.
 
 ** Prefix/suffix stripping and glob substitution
 
@@ -689,6 +699,19 @@ $ bacon --norc -c 'cd /tmp/globtest; echo "*.txt"'
 *.txt
 #+end_example
 
+* Assignments: === and =+==
+
+=x+=text= appends to a variable. For an array =a+=(d e)= adds elements, =a[1]+=text= and =m[key]+=text= append to one, and =a+=text= to the first. It works in front of a command (=PATH+=:/opt/bin cmd=) and in =export=, =declare=, =local= and =readonly= too.
+
+A variable made with =declare -i= is a number: what it is given is evaluated as an arithmetic expression and =+== adds.
+
+#+begin_example
+$ bacon --norc -c 'x=a; x+=b; a=(1 2); a+=(3); declare -i n=2*3; n+=4; echo $x ${a[@]} $n'
+ab 1 2 3 10
+#+end_example
+
+The text is evaluated and nothing in it is expanded: a value that reads =$(cmd)= is an error with status 1, runs nothing and leaves the variable as it was.
+
 * Arrays
 
 An indexed array is made with =arr=(a b c)=, =declare -a= or by assigning an element, an associative one with =declare -A=. =${arr[@]}= and =${arr[*]}= are all elements, =${#arr[@]}= is the count and =${!arr[@]}= the indices or keys.
@@ -945,46 +968,26 @@ The last example is the classic order-sensitive idiom (duplicate stderr
 onto the *current* stdout target — the terminal — before redirecting
 stdout itself to =/dev/null=) and behaves exactly as it should in bash.
 
-** Bug: only fd 2 and the default (fd 1) are recognized as redirection *sources* — explicit =1>=, =3>=, etc. are not
+** Any descriptor, and =exec=
 
-The tokenizer special-cases exactly two prefixes: bare =>= (stdout) and
-literal =2>= (stderr) (=bacon-parser.c:373-481=). There is no general
-=N>= handling for other explicit fd numbers, including the redundant-but
--legal =1>=:
+A number in front of the operator says which descriptor is meant: =3>file=, =1>&2=, =2>&-=. With =exec= and no command the redirections are the shell's own, for everything it runs from then on:
 
 #+begin_example
-$ bacon --norc --dump-tokens 'echo err 1>&2'
-  [0] type=0 "echo"
-  [1] type=0 "err"
-  [2] type=0 "1"
-  [3] type=7 ">"
-  [4] type=0 "&2"
+$ cat > /tmp/fds.sh <<'EOF'
+exec 3>/tmp/fds.log
+echo to the log >&3
+exec 3>&-
+exec 4</tmp/fds.log
+read -r -u 4 line
+echo "read: $line"
+EOF
+$ bacon --norc /tmp/fds.sh
+read: to the log
 #+end_example
-The leading =1= is tokenized as a plain argument word, not consumed as
-part of the redirect operator — =echo err 1>&2= ends up passing =\"1\"=
-as a second argument to =echo= rather than duplicating fd 1 onto fd 2.
-Bare =>&2= (no leading digit) works correctly, and =2>&1= works
-correctly (both are hard-coded special cases); anything requiring an
-explicit source fd other than 2 does not.
 
-** =noclobber= (=set -C=) does not actually protect existing files
+** =noclobber= (=set -C=)
 
-CLAUDE.md/README.org list =noclobber= (=set -C=) protection as
-implemented, and the flag itself is recognized by =set= (=case 'C':
-return BACON_FLAG_NOCLOBBER;= in =bacon-set-command.c=), but the
-protection is not enforced at redirection time — an existing file is
-silently overwritten:
-
-#+begin_example
-$ touch /tmp/nc.txt
-$ bacon --norc -c 'set -C; echo x > /tmp/nc.txt'; echo "exit:$?"
-exit:0
-$ cat /tmp/nc.txt
-x
-#+end_example
-bash would refuse with =bash: /tmp/nc.txt: cannot overwrite existing
-file= and a non-zero status. Do not rely on =set -C= for safety in
-bacon today.
+With =set -C= a =>= does not overwrite a file that exists: =cannot overwrite existing file=, and the command is not run.
 
 ** Compound commands
 
@@ -1065,7 +1068,7 @@ it will bite:
 
 1. *(Fixed.)* What followed a compound command, a =[[ ]]= test, a subshell or an assignment on the same line was dropped. Each is a statement of its own now. A pipe, a =&= or a redirection after it works too.
 
-2. *(Fixed.)* Compound commands and function definitions may span lines in a script file, and each line of a body is expanded when it runs. A line that is only ={= starts a C block there, not a brace group.
+2. *(Fixed.)* Compound commands and function definitions may span lines in a script file, and each line of a body is expanded when it runs. A ={= that is not closed on its line starts a brace group or a block of C, by what the first statement in it looks like.
 
 3. *(Fixed.)* Expansion used to run once over the whole
    multi-statement line before any of it executed, so a later statement
@@ -1081,7 +1084,7 @@ it will bite:
 
 6. *(Fixed.)* =${VAR:?message}= is an error on an unset variable.
 
-7. *(Fixed.)* =${VAR: -N}= counts from the end. Substrings count bytes, not characters.
+7. *(Fixed.)* =${VAR: -N}= counts from the end.
 
 8. *(Fixed.)* Negative array indices count from the end.
 
@@ -1092,18 +1095,11 @@ it will bite:
 10. **=~user=, =~-=, =~+=** are not implemented; only bare =~= and
     =~/path= expand. (The source comment says "not implemented yet.")
 
-11. **Trailing inline comments are not stripped** — only a line whose
-    *first* non-blank character is =#= is treated as a comment.
-    =echo hi # note= prints =hi # note= literally.
+11. *(Fixed.)* A comment may follow a command on its line.
 
-12. **Explicit numeric-fd redirection sources other than =2>=** (e.g.
-    =1>&2=, =3>&1=) are not tokenized as redirections — only bare =>=
-    (stdout) and literal =2>= (stderr) are recognized as redirect-source
-    prefixes; a leading digit other than the hardcoded =2= is parsed as
-    an ordinary word.
+12. *(Fixed.)* A redirection may name any descriptor, and =exec= redirects the shell.
 
-13. **=set -C= (noclobber) does not prevent overwriting an existing
-    file** despite being a recognized flag.
+13. *(Fixed.)* =set -C= (noclobber) keeps an existing file.
 
 14. *(Fixed.)* =pipefail= decides the status of a pipeline.
 

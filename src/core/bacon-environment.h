@@ -104,6 +104,34 @@ gboolean bacon_environment_is_exported (BaconEnvironment *self,
                                         const gchar     *name);
 
 /**
+ * bacon_environment_set_integer:
+ * @self: a #BaconEnvironment
+ * @name: the variable name
+ *
+ * Gives @name the integer attribute, as `declare -i` does: what a script
+ * assigns to it is evaluated as an arithmetic expression.  Unsetting the
+ * variable takes the attribute away.
+ *
+ * Since: 0.5.0
+ */
+void bacon_environment_set_integer (BaconEnvironment *self,
+                                    const gchar      *name);
+
+/**
+ * bacon_environment_is_integer:
+ * @self: a #BaconEnvironment
+ * @name: the variable name
+ *
+ * Tests whether @name has the integer attribute.
+ *
+ * Returns: %TRUE if it does
+ *
+ * Since: 0.5.0
+ */
+gboolean bacon_environment_is_integer (BaconEnvironment *self,
+                                       const gchar      *name);
+
+/**
  * bacon_environment_get_environ:
  * @self: a #BaconEnvironment
  *

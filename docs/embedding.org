@@ -581,6 +581,10 @@ const gchar *argv[] = { program, "--norc", "--no-modules", "--", path, NULL };
 
 =--no-modules= keeps out what happens to be installed on the machine. Take =BACON_ARGS= out of the environment as well: its options are added to those.
 
+** =exec= without a command
+
+=exec 2>log= in a script redirects the descriptors of the process, which are the host's as well, and every thread writes there from then on. The shell keeps what they were and puts it back when it is disposed. A host whose own output must not move runs scripts in a process of their own, as above.
+
 ** Memory ownership
 
 Standard GObject/GLib conventions throughout, as documented per-function

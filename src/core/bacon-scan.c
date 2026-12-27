@@ -375,7 +375,7 @@ bacon_scan_index(const gchar *p)
  * @p: the first character of a word
  *
  * Returns: (nullable): the position after the "=" when the word is
- *   NAME=value or NAME[subscript]=value, or NULL
+ *   NAME=value, NAME[subscript]=value or either with "+=", or NULL
  */
 const gchar *
 bacon_scan_assignment(const gchar *p)
@@ -388,7 +388,86 @@ bacon_scan_assignment(const gchar *p)
 	if (*p == '[')
 		p = bacon_scan_index(p);
 
+	if (p != NULL && *p == '+')
+		p++;
 	return p != NULL && *p == '=' ? p + 1 : NULL;
+}
+
+/*
+ * bacon_scan_array:
+ * @p: the "(" of an array in unexpanded source
+ *
+ * What is in it are words, over as many lines as it takes: "if" and "case"
+ * are two of them, and a comment may stand between.
+ *
+ * Returns: (nullable): the position after the ")" that ends it, or NULL
+ */
+const gchar *
+bacon_scan_array(const gchar *p)
+{
+	for (p++;;) {
+		const gchar *end;
+
+		p += strspn(p, " \t\r\n");
+		if (*p == '\0')
+			return NULL;
+		if (*p == ')')
+			return p + 1;
+		if (*p == '#') {
+			p += strcspn(p, "\n");
+			continue;
+		}
+		end = bacon_scan_word(p);
+		p = end > p ? end : p + 1;
+	}
+}
+
+/*
+ * bacon_scan_flatten_arrays:
+ * @text: a statement that has not been expanded
+ *
+ * An array's words may be on lines of their own with comments behind them.
+ * Those go before anything is expanded: "# it's" is no quote.
+ *
+ * Returns: (transfer full): @text with every array in it on one line
+ */
+gchar *
+bacon_scan_flatten_arrays(const gchar *text)
+{
+	GString *out = g_string_new(NULL);
+	const gchar *p = text;
+
+	while (*p != '\0') {
+		const gchar *value = bacon_scan_assignment(p);
+		const gchar *end;
+
+		if (value == NULL || *value != '(' || bacon_scan_array(value) == NULL) {
+			end = bacon_scan_word(p);
+			if (end == p)
+				end++;
+			g_string_append_len(out, p, (gssize)(end - p));
+			p = end;
+			continue;
+		}
+		g_string_append_len(out, p, (gssize)(value + 1 - p));
+		for (p = value + 1; *p != ')';) {
+			p += strspn(p, " \t\r\n");
+			if (*p == '#') {
+				p += strcspn(p, "\n");
+				continue;
+			}
+			if (*p == ')')
+				break;
+			end = bacon_scan_word(p);
+			if (end == p)
+				end++;
+			if (out->str[out->len - 1] != '(')
+				g_string_append_c(out, ' ');
+			g_string_append_len(out, p, (gssize)(end - p));
+			p = end;
+		}
+	}
+	return g_string_free(out, FALSE);
 }
 
 /*
@@ -698,6 +777,14 @@ scan_list(
 			}
 			p++;
 			command = word = TRUE;
+			continue;
+		}
+
+		/* An array's words may read "if" or "case". */
+		if (word && (end = bacon_scan_assignment(p)) != NULL && *end == '(') {
+			end = bacon_scan_array(end);
+			p = end != NULL ? end : p + strlen(p);
+			command = joined = word = FALSE;
 			continue;
 		}
 
@@ -1039,9 +1126,14 @@ unquote_word(const gchar *p, const gchar *end, gboolean *quoted)
  *
  * Adds the here-document operators between @p and @end to @found.  What is
  * not closed goes on to @end: a here-document starts on a line, and the
- * "$(" or the quote it is in may well end on a later one.  @open is set for
- * such a "$(".
+ * "$(" or the quote it is in may well end on a later one.  @open gets what
+ * was not.
  */
+typedef enum {
+	OPEN_SUBSTITUTION = 1 << 0, /* a "$(" */
+	OPEN_QUOTE        = 1 << 1  /* or `...` or ${ }: blanks count in it */
+} OpenFlags;
+
 static void
 scan_heredocs(
 	const gchar *p,
@@ -1049,7 +1141,7 @@ scan_heredocs(
 	gboolean dquote,
 	gboolean backtick,
 	GArray *found,
-	gboolean *open,
+	guint *open,
 	guint depth
 ){
 	gboolean word = TRUE; /* a word starts here */
@@ -1069,12 +1161,14 @@ scan_heredocs(
 			gsize lead = *p == '`' ? 1 : 2;
 
 			close = scan_substitution(p, dquote, depth);
-			if (close == NULL && lead == 2)
-				*open = TRUE;
+			if (close == NULL)
+				*open |= lead == 2 ? OPEN_SUBSTITUTION : OPEN_QUOTE;
+			/* the closing "`" is not one that opens another */
+			if (p + lead < END_OR(close, end))
+				scan_heredocs(p + lead, close != NULL && close <= end && lead == 1 ?
+				              close - 1 : END_OR(close, end), FALSE,
+				              backtick || lead == 1, found, open, depth + 1);
 			close = END_OR(close, end);
-			if (p + lead < close)
-				scan_heredocs(p + lead, close, FALSE, backtick || lead == 1,
-				              found, open, depth + 1);
 			p = close;
 			word = FALSE;
 			continue;
@@ -1082,8 +1176,8 @@ scan_heredocs(
 		/* "<<" shifts in $(( )), and is text in ${ }. */
 		if (*p == '$' && (p[1] == '(' || p[1] == '{')) {
 			close = scan_substitution(p, dquote, depth);
-			if (close == NULL && p[1] == '(')
-				*open = TRUE;
+			if (close == NULL)
+				*open |= p[1] == '(' ? OPEN_SUBSTITUTION : OPEN_QUOTE;
 			p = END_OR(close, end);
 			word = FALSE;
 			continue;
@@ -1097,12 +1191,17 @@ scan_heredocs(
 				if (*p == '\\')
 					p++;
 			}
+			if (p >= end)
+				*open |= OPEN_QUOTE;
 			p++;
 			word = FALSE;
 			continue;
 		}
 		if (*p == '\'' || *p == '"') {
-			close = END_OR(scan_closed_quote(p, depth), end);
+			close = scan_closed_quote(p, depth);
+			if (close == NULL)
+				*open |= OPEN_QUOTE;
+			close = END_OR(close, end);
 			if (*p == '"')
 				scan_heredocs(p + 1, close, TRUE, backtick, found, open, depth + 1);
 			p = close;
@@ -1188,24 +1287,102 @@ GArray *
 bacon_scan_heredocs(const gchar *text)
 {
 	GArray *found = g_array_new(FALSE, FALSE, sizeof(BaconHeredoc));
-	gboolean open = FALSE;
+	guint open = 0;
 
 	g_array_set_clear_func(found, clear_heredoc);
 	scan_heredocs(text, text + strlen(text), FALSE, FALSE, found, &open, 0);
 	return found;
 }
 
-/* Whether a "$(" in @text, in double quotes or not, is not closed. */
-gboolean
-bacon_scan_is_open(const gchar *text)
+/* The OpenFlags of what is not closed in @text. */
+static guint
+scan_open(const gchar *text)
 {
 	g_autoptr(GArray) found = NULL;
-	gboolean open = FALSE;
+	guint open = 0;
 
-	if (strstr(text, "$(") == NULL)
-		return FALSE;
 	found = g_array_new(FALSE, FALSE, sizeof(BaconHeredoc));
 	g_array_set_clear_func(found, clear_heredoc);
 	scan_heredocs(text, text + strlen(text), FALSE, FALSE, found, &open, 0);
 	return open;
+}
+
+/* Whether a "$(" in @text, in double quotes or not, is not closed. */
+gboolean
+bacon_scan_is_open(const gchar *text)
+{
+	return strstr(text, "$(") != NULL && (scan_open(text) & OPEN_SUBSTITUTION) != 0;
+}
+
+/* Whether @text ends inside quotes, where the next line's blanks count. */
+gboolean
+bacon_scan_in_quote(const gchar *text)
+{
+	return strpbrk(text, "'\"`{") != NULL && (scan_open(text) & OPEN_QUOTE) != 0;
+}
+
+/*
+ * bacon_scan_goes_on:
+ * @text: whole lines of shell source, without the last newline
+ *
+ * Returns: whether the command in @text goes on in the next line for another
+ *   reason than a compound command or a "$(" that is open: a quote or an
+ *   array that is, an operator with nothing after it, or a "\"
+ */
+gboolean
+bacon_scan_goes_on(const gchar *text)
+{
+	const gchar *p = text;
+	gboolean waiting = FALSE; /* for the command after a |, && or || */
+
+	if (bacon_scan_in_quote(text))
+		return TRUE;
+
+	while (*p != '\0') {
+		const gchar *value;
+		const gchar *end;
+
+		if (g_ascii_isspace(*p)) {
+			p++;
+			continue;
+		}
+		if (*p == '\\' && (p[1] == '\0' || p[1] == '\n')) {
+			if (p[1] == '\0')
+				return TRUE;
+			p += 2;
+			continue;
+		}
+		if (*p == '#') {
+			p += strcspn(p, "\n");
+			continue;
+		}
+		if (*p == '|' || (*p == '&' && p[1] == '&')) {
+			waiting = TRUE;
+			p += p[1] == '|' || p[1] == '&' ? 2 : 1;
+			continue;
+		}
+		waiting = FALSE;
+		if (*p == '>' && (p[1] == '|' || p[1] == '&')) {
+			p += 2;
+			continue;
+		}
+		value = bacon_scan_assignment(p);
+		if (value != NULL && *value == '(') {
+			p = bacon_scan_array(value);
+			if (p == NULL)
+				return TRUE;
+			continue;
+		}
+		end = bacon_scan_word(p);
+		p = end > p ? end : p + 1;
+		/* The "\" may be the last thing of a word too, but not of '\'. */
+		if (*p == '\0' && end[-1] == '\\') {
+			const gchar *start = end;
+
+			while (start > text && start[-1] == '\\')
+				start--;
+			return (end - start) % 2 == 1;
+		}
+	}
+	return waiting;
 }

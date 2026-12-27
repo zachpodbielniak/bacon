@@ -36,6 +36,9 @@ struct _BaconEnvironmentPrivate
     /* Exported names: name -> GINT_TO_POINTER(1) */
     GHashTable *exports;
 
+    /* Names with the integer attribute: name -> GINT_TO_POINTER(1) */
+    GHashTable *integers;
+
     /* Indexed arrays: name -> GPtrArray of gchar* */
     GHashTable *arrays;
 
@@ -88,6 +91,7 @@ bacon_environment_finalize(GObject *object)
 
     g_hash_table_destroy(priv->vars);
     g_hash_table_destroy(priv->exports);
+    g_hash_table_destroy(priv->integers);
     g_hash_table_destroy(priv->arrays);
     g_hash_table_destroy(priv->assoc_arrays);
     g_hash_table_destroy(priv->namerefs);
@@ -133,6 +137,8 @@ bacon_environment_init(BaconEnvironment *self)
                                         g_free, g_free);
     priv->exports = g_hash_table_new_full(g_str_hash, g_str_equal,
                                            g_free, NULL);
+    priv->integers = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                            g_free, NULL);
     priv->arrays = g_hash_table_new_full(g_str_hash, g_str_equal,
                                           g_free, destroy_array_value);
     priv->assoc_arrays = g_hash_table_new_full(g_str_hash, g_str_equal,
@@ -308,6 +314,7 @@ bacon_environment_unset(BaconEnvironment *self,
 
     g_hash_table_remove(priv->vars, name);
     g_hash_table_remove(priv->exports, name);
+    g_hash_table_remove(priv->integers, name);
 
     if (old_value != NULL) {
         g_signal_emit(self, signals[SIGNAL_VARIABLE_CHANGED], 0,
@@ -358,6 +365,30 @@ bacon_environment_is_exported(BaconEnvironment *self,
     priv = bacon_environment_get_instance_private(self);
 
     return g_hash_table_contains(priv->exports, name);
+}
+
+void
+bacon_environment_set_integer(BaconEnvironment *self, const gchar *name)
+{
+	BaconEnvironmentPrivate *priv;
+
+	g_return_if_fail(BACON_IS_ENVIRONMENT(self));
+	g_return_if_fail(name != NULL);
+
+	priv = bacon_environment_get_instance_private(self);
+	g_hash_table_add(priv->integers, g_strdup(name));
+}
+
+gboolean
+bacon_environment_is_integer(BaconEnvironment *self, const gchar *name)
+{
+	BaconEnvironmentPrivate *priv;
+
+	g_return_val_if_fail(BACON_IS_ENVIRONMENT(self), FALSE);
+	g_return_val_if_fail(name != NULL, FALSE);
+
+	priv = bacon_environment_get_instance_private(self);
+	return g_hash_table_contains(priv->integers, name);
 }
 
 gchar **
@@ -536,6 +567,7 @@ bacon_environment_unset_array(BaconEnvironment *self, const gchar *name)
 
 	priv = bacon_environment_get_instance_private(self);
 	indexed = g_hash_table_remove(priv->arrays, name);
+	g_hash_table_remove(priv->integers, name);
 	return g_hash_table_remove(priv->assoc_arrays, name) || indexed;
 }
 
@@ -696,9 +728,10 @@ bacon_environment_save_state(BaconEnvironment *self)
 	while (g_hash_table_iter_next(&iter, &key, &value))
 		g_variant_builder_add(&maps, "(^ay@a(ayay))", key, bacon_state_from_table(value));
 
-	return g_variant_new("(@a(ayay)@aaya(ayamay)a(aya(ayay))@a(ayay))",
+	return g_variant_new("(@a(ayay)@aay@aaya(ayamay)a(aya(ayay))@a(ayay))",
 	                     bacon_state_from_table(priv->vars),
 	                     bacon_state_from_names(priv->exports),
+	                     bacon_state_from_names(priv->integers),
 	                     &arrays, &maps,
 	                     bacon_state_from_table(priv->namerefs));
 }
@@ -711,6 +744,7 @@ bacon_environment_restore_state(BaconEnvironment *self, GVariant *state)
 	BaconEnvironmentPrivate *priv = bacon_environment_get_instance_private(self);
 	g_autoptr(GVariant) vars = NULL;
 	g_autoptr(GVariant) exports = NULL;
+	g_autoptr(GVariant) integers = NULL;
 	g_autoptr(GVariant) namerefs = NULL;
 	g_autoptr(GVariantIter) arrays = NULL;
 	g_autoptr(GVariantIter) maps = NULL;
@@ -718,10 +752,11 @@ bacon_environment_restore_state(BaconEnvironment *self, GVariant *state)
 	GVariant *table;
 	gchar *name;
 
-	g_variant_get(state, "(@a(ayay)@aaya(ayamay)a(aya(ayay))@a(ayay))",
-	              &vars, &exports, &arrays, &maps, &namerefs);
+	g_variant_get(state, "(@a(ayay)@aay@aaya(ayamay)a(aya(ayay))@a(ayay))",
+	              &vars, &exports, &integers, &arrays, &maps, &namerefs);
 	bacon_state_to_table(vars, priv->vars);
 	bacon_state_to_names(exports, priv->exports);
+	bacon_state_to_names(integers, priv->integers);
 	bacon_state_to_table(namerefs, priv->namerefs);
 
 	while (g_variant_iter_next(arrays, "(^ayamay)", &name, &elements)) {
